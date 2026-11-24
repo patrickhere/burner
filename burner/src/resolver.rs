@@ -189,11 +189,13 @@ impl Resolver {
         }
         // a guest asking again with the same id and port: the answer to the
         // first one serves both
-        if self
-            .pending
-            .values()
-            .any(|p| p.from == from && p.q.id == q.id && p.q.labels == q.labels)
-        {
+        if self.pending.values().any(|p| {
+            p.from == from
+                && p.q.id == q.id
+                && p.q.labels == q.labels
+                && p.q.qtype == q.qtype
+                && p.q.qclass == q.qclass
+        }) {
             return (Vec::new(), Vec::new());
         }
         if self.pending.len() >= IN_FLIGHT || !self.take_token(now) {
@@ -457,10 +459,13 @@ mod tests {
             r.pending.values_mut().for_each(|p| p.asked = at);
         }
         assert_eq!(r.in_flight(), IN_FLIGHT);
-        // the same query again while it's out is no second query
+        // the same query again while it's out is no second query, but
+        // another type with the same id and port is
         let mut r = fwd(1);
         assert_eq!(r.guest_query(U, &query(1, "x.y", 1), t0).0.len(), 1);
         assert_eq!(r.guest_query(U, &query(1, "x.y", 1), t0).0.len(), 0);
+        assert_eq!(r.guest_query(U, &query(1, "x.y", 28), t0).0.len(), 1);
+        assert_eq!(r.in_flight(), 2);
     }
 
     #[test]
