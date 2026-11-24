@@ -471,6 +471,8 @@ pub struct Image {
     pub init_matches: bool,
     /// from its defaults.toml, null when that doesn't parse
     pub defaults: Option<ImageDefaults>,
+    /// the guest protocol its init speaks: 1 is from before 0.4
+    pub guest_proto: u32,
 }
 
 pub fn images_result(cfg: &Config) -> ImagesResult {
@@ -486,10 +488,11 @@ pub fn images_result(cfg: &Config) -> ImagesResult {
                     None
                 }
             };
+            let init = image_proto(cfg, &name);
             Image {
                 rootfs_bytes: fs::metadata(d.join("rootfs.ext4")).map_or(0, |m| m.len()),
-                init_matches: fs::read(d.join("init")).ok().as_deref()
-                    == Some(crate::doctor::GUEST_INIT),
+                init_matches: init.ours,
+                guest_proto: init.proto,
                 defaults,
                 name,
             }
@@ -501,47 +504,63 @@ pub fn images_result(cfg: &Config) -> ImagesResult {
 /// past this an image's init copy isn't one
 const INIT_CAP: u64 = 256 << 10;
 
-/// the guest protocol an image's init speaks, read off the copy build-image
-/// and setup keep next to its rootfs. that copy is the host's own file, never
-/// anything the guest wrote. a copy that's missing, too big or says nothing
-/// is the oldest protocol, and a number past this burner's is this burner's
-pub(super) fn image_proto(cfg: &Config, img: &str) -> u32 {
-    // one protocol is all this burner speaks yet: nothing to pick, so the
-    // copy isn't even opened, and a run touches what it did in 0.3.1
-    if GUEST_PROTO == GUEST_PROTO_MIN {
-        return GUEST_PROTO;
-    }
-    read_proto(&cfg.paths.root.join("images").join(img).join("init"))
+/// what an image's init copy says: the guest protocol it speaks, and
+/// whether it's this burner's own init byte for byte. the copy is the one
+/// build-image and setup keep next to the rootfs, the host's own file, never
+/// anything a guest wrote
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct InitCopy {
+    pub(crate) proto: u32,
+    pub(crate) ours: bool,
 }
 
-/// what an init copy says, GUEST_PROTO_MIN when it says nothing usable
-fn read_proto(path: &std::path::Path) -> u32 {
+/// a copy that's missing, too big, not a plain file or says nothing is the
+/// oldest protocol, and a number past this burner's is this burner's. read
+/// once for a run, when it's planned: the result check after the VM and
+/// the boot line before it go by the same bytes
+pub(crate) fn image_proto(cfg: &Config, img: &str) -> InitCopy {
+    let bytes = read_copy(&cfg.paths.root.join("images").join(img).join("init"));
+    InitCopy {
+        proto: bytes.as_deref().map_or(GUEST_PROTO_MIN, proto_of),
+        ours: bytes.as_deref() == Some(crate::doctor::GUEST_INIT),
+    }
+}
+
+/// the copy's bytes, None when it isn't one. opened first, without
+/// following a last link, never blocking on a fifo and never taking a tty,
+/// then checked on the fd itself: a regular file (no device is read), not
+/// over INIT_CAP, and on a mac owned by you or root and writable by nobody
+/// else. so what's checked is what's read, whatever the path points at
+/// meanwhile. a slow filesystem can still hold a run up, as reading the
+/// rootfs already can
+fn read_copy(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // the dirs above it: someone else's dir could swap the file
     #[cfg(target_os = "macos")]
-    if crate::config::trusted_file(path).is_err() {
-        return GUEST_PROTO_MIN;
-    }
-    // a regular file only, opened nonblocking and checked again on the fd.
-    // that keeps a fifo or a device left there from holding a run up, but a
-    // swap between the stat and the open, or a slow filesystem, still can:
-    // settle that before a second protocol turns this read on
-    use std::os::unix::fs::OpenOptionsExt;
-    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
-        return GUEST_PROTO_MIN;
-    }
-    let Ok(f) = fs::OpenOptions::new()
+    crate::config::trusted_file(path.parent()?).ok()?;
+    let f = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_CLOEXEC)
         .open(path)
-    else {
-        return GUEST_PROTO_MIN;
-    };
-    if !f.metadata().is_ok_and(|m| m.is_file()) {
-        return GUEST_PROTO_MIN;
+        .ok()?;
+    let m = f.metadata().ok()?;
+    if !m.is_file() || m.len() > INIT_CAP {
+        return None;
     }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: getuid can't fail
+        let me = unsafe { libc::getuid() };
+        if (m.uid() != me && m.uid() != 0) || m.mode() & 0o022 != 0 {
+            return None;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let _ = m.uid();
     let mut b = Vec::new();
     match f.take(INIT_CAP + 1).read_to_end(&mut b) {
-        Ok(n) if n as u64 <= INIT_CAP => proto_of(&b),
-        _ => GUEST_PROTO_MIN,
+        Ok(n) if n as u64 <= INIT_CAP => Some(b),
+        _ => None,
     }
 }
 
@@ -676,6 +695,9 @@ pub(super) struct Plan {
     pub(super) img: String,
     /// the guest protocol the run speaks, from the image's init copy
     pub(super) proto: u32,
+    /// that copy isn't this burner's init: the image may say less than this
+    /// burner reads (shell ready, result/fail, result/ended)
+    pub(super) legacy: bool,
     pub(super) vcpus: u32,
     pub(super) mem_mib: u32,
     pub(super) disk_gib: u32,
@@ -880,8 +902,10 @@ pub(super) fn plan(cfg: &Config, a: &RunArgs) -> Result<Plan> {
             "--result tar writes a tar to stdout, redirect it to a file",
         ));
     }
+    let init = image_proto(cfg, &a.img);
     Ok(Plan {
-        proto: image_proto(cfg, &a.img),
+        proto: init.proto,
+        legacy: !init.ours,
         img: a.img.clone(),
         vcpus,
         mem_mib,
@@ -947,11 +971,12 @@ mod tests {
                     mem_mib: Some(512),
                     ..Default::default()
                 }),
+                guest_proto: 2,
             }],
         };
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
-            r#"{"images":[{"name":"alpine","rootfs_bytes":268435456,"init_matches":true,"defaults":{"vcpus":null,"mem_mib":512,"disk_gib":null,"ttl_secs":null}}]}"#
+            r#"{"images":[{"name":"alpine","rootfs_bytes":268435456,"init_matches":true,"defaults":{"vcpus":null,"mem_mib":512,"disk_gib":null,"ttl_secs":null},"guest_proto":2}]}"#
         );
     }
 
@@ -1032,6 +1057,7 @@ mod tests {
 
     #[test]
     fn protocols() {
+        use std::os::unix::fs::PermissionsExt;
         let init = include_bytes!("../../../guest/init");
         assert_eq!(proto_of(init), GUEST_PROTO, "guest/init says it");
         for (text, want) in [
@@ -1053,23 +1079,45 @@ mod tests {
         fs::create_dir_all(&img).unwrap();
         let mut cfg = Config::default();
         cfg.paths.root = d.clone();
-        assert_eq!(read_proto(&img.join("init")), GUEST_PROTO_MIN, "no copy");
+        let copy = |cfg: &Config| image_proto(cfg, "x");
+        let old = InitCopy {
+            proto: GUEST_PROTO_MIN,
+            ours: false,
+        };
+        assert_eq!(copy(&cfg), old, "no copy");
         fs::write(img.join("init"), init).unwrap();
-        assert_eq!(read_proto(&img.join("init")), GUEST_PROTO);
-        assert_eq!(image_proto(&cfg, "x"), GUEST_PROTO);
+        assert_eq!(
+            copy(&cfg),
+            InitCopy {
+                proto: GUEST_PROTO,
+                ours: init == crate::doctor::GUEST_INIT
+            }
+        );
+        fs::write(img.join("init"), "#!/bin/sh\nPROTO=1\n").unwrap();
+        assert_eq!(copy(&cfg), old, "a 0.3.x copy");
         let mut big = init.to_vec();
         big.resize(INIT_CAP as usize + 1, b'\n');
         fs::write(img.join("init"), big).unwrap();
-        assert_eq!(read_proto(&img.join("init")), GUEST_PROTO_MIN, "too big");
-        // a fifo is never waited on, a dir isn't a copy
+        assert_eq!(copy(&cfg), old, "too big");
+        // a link isn't followed, a fifo is never waited on, a dir isn't a copy
+        fs::remove_file(img.join("init")).unwrap();
+        fs::write(d.join("real"), init).unwrap();
+        std::os::unix::fs::symlink(d.join("real"), img.join("init")).unwrap();
+        assert_eq!(copy(&cfg), old, "link");
         fs::remove_file(img.join("init")).unwrap();
         let c = std::ffi::CString::new(img.join("init").to_str().unwrap()).unwrap();
         // SAFETY: a valid C string path
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        assert_eq!(read_proto(&img.join("init")), GUEST_PROTO_MIN, "fifo");
+        assert_eq!(copy(&cfg), old, "fifo");
         fs::remove_file(img.join("init")).unwrap();
         fs::create_dir(img.join("init")).unwrap();
-        assert_eq!(read_proto(&img.join("init")), GUEST_PROTO_MIN, "dir");
+        assert_eq!(copy(&cfg), old, "dir");
+        fs::remove_dir(img.join("init")).unwrap();
+        // anyone else can write it: not trusted on a mac
+        fs::write(img.join("init"), init).unwrap();
+        fs::set_permissions(img.join("init"), fs::Permissions::from_mode(0o666)).unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(copy(&cfg), old, "group or world writable");
         fs::remove_dir_all(&d).unwrap();
     }
 

@@ -228,9 +228,18 @@ fi
 
 token=$(sed -n 's/.*burner\.token=\([A-Za-z0-9]*\).*/\1/p' /proc/cmdline)
 # how this init talks to the host (console markers, /result layout). burner
-# passes the one it speaks; an image from another burner version gets refused
-PROTO=1
+# passes the one it picked off the image's init copy, and this init speaks
+# any from PROTO_MIN to PROTO. protocol 1 is 0.3's, byte for byte, so an
+# image whose copy is missing still boots, without what 2 adds. anything
+# else gets refused
+PROTO=2
+PROTO_MIN=1
 want=$(sed -n 's/.*burner\.proto=\([0-9]*\).*/\1/p' /proc/cmdline)
+proto=""
+case $want in
+    ''|*[!0-9]*) ;;
+    *) [ "$want" -ge "$PROTO_MIN" ] && [ "$want" -le "$PROTO" ] && proto=$want ;;
+esac
 # seconds the job gets, a little under the VM's own time limit, so a job that
 # runs long still hands back its log and /out before the host kills the VM
 limit=$(sed -n 's/.*burner\.limit=\([0-9]*\).*/\1/p' /proc/cmdline)
@@ -239,7 +248,7 @@ mkdir -p /job /work /out /result
 # them. the log never touches scratch at all: 64K head + 5 rolling 4M chunks
 mount -t tmpfs -o size=40m,mode=0700 tmpfs /result || { echo "burner-init: /result tmpfs failed" > /dev/console; halt; }
 C=/result/chunks; mkdir -p "$C"
-echo "$PROTO" > /result/proto
+echo "${proto:-$PROTO}" > /result/proto
 
 # raw console: no \n -> \r\n, so the live bytes match the log exactly
 stty -opost 2>/dev/null
@@ -362,8 +371,8 @@ jobend() {
     rm -f /result/jobrc
 }
 
-if [ "$want" != "$PROTO" ]; then
-    fail proto "this image's guest init speaks protocol $PROTO and burner wants ${want:-none}, rebuild the image with tools/build-image"
+if [ -z "$proto" ]; then
+    fail proto "this image's guest init speaks protocols $PROTO_MIN to $PROTO and burner wants ${want:-none}, rebuild the image with tools/build-image"
 elif ! tar -x -C /job -f /dev/vdc 2>/dev/null || [ ! -f /job/run.sh ]; then
     fail job "job disk unreadable"
 elif [ -f /job/input.tar ] && ! tar -x -C /work -f /job/input.tar 2>/result/untar.err; then

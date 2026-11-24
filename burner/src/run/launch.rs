@@ -41,7 +41,7 @@ pub const VMM: &str = "firecracker";
 #[cfg(target_os = "macos")]
 pub const VMM: &str = "libkrun";
 /// the guest init protocol this burner speaks (guest/init has the same number)
-pub const GUEST_PROTO: u32 = 1;
+pub const GUEST_PROTO: u32 = 2;
 /// the oldest one it still boots
 pub const GUEST_PROTO_MIN: u32 = 1;
 
@@ -476,11 +476,9 @@ fn run_vm(
     } = launch(cfg, p, id, &job, net_slot, uid, size)?;
     record::mark(Mark::Launched);
     // an image built with another guest init doesn't say when its shell is
-    // ready for keys, and never writes result/fail or result/ended itself
-    let legacy = fs::read(cfg.paths.root.join("images").join(&p.img).join("init"))
-        .ok()
-        .as_deref()
-        != Some(crate::doctor::GUEST_INIT);
+    // ready for keys, and never writes result/fail or result/ended itself.
+    // from the init copy as plan read it, the read the protocol came from
+    let legacy = p.legacy;
     if legacy {
         let msg = format!(
             "image {} was built with a different guest init, {}",
@@ -777,13 +775,23 @@ fn run_vm(
                 );
                 json::note_warning(Kind::Result, msg, false);
             }
-            // an image built from another burner's guest init: its results can't be trusted
+            // an image built from another burner's guest init: its results
+            // can't be trusted. a copy that said more than the init speaks
+            // fails here too, never falls back to less
             if meta.rc.is_some() && meta.proto != Some(p.proto) {
-                let msg = format!(
-                    "image {} runs a guest init from another burner version, {}",
-                    p.img,
-                    image_fix(&p.img)
-                );
+                let msg = match meta.proto {
+                    Some(n) if (GUEST_PROTO_MIN..=GUEST_PROTO).contains(&n) => format!(
+                        "image {} says protocol {} but its init speaks {n}, {}",
+                        p.img,
+                        p.proto,
+                        image_fix(&p.img)
+                    ),
+                    _ => format!(
+                        "image {} runs a guest init from another burner version, {}",
+                        p.img,
+                        image_fix(&p.img)
+                    ),
+                };
                 ends(RunOutcome::SandboxError, Kind::Sandbox, msg);
                 code = EXIT_SANDBOX;
             }

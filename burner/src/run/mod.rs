@@ -33,7 +33,8 @@ pub use launch::VMM_OVERHEAD_MIB;
 #[cfg(target_os = "macos")]
 pub use launch::mkfs_bin;
 pub use launch::{
-    GUEST_PROTO, VMM, check_fds, config_failed, finished, json_line, json_target, main, refuse,
+    GUEST_PROTO, GUEST_PROTO_MIN, VMM, check_fds, config_failed, finished, json_line, json_target,
+    main, refuse,
 };
 pub use log::{LogArgs, log};
 #[cfg(target_os = "linux")]
@@ -43,6 +44,7 @@ pub(crate) use plan::image_fix;
 pub fn netlog_ready() -> &'static str {
     netwire::READY
 }
+pub(crate) use plan::image_proto;
 pub use plan::{RunArgs, ShellArgs, images, images_result, shell_main, shell_run_args, valid_name};
 
 pub use crate::exit::{EXIT_INTERRUPTED, EXIT_SANDBOX, EXIT_TIMEOUT, EXIT_USAGE};

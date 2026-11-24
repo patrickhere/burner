@@ -320,7 +320,14 @@ fn setup(cfg: &Config, a: SetupArgs) -> Result<ExitCode> {
                      burner, the files are checked only against the SHA256SUMS there"
                 ),
             );
-            download(base, proto, &stage.0, &files)?;
+            // the guest init those images were built with, when the dir
+            // has one: what says their guest protocol
+            let sums = fetch_sums(base, proto, &stage.0)?;
+            let mut want = files.clone();
+            if sum_for(&sums, "guest-init").is_some() {
+                want.push("guest-init".into());
+            }
+            download_listed(base, proto, &stage.0, &want, &sums)?;
         }
     }
     if !matches!(src, Source::From(..)) {
@@ -354,12 +361,16 @@ fn setup(cfg: &Config, a: SetupArgs) -> Result<ExitCode> {
         let rootfs = d.join("rootfs.ext4");
         gunzip(&stage.0.join(asset(img)), &rootfs)?;
         fs::write(d.join("defaults.toml"), defaults(img))?;
+        let fetched = stage.0.join("guest-init");
+        let has_init = own || fetched.is_file();
         if own {
             fs::write(d.join("init"), crate::doctor::GUEST_INIT)?;
+        } else if has_init {
+            fs::copy(&fetched, d.join("init"))?;
         }
         for f in ["rootfs.ext4", "defaults.toml"]
             .into_iter()
-            .chain(own.then_some("init"))
+            .chain(has_init.then_some("init"))
         {
             fs::set_permissions(d.join(f), fs::Permissions::from_mode(0o644))?;
         }

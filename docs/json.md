@@ -184,9 +184,10 @@ each of `runs` is a `run` above without `result`. `this_machine` is false when t
 // kill --tag T and kill --mine: each VM of yours it stopped, the same way. none is exit 0 with an empty list
 {"vms":[{"id":"burner-3f9a1c2b7d10","state":"gone"},{"id":"burner-0c2e4f6a8b1d","state":"gone"}]}
 
-// images
+// images. guest_proto is what the image's init speaks: 1 is an image from before 0.4 (stdout and
+// stderr merged, no --report or --user), 2 has them
 {"images":[{"name":"alpine","rootfs_bytes":96468992,"init_matches":true,
-            "defaults":{"vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600}}]}
+            "defaults":{"vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600},"guest_proto":2}]}
 
 // doctor: a FAIL is exit 1 with kind doctor_failed. detail is for people and can change
 {"root":true,"worst":"warn","checks":[{"name":"kvm","level":"ok","detail":"/dev/kvm usable"}, ...]}
@@ -222,8 +223,8 @@ each of `runs` is a `run` above without `result`. `this_machine` is false when t
 {"source":"release","from":"https://github.com/patrickhere/burner/releases/download/v0.3.1","sums":"install",
  "images":["/var/lib/burner/images/alpine/rootfs.ext4"]}
 
-// version: needs no config
-{"version":"0.3.0","schema":1,"guest_proto":1,"backend":"firecracker","os":"linux","arch":"x86_64"}
+// version: needs no config. guest_protos is every guest protocol it boots
+{"version":"0.4.0","schema":1,"guest_proto":2,"guest_protos":[1,2],"backend":"firecracker","os":"linux","arch":"x86_64"}
 
 // hosts: what ~/.config/burner/hosts.toml has. checks is null without --check
 {"path":"/home/pat/.config/burner/hosts.toml","hosts":[{"name":"mini","addrs":["10.1.0.81","mini.tail1234.ts.net"],
