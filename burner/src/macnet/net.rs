@@ -638,9 +638,19 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
 }
 
 impl Gw<'_> {
-    /// macnet is going: every caught connection still open says what it
-    /// was in the middle of and what it carried, so the log can be whole
+    /// macnet is going: frames still queued or already read are taken
+    /// through smoltcp to the sessions first (the VM is gone, so that's all
+    /// there will be),
+    /// then every caught connection still open says what it was in the
+    /// middle of and what it carried, so the log can be whole
     fn fakes_done(&mut self) {
+        let mut buf = vec![0u8; 65536];
+        for _ in 0..4 {
+            // frames still queued from a VM that's gone, if any
+            let _ = self.read_vm(&mut buf);
+            self.poll();
+            self.locals();
+        }
         let now = StdInstant::now();
         let Gw { locals, events, .. } = self;
         for l in locals.values_mut() {
