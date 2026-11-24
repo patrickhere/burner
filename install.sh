@@ -149,6 +149,22 @@ waiters() {
         [ "$(pgid "$p")" != "$me" ] && echo "$p"
     done
 }
+# a burner run or shell that started before the swap but hadn't opened the
+# ledger yet: it runs the binary the swap replaced and doesn't know
+# install.lock. the VMs already running (--force) are the ledger's owners
+# and don't count, nor do other commands, which never start a VM
+old_runs() {
+    me=$(pgid $$)
+    owners=$(cat "$state"/vms/* 2>/dev/null | grep -o '"pid": *[0-9]*' | grep -o '[0-9]*$')
+    for e in /proc/[0-9]*/exe; do
+        [ "$(readlink "$e" 2>/dev/null)" = "$BIN (deleted)" ] || continue
+        p=${e#/proc/}; p=${p%/exe}
+        [ "$(pgid "$p")" != "$me" ] || continue
+        tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null | grep -qxE 'run|shell' || continue
+        printf '%s\n' "$owners" | grep -qx "$p" && continue
+        echo "$p"
+    done
+}
 # held from the swap until this script exits: burner run and shell don't
 # start a VM while it is, so none starts on a release that's about to be
 # taken back. taken with the ledger locked, which is when burner checks it.
@@ -596,6 +612,12 @@ if [ -n "$rule_users" ]; then
     fi
     mv -f "$RULE.new" "$RULE"
     echo "sudo rule: $rule_users can run burner VMs, $RULE"
+fi
+# one of those would start its VM the moment the ledger is let go, on what
+# this release is about to check. it goes back to the release it came from
+if [ -n "$undo" ]; then
+    stale=$(old_runs 9>&- | tr '\n' ' ')
+    [ -z "$stale" ] || die "a burner run or shell started during the upgrade (pid ${stale% }), run this again once it's done"
 fi
 unlock_vms
 systemctl daemon-reload
