@@ -4,6 +4,7 @@
 //! replays fuzz/seeds and fuzz/regressions. none of this is in a release
 //! build
 
+use crate::guesttext;
 use crate::result::accept_meta;
 
 /// a target's check: the bytes libFuzzer made, or a saved input
@@ -11,7 +12,17 @@ pub type Check = fn(&[u8]);
 
 /// the fuzz targets, each with the function it runs. a target in
 /// fuzz/fuzz_targets that isn't here fails the replay test
-pub const TARGETS: &[(&str, Check)] = &[("meta_json", meta_json)];
+pub const TARGETS: &[(&str, Check)] = &[("guest_text", guest_text), ("meta_json", meta_json)];
+
+/// guest bytes as burner shows them: whatever comes in, what goes out passes
+/// is_escaped, and is_escaped takes any string without panicking
+pub fn guest_text(data: &[u8]) {
+    let e = guesttext::escape(data);
+    assert!(guesttext::is_escaped(&e), "{e:?}");
+    if let Ok(s) = std::str::from_utf8(data) {
+        let _ = guesttext::is_escaped(s);
+    }
+}
 
 /// the parser child's answer on stdout, as the parent reads it: at most 64K
 /// of utf-8, anything else is already an error there
