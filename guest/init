@@ -737,9 +737,16 @@ run_job() {
         # can write that file too, so a line in it that claims systemd's word
         # is turned into one burner can't read (counted, never a quiet row):
         # only init writes systemd's rows, straight into /result
-        if [ "$proto" = 2 ] && [ -s /run/burner/services ]; then
-            sed 's/^S [^ ]* [^ ]* systemd /X /' /run/burner/services | head -c 262144 > /result/services
-            [ "$(sed 's/^S [^ ]* [^ ]* systemd /X /' /run/burner/services | wc -c)" -gt 262144 ] && : > /result/services_cut
+        # one the job swapped for a link or something else, or that won't
+        # read, is marked cut: never a quiet empty log
+        sv=/run/burner/services
+        if [ "$proto" = 2 ] && { [ -e "$sv" ] || [ -L "$sv" ]; }; then
+            if [ -L "$sv" ] || [ ! -f "$sv" ] || ! sed 's/^S [^ ]* [^ ]* systemd /X /' "$sv" > /dev/null; then
+                : > /result/services_cut
+            elif [ -s "$sv" ]; then
+                sed 's/^S [^ ]* [^ ]* systemd /X /' "$sv" | head -c 262144 > /result/services
+                [ "$(sed 's/^S [^ ]* [^ ]* systemd /X /' "$sv" | wc -c)" -gt 262144 ] && : > /result/services_cut
+            fi
         fi
         # every stderr frame is out before the end marker
         [ -n "${err_pid:-}" ] && wait "$err_pid"
