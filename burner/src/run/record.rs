@@ -129,7 +129,7 @@ impl TryFrom<VmRead> for VmInfo {
         };
         Ok(VmInfo {
             backend: word(&v.backend, &["firecracker", "libkrun"])?,
-            net: word(&v.net, &["none", "web", "open"])?,
+            net: word(&v.net, &["none", "fake", "fake=sni", "web", "open"])?,
             img: v.img,
             vcpus: v.vcpus,
             mem_mib: v.mem_mib,
@@ -191,9 +191,151 @@ pub struct RunResult {
     pub result_tar: Option<TarInfo>,
     /// the connection log, null for a run without a network
     pub network: Option<crate::netlog::NetLog>,
-    /// reserved for the report, null in schema 1 so far
-    pub files: Option<()>,
-    pub processes: Option<()>,
+    /// what --report saw. null without it, and for now always
+    pub files: Option<Files>,
+    pub processes: Option<Processes>,
+}
+
+// the report's shapes (docs/json.md once they're filled). guest text in
+// them, paths, link targets and argv, is escaped by guesttext::escape. the
+// words are open lists: a reader treats one it doesn't know as not seen
+
+/// result.files: what the job left on its scratch disk, as an inspector VM
+/// listed it after the run. the counts and lists are null when not seen
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Files {
+    pub seen: bool,
+    /// inspector, null when not seen
+    pub by: Option<String>,
+    /// why not: image_proto, no_helper, stopped, no_vm, scratch_unreadable,
+    /// inspector_failed, inspector_timeout, remote_old
+    pub why: Option<String>,
+    /// false when anything may be missing: a cap, a timeout, rows cut
+    pub complete: bool,
+    pub created: Option<u64>,
+    pub changed: Option<u64>,
+    pub deleted: Option<u64>,
+    pub written_bytes: Option<u64>,
+    pub listed: Option<u64>,
+    pub not_listed: Option<u64>,
+    pub hashed: Option<u64>,
+    pub not_hashed: Option<u64>,
+    pub rows_cut: Option<u64>,
+    pub dirs: Option<Vec<DirRollup>>,
+    pub entries: Option<Vec<FileEntry>>,
+}
+
+/// the entries under one dir, counted
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DirRollup {
+    pub path: String,
+    pub created: u64,
+    pub changed: u64,
+    pub deleted: u64,
+    pub bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FileEntry {
+    pub path: String,
+    /// created, changed, deleted or replaced
+    pub change: String,
+    /// file, dir, link, fifo, socket, device or other
+    pub kind: String,
+    /// octal with the setuid, setgid and sticky bits: "4755"
+    pub mode: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub size_bytes: u64,
+    pub mtime_unix: i64,
+    /// regular files, 64 lowercase hex
+    pub sha256: Option<String>,
+    /// a link's target
+    pub target: Option<String>,
+    /// for changed: content, mode, owner, size, kind
+    pub what: Vec<String>,
+    /// what the image had there, null for created
+    pub was: Option<Was>,
+    /// burner's word for where it is: setuid, startup, login, preload,
+    /// source, profile, cron, path
+    pub notable: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Was {
+    pub kind: String,
+    pub mode: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub size_bytes: u64,
+}
+
+/// result.processes: what ran in the VM, by its own account
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Processes {
+    pub seen: bool,
+    /// guest, null when not seen
+    pub by: Option<String>,
+    /// as for files, and no_listener
+    pub why: Option<String>,
+    pub complete: bool,
+    pub started: Option<u64>,
+    pub programs: Option<u64>,
+    /// events the guest kernel dropped
+    pub lost: Option<u64>,
+    pub not_listed: Option<u64>,
+    pub rows_cut: Option<u64>,
+    pub execs: Option<Vec<Exec>>,
+    /// what guest init stopped after the job exited
+    pub left_running: Option<Vec<Running>>,
+    pub services: Option<Vec<Service>>,
+}
+
+/// execs folded by exe and argv: t, pid, ppid, uid and exit are the first one's
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Exec {
+    /// seconds since the job started, guest clock
+    pub t: f64,
+    pub exe: String,
+    pub argv: Vec<String>,
+    pub uid: u32,
+    pub pid: u32,
+    pub ppid: u32,
+    pub count: u64,
+    /// null while it ran or when the exit was lost
+    pub exit: Option<i32>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Running {
+    pub exe: String,
+    pub argv: Vec<String>,
+}
+
+/// a service the job asked for: a call to the systemctl stand-in, or on an
+/// image with systemd as pid 1 a unit systemd itself reports
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    /// seconds since the job started, null when the source doesn't say
+    pub t: Option<f64>,
+    /// systemctl, service, rc-service, rc-update, or systemd
+    pub tool: String,
+    /// the arguments after the tool
+    pub argv: Vec<String>,
+    pub uid: Option<u32>,
+    /// stand-in or systemd: who's telling
+    pub source: String,
+    /// what it got to: asked, enabled, running or failed. null when the
+    /// source doesn't say
+    pub state: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -596,6 +738,42 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&f.result).unwrap(),
             r#"{"id":"burner-3f9a1c2b7d10","outcome":"exited","rc":3,"shell_end":null,"guest_error":null,"guest_result":null,"secs":3.0,"timing_secs":{"queue":0.0,"prepare":0.5,"boot":1.6,"command":0.5,"collect":0.1,"teardown":0.3},"vm":{"img":"alpine","backend":"firecracker","vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600,"net":"web","tag":null},"output":{"bytes":1834,"live_bytes":1834,"skipped_bytes":0,"dropped":false},"result_tar":null,"network":null,"files":null,"processes":null}"#
+        );
+    }
+
+    #[test]
+    fn report_shapes() {
+        let f = Files {
+            seen: false,
+            by: None,
+            why: Some("image_proto".into()),
+            complete: false,
+            created: None,
+            changed: None,
+            deleted: None,
+            written_bytes: None,
+            listed: None,
+            not_listed: None,
+            hashed: None,
+            not_hashed: None,
+            rows_cut: None,
+            dirs: None,
+            entries: None,
+        };
+        let j = serde_json::to_string(&f).unwrap();
+        assert_eq!(
+            j,
+            r#"{"seen":false,"by":null,"why":"image_proto","complete":false,"created":null,"changed":null,"deleted":null,"written_bytes":null,"listed":null,"not_listed":null,"hashed":null,"not_hashed":null,"rows_cut":null,"dirs":null,"entries":null}"#
+        );
+        assert_eq!(serde_json::from_str::<Files>(&j).unwrap(), f);
+        let s: Service = serde_json::from_str(
+            r#"{"t":31.5,"tool":"systemctl","argv":["enable","--now","x"],"uid":0,"source":"stand-in","state":null}"#,
+        )
+        .unwrap();
+        assert_eq!((s.source.as_str(), s.argv.len()), ("stand-in", 3));
+        // the record reads back strictly
+        assert!(
+            serde_json::from_str::<Running>(r#"{"exe":"/bin/sleep","argv":[],"pid":3}"#).is_err()
         );
     }
 
