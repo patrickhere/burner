@@ -290,6 +290,11 @@ cp "$(command -v dash)" /usr/local/bin/burner
 /usr/local/bin/burner -c 'sleep 300; :' run & w=$!
 /usr/local/bin/burner -c 'sleep 300; :' ls & w2=$!
 /usr/local/bin/burner -c 'sleep 300; :' -H box run & w3=$!
+# each has exec'd before the binary is replaced under it
+for _ in $(seq 100); do
+    n=0; for p in $w $w2 $w3; do [ "$(readlink /proc/$p/exe)" = /usr/local/bin/burner ] && n=$((n + 1)); done
+    [ "$n" = 3 ] && break; sleep 0.1
+done
 cp /tmp/burner-script /usr/local/bin/burner.new && mv -f /usr/local/bin/burner.new /usr/local/bin/burner
 sleep 1
 check "  the stand-ins run the replaced binary" sh -c "for p in $w $w2 $w3; do readlink /proc/\$p/exe | grep -qx '/usr/local/bin/burner (deleted)' || exit 1; done"
