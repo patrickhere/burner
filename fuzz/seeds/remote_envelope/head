@@ -1,0 +1,1 @@
+{"record": 1, "burner": "0.3.1\u001b[2J", "id": "burner-aaaaaaaaaaaa", "host": "far\nhost", "shell": false, "command": "echo\nhi\t\u001b]52;c;x\u0007", "img": "alpine\r", "net": "web", "tag": "t\u0085", "owner": 0, "started_unix": 1, "secs": 1.0, "exit": 0, "outcome": "exited", "rc": 0, "allowed": null, "blocked": null, "newer": 1}

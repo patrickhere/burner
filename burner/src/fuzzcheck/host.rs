@@ -2,11 +2,18 @@
 //! network log's producers parse
 
 use std::io::Cursor;
+use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
 
-use std::time::Instant;
+use serde_json::Value;
 
 use super::Check;
+use crate::config::Config;
+use crate::net::Mode;
+use crate::netlog::{self, Collector, DnsInfo, Event, FILE_CAP, Kind, LINE_CAP, NetCounts, NetLog};
+use crate::netmodel::{Model, Platform, Verdict};
 use crate::output::{Screen, TermFilter, TtyEscape, escape_controls, escape_for};
+use crate::remote::frame::Frames;
 use crate::result::{self, Layout, Meta, accept_meta};
 use crate::run::console::{HaltLine, Markers, Splitter};
 
@@ -18,6 +25,11 @@ pub const TARGETS: &[(&str, Check)] = &[
     ("tty_escape", tty_escape),
     ("console_markers", console_markers),
     ("halt_line", halt_line),
+    ("dns", dns),
+    ("nflog_batch", nflog_batch),
+    ("producer_lines", producer_lines),
+    ("remote_frames", remote_frames),
+    ("remote_envelope", remote_envelope),
 ];
 
 /// the parser child's answer on stdout, as the parent reads it: at most 64K
@@ -445,6 +457,264 @@ pub fn halt_line(data: &[u8]) {
     let mut out: Vec<u8> = pieces.iter().flat_map(|p| h.feed(p)).collect();
     out.extend(h.release());
     assert_eq!(out, body);
+}
+
+/// a dns message as the reader and macnet parse it: every name in the
+/// escaped form the collector checks again, no more records than the cap
+pub fn dns(data: &[u8]) {
+    if let Ok(q) = crate::dns::parse_query(data) {
+        assert!(crate::dns::shown_name_ok(&q.name), "{:?}", q.name);
+    }
+    if let Ok(a) = crate::dns::parse_response(data) {
+        assert!(crate::dns::shown_name_ok(&a.name), "{:?}", a.name);
+        assert!(a.records.len() <= 16);
+        for r in &a.records {
+            if let crate::dns::Data::Cname(n) = r {
+                assert!(crate::dns::shown_name_ok(n), "{n:?}");
+            }
+        }
+    }
+    for d in [DnsInfo::query(data, 7), DnsInfo::response(data)] {
+        assert!(d.malformed == d.name.is_none());
+        let line = netlog::Line::Answer {
+            dst: Ipv4Addr::new(9, 9, 9, 9),
+            sport: 1,
+            dns: d,
+        };
+        let s = serde_json::to_string(&line).expect("it serializes");
+        assert!(s.len() > LINE_CAP || netlog::accept_line(&s) == Some(line));
+    }
+}
+
+/// one read from the nflog socket: never more lines than messages, and
+/// every line the collector takes back as the reader meant it, or one too
+/// long that it counts as invalid
+pub fn nflog_batch(data: &[u8]) {
+    let mut out = Vec::new();
+    crate::nflog::parse_batch(data, &mut out);
+    let (mut b, mut msgs) = (data, 0);
+    while b.len() >= 16 {
+        let len = u32::from_ne_bytes(b[..4].try_into().expect("4 bytes")) as usize;
+        if len < 16 || len > b.len() {
+            break;
+        }
+        msgs += 1;
+        b = b.get((len + 3) & !3..).unwrap_or(&[]);
+    }
+    assert!(
+        out.len() <= msgs,
+        "{} lines from {msgs} messages",
+        out.len()
+    );
+    for l in out {
+        let s = serde_json::to_string(&l).expect("it serializes");
+        assert!(
+            s.len() > LINE_CAP || netlog::accept_line(&s) == Some(l),
+            "{s}"
+        );
+    }
+}
+
+/// one line of burner's text: no control character at all, so a guest's
+/// or a far end's words can't start a line of their own or move the cursor
+fn one_line(l: &str) {
+    assert!(
+        !l.chars()
+            .any(|c| c.is_control() || ('\u{80}'..='\u{9f}').contains(&c)),
+        "{l:?}"
+    );
+}
+
+/// a log's words, as the summary and burner log print them
+fn log_words(log: &NetLog) {
+    for l in netlog::summary_lines(log)
+        .iter()
+        .chain(&netlog::report_lines(log))
+    {
+        one_line(l);
+    }
+    for l in netlog::table(log).lines() {
+        one_line(l);
+    }
+}
+
+/// lines as a producer (the reader, macnet) writes them, folded into a run's
+/// log: it serializes and reads back strictly, stays under the file cap,
+/// its counts add up to its rows, and its words are one line each
+pub fn producer_lines(data: &[u8]) {
+    let Some((&flags, data)) = data.split_first() else {
+        return;
+    };
+    let mode = if flags & 1 == 0 {
+        Mode::Web
+    } else {
+        Mode::Open
+    };
+    let platform = if flags & 2 == 0 {
+        Platform::Linux
+    } else {
+        Platform::Mac
+    };
+    let model = Model::new(&Config::default(), mode, platform, Vec::new());
+    let t0 = Instant::now();
+    let mut c = Collector::new(model, Ipv4Addr::new(172, 29, 217, 2), t0);
+    let mut n = 0;
+    for line in data.split(|&b| b == b'\n') {
+        n += 1;
+        match std::str::from_utf8(line) {
+            Ok(s) => c.take(s, t0 + Duration::from_millis(n)),
+            Err(_) => c.invalid += 1,
+        }
+    }
+    let check = match (flags >> 2) & 3 {
+        0 => netlog::Check::Linux(None),
+        1 => netlog::Check::Mac(true),
+        2 => netlog::Check::Mac(false),
+        _ => netlog::Check::Linux(Some(NetCounts {
+            tries: c.tries_seen,
+            over: 0,
+            up: c.up_seen,
+            down: c.down_seen,
+        })),
+    };
+    let log = c.finish(
+        "burner-000000000000",
+        mode.name(),
+        "linux",
+        Some(0),
+        0,
+        t0 + Duration::from_millis(n + 1),
+        check,
+    );
+    let bytes = serde_json::to_vec(&log).expect("it serializes");
+    assert!(bytes.len() <= FILE_CAP);
+    let back: NetLog = serde_json::from_slice(&bytes).expect("it reads back strictly");
+    assert_eq!(back, log);
+    let sum = |f: &dyn Fn(&Event) -> bool| -> u64 {
+        log.events.iter().filter(|e| f(e)).map(|e| e.count).sum()
+    };
+    let s = &log.summary;
+    assert_eq!(
+        sum(&|e| e.kind == Kind::Conn && e.verdict == Verdict::Allowed),
+        s.allowed
+    );
+    assert_eq!(
+        sum(&|e| e.verdict == Verdict::Blocked) + log.not_itemized,
+        s.blocked_attempts
+    );
+    assert_eq!(
+        log.events
+            .iter()
+            .filter(|e| e.verdict == Verdict::Blocked)
+            .count() as u64,
+        s.blocked
+    );
+    assert_eq!(sum(&|e| e.kind == Kind::Dns), s.dns);
+    assert_eq!(sum(&|e| e.verdict == Verdict::Unknown), s.unknown);
+    for e in &log.events {
+        for n in e.names.iter().chain(&e.name) {
+            assert!(crate::dns::shown_name_ok(n), "{n:?}");
+        }
+    }
+    log_words(&log);
+}
+
+/// the nonce the -H seeds use
+const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+/// a far end's stderr (or a shell's stream) through the -H client's record
+/// finder: the same however it's cut, and with no marker in it the bytes
+/// come out as they went in
+pub fn remote_frames(data: &[u8]) {
+    let Some((&flags, data)) = data.split_first() else {
+        return;
+    };
+    let (pieces, body) = cuts(data);
+    let run = |parts: &[&[u8]]| {
+        let mut f = if flags & 1 == 0 {
+            Frames::new(NONCE)
+        } else {
+            Frames::lines(NONCE)
+        };
+        let (mut out, mut recs) = (Vec::new(), Vec::new());
+        for p in parts {
+            f.feed(p, &mut out, &mut recs);
+        }
+        f.finish(&mut out);
+        (out, recs, f.broken)
+    };
+    let whole = run(&[body]);
+    assert_eq!(whole, run(&pieces), "the far end's stream, cut");
+    let marker = format!("burner-{NONCE} ");
+    if !body.windows(marker.len()).any(|w| w == marker.as_bytes()) {
+        assert_eq!(whole.0, body);
+        assert!(whole.1.is_empty() && whole.2.is_none());
+    }
+}
+
+/// no DEL and no C1 control anywhere in a json value, keys included
+fn no_c1(v: &Value) {
+    let ok = |s: &str| {
+        assert!(
+            !s.chars()
+                .any(|c| c == '\u{7f}' || ('\u{80}'..='\u{9f}').contains(&c)),
+            "{s:?}"
+        )
+    };
+    match v {
+        Value::String(s) => ok(s),
+        Value::Array(a) => a.iter().for_each(no_c1),
+        Value::Object(o) => o.iter().for_each(|(k, v)| {
+            ok(k);
+            no_c1(v)
+        }),
+        _ => {}
+    }
+}
+
+/// json from a far end, as the -H client takes it: what it passes on to
+/// --json is an object with no C1 or DEL in it and the host it named; a
+/// connection log read from it stays under the file cap and prints one
+/// line per line; a run record's head prints without controls
+pub fn remote_envelope(data: &[u8]) {
+    let Ok(s) = std::str::from_utf8(data) else {
+        return;
+    };
+    if let Some(j) = crate::remote::client::forward_json(s, "far") {
+        let v: Value = serde_json::from_str(&j).expect("what it passes on is json");
+        assert!(v.is_object() && v["host"] == "far", "{j}");
+        no_c1(&v);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(s) else {
+        return;
+    };
+    for v in [&v, &v["result"], &v["result"]["network"]] {
+        if let Some(log) = NetLog::lenient(v) {
+            let size = serde_json::to_vec(&log).expect("it serializes").len();
+            assert!(size <= FILE_CAP || log.events.is_empty(), "{size}");
+            log_words(&log);
+        }
+    }
+    if let Some(h) = crate::runlog::lenient_head(v) {
+        for (t, max) in [
+            (Some(&h.burner), 32),
+            (h.host.as_ref(), 255),
+            (Some(&h.img), 64),
+            (Some(&h.net), 16),
+            (h.tag.as_ref(), 64),
+            (Some(&h.outcome), 32),
+            (Some(&h.command), 300),
+        ] {
+            let Some(t) = t else { continue };
+            assert!(t.chars().count() <= max, "{t:?}");
+            assert!(
+                !t.chars().any(|c| (c.is_control() && c != '\n' && c != '\t')
+                    || ('\u{80}'..='\u{9f}').contains(&c)),
+                "{t:?}"
+            );
+        }
+        assert!(!h.command.contains('\n'), "{:?}", h.command);
+    }
 }
 
 #[cfg(test)]
