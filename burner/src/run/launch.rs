@@ -443,10 +443,12 @@ fn run_vm(
     }
     // a shell has no job: its job disk carries the caller's terminal size
     let size = sys::term_size(1).unwrap_or((24, 80));
+    // --net fake: the run's own CA, its cert for the job (X 6.7)
+    let ca_pem = super::netwire::make_ca(id, p.net, p.shell, p.ttl)?;
     if p.shell {
         tty_disk(&job, size)?;
     } else {
-        build_job(&job, &p.cmd, a.input, spool.as_deref())?;
+        build_job(&job, &p.cmd, a.input, spool.as_deref(), ca_pem.as_deref())?;
     }
 
     record::mark(Mark::Queue);
@@ -1380,13 +1382,43 @@ fn tty_disk(path: &Path, size: (u16, u16)) -> Result<()> {
     Ok(())
 }
 
-fn build_job(job: &Path, cmd: &str, mode: Input, spool: Option<&Path>) -> Result<()> {
+/// the guest takes the run's CA before the command: into the system bundle
+/// (or, when the job can't write it, a bundle of its own), where an
+/// installer's update-ca-certificates keeps it, and named in the variables
+/// tools read. a tool that's missing never fails the job (X 6.7, the same
+/// install a protocol 2 init will do)
+const CA_PROLOGUE: &str = r#"if [ -f /job/ca.pem ]; then
+b=/etc/ssl/certs/ca-certificates.crt
+if ! { cat /job/ca.pem >> "$b"; } 2>/dev/null; then b=/tmp/burner-ca.crt; { cat /etc/ssl/certs/ca-certificates.crt /job/ca.pem > "$b"; } 2>/dev/null || b=/job/ca.pem; fi
+{ mkdir -p /usr/local/share/ca-certificates && cp /job/ca.pem /usr/local/share/ca-certificates/burner-run.crt; } 2>/dev/null || :
+export SSL_CERT_FILE="$b" CURL_CA_BUNDLE="$b" REQUESTS_CA_BUNDLE="$b" NODE_EXTRA_CA_CERTS=/job/ca.pem PIP_CERT="$b" GIT_SSL_CAINFO="$b" CARGO_HTTP_CAINFO="$b"
+unset b
+fi
+"#;
+
+fn build_job(
+    job: &Path,
+    cmd: &str,
+    mode: Input,
+    spool: Option<&Path>,
+    ca: Option<&str>,
+) -> Result<()> {
     let f = File::create(job)?;
     let mut b = tar::Builder::new(f);
+    let script = match ca {
+        Some(_) => format!("{CA_PROLOGUE}{cmd}\n"),
+        None => format!("{cmd}\n"),
+    };
     let mut h = tar::Header::new_ustar();
-    h.set_size(cmd.len() as u64 + 1);
+    h.set_size(script.len() as u64);
     h.set_mode(0o644);
-    b.append_data(&mut h, "run.sh", format!("{cmd}\n").as_bytes())?;
+    b.append_data(&mut h, "run.sh", script.as_bytes())?;
+    if let Some(pem) = ca {
+        let mut h = tar::Header::new_ustar();
+        h.set_size(pem.len() as u64);
+        h.set_mode(0o644);
+        b.append_data(&mut h, "ca.pem", pem.as_bytes())?;
+    }
     if let Some(sp) = spool {
         let mut f = File::open(sp)?;
         let mut h = tar::Header::new_ustar();

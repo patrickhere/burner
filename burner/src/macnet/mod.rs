@@ -65,6 +65,10 @@ pub struct MacnetArgs {
     /// blocking: what doesn't fit is counted as lost
     #[arg(long)]
     events: Option<i32>,
+    /// --net fake with the run's CA: a pipe its key comes down once, read
+    /// and closed before the sandbox
+    #[arg(long)]
+    ca_key_fd: Option<i32>,
 }
 
 pub struct Link {
@@ -76,6 +80,8 @@ pub struct Link {
     pub rate: u64,
     pub verbose: bool,
     pub events: Option<i32>,
+    /// fake mode: the run's CA, for the guest's tls
+    pub ca: Option<std::sync::Arc<crate::fakenet::ca::Ca>>,
 }
 
 pub fn main(a: MacnetArgs) -> ExitCode {
@@ -104,6 +110,20 @@ fn start(a: MacnetArgs) -> io::Result<()> {
         ));
     }
     let pol = Policy::new(mode, a.resolver, &block, a.public_ip, (ip, prefix));
+    // the run's CA, read whole and its pipe closed before the sandbox
+    let ca = match a.ca_key_fd {
+        Some(_) if mode != Mode::Fake => return Err(bad("--ca-key-fd is for fake mode")),
+        Some(fd) => {
+            let secret = read_key(fd);
+            // SAFETY: closing the pipe we were handed
+            unsafe { libc::close(fd) };
+            let ca = secret
+                .and_then(|s| crate::fakenet::ca::Ca::from_secret(&s))
+                .ok_or_else(|| bad("--ca-key-fd didn't carry the run's CA"))?;
+            Some(std::sync::Arc::new(ca))
+        }
+        None => None,
+    };
     // fake mode opens nothing on the host at all, so its sandbox allows
     // nothing past the fds it has: no network either
     if mode == Mode::Fake {
@@ -126,8 +146,33 @@ fn start(a: MacnetArgs) -> io::Result<()> {
         rate: a.rate,
         verbose: a.v,
         events: a.events,
+        ca,
     };
     net::run(&args, pol)
+}
+
+/// everything on fd to its end, no more than the CA's pipe ever carries
+fn read_key(fd: i32) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    use crate::fakenet::ca::SECRET_MAX;
+    let mut v = zeroize::Zeroizing::new(vec![0u8; SECRET_MAX + 1]);
+    let mut n = 0;
+    loop {
+        // SAFETY: read into the rest of a live buffer
+        let r = unsafe { libc::read(fd, v[n..].as_mut_ptr().cast(), v.len() - n) };
+        match r {
+            0 => break,
+            r if r > 0 => {
+                n += r as usize;
+                if n > SECRET_MAX {
+                    return None;
+                }
+            }
+            _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+            _ => return None,
+        }
+    }
+    v.truncate(n);
+    Some(v)
 }
 
 fn nofile(want: libc::rlim_t) {
@@ -191,6 +236,17 @@ pub fn spawn(
     if let Some(e) = ev {
         cmd.args(["--events", &e.to_string()]);
     }
+    // the run's CA: its key down a pipe once, and burner run's copy gone
+    let key = match mode {
+        crate::net::Mode::Fake => crate::fakenet::ca::take()
+            .map(|m| key_pipe(&m.secret))
+            .transpose()?,
+        _ => None,
+    };
+    let kfd = key.as_ref().map(|k| k.as_raw_fd());
+    if let Some(k) = kfd {
+        cmd.args(["--ca-key-fd", &k.to_string()]);
+    }
     for b in &cfg.net.block {
         cmd.args(["--block", b]);
     }
@@ -209,9 +265,10 @@ pub fn spawn(
     // SAFETY: close_strays and inherit only call fcntl and close
     unsafe {
         cmd.pre_exec(move || {
-            let keep: Vec<RawFd> = std::iter::once(raw).chain(ev).collect();
+            let keep: Vec<RawFd> = std::iter::once(raw).chain(ev).chain(kfd).collect();
             sys::close_strays(&fds, &keep);
             inherit(raw)?;
+            kfd.map_or(Ok(()), inherit)?;
             ev.map_or(Ok(()), inherit)
         });
     }
@@ -224,9 +281,31 @@ pub fn spawn(
         .current_dir("/")
         .spawn()?;
     drop(fd);
+    drop(key);
     // macnet holds the write end now: the reader sees it close when macnet goes
     drop(events);
     Ok(Proc(child))
+}
+
+/// a pipe holding `secret` and nothing more: its read end (close-on-exec,
+/// spawn clears that for the child), the write end closed
+fn key_pipe(secret: &[u8]) -> io::Result<OwnedFd> {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // SAFETY: pipe into a live array of two
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both fds are new and ours
+    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    for f in [&r, &w] {
+        // SAFETY: fcntl on an fd we own
+        unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    // far less than a pipe holds, so this never waits on the reader
+    std::fs::File::from(w).write_all(secret)?;
+    Ok(r)
 }
 
 /// the resolvers macnet's own dns asks: net.dns's, ipv4 only, since the

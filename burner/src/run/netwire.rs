@@ -92,6 +92,31 @@ struct Live {
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 
+/// `--net fake` for a run: the run's own CA (stream-x.md 2.7), held here
+/// for the process that answers the guest's tls, and its cert for the job.
+/// a shell has no job to install it from yet, so a shell's https shows the
+/// name only, as with fake=sni. None for anything else
+pub(super) fn make_ca(
+    id: &str,
+    mode: Mode,
+    shell: bool,
+    ttl: u32,
+) -> anyhow::Result<Option<String>> {
+    if mode != Mode::Fake || shell {
+        return Ok(None);
+    }
+    let m = crate::fakenet::ca::make(id, ttl).map_err(|e| {
+        super::exit(
+            crate::exit::EXIT_SANDBOX,
+            crate::json::Kind::Net,
+            format!("the run's CA couldn't be made: {e:#}"),
+        )
+    })?;
+    let pem = m.pem.clone();
+    crate::fakenet::ca::hold(m);
+    Ok(Some(pem))
+}
+
 fn live<T>(f: impl FnOnce(&mut Option<Live>) -> T) -> T {
     let mut g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut g)
@@ -546,12 +571,37 @@ pub(super) fn watch_linux(tap: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// a pipe holding `secret` and nothing more: its read end, the write end
+/// closed so the reader sees the end of it
+#[cfg(target_os = "linux")]
+fn key_pipe(secret: &[u8]) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // SAFETY: pipe2 into a live array of two
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both fds are new and ours
+    let (r, w) = unsafe {
+        (
+            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+        )
+    };
+    // far less than a pipe holds, so this never waits on the reader
+    std::fs::File::from(w).write_all(secret)?;
+    Ok(r)
+}
+
 /// linux, as root, with the slot's tap up and its watch on, before the VM
 /// starts: burner's dns for the VM. root makes its sockets (bound to the
 /// slot's gateway address and the tap, and one connected to each upstream)
 /// and starts `burner __gateway` on them under the VM's gateway uid, its
 /// lines folded into the same log as the reader's. one that never says it's
-/// ready ends the run here; one that dies later stops the VM
+/// ready ends the run here; one that dies later stops the VM. with the
+/// run's CA (`--net fake` for a run), its key goes down a pipe to the
+/// gateway once, and this process keeps no copy
 #[cfg(target_os = "linux")]
 pub(super) fn start_gateway(
     cfg: &Config,
@@ -588,7 +638,25 @@ pub(super) fn start_gateway(
     let gu = cfg
         .helper_uid(vm_uid, crate::config::Helper::Gateway)
         .context("the VM's uid is outside jail.uid_base's range")?;
-    let socks = gateway_sockets(s, &ups, mode.fake()).map_err(|e| no_dns(e.to_string()))?;
+    let ca = if mode == Mode::Fake {
+        crate::fakenet::ca::take()
+    } else {
+        None
+    };
+    let ca = ca.as_ref();
+    let mut socks = gateway_sockets(s, &ups, mode.fake()).map_err(|e| no_dns(e.to_string()))?;
+    if let Some(ca) = ca {
+        socks.push((
+            key_pipe(&ca.secret).map_err(|e| no_dns(e.to_string()))?,
+            crate::gateway::KEY,
+        ));
+    }
+    // the tls a fake run's gateway answers: with the CA, or the name only
+    let word = match (mode.fake(), ca.is_some()) {
+        (true, true) => "fake",
+        (true, false) => "fake=sni",
+        _ => mode.name(),
+    };
     // staged above 10 so moving them to 3 to 8 can't clobber each other
     let staged: Vec<(std::os::fd::OwnedFd, i32)> = socks
         .iter()
@@ -602,7 +670,7 @@ pub(super) fn start_gateway(
         .arg(s.guest.to_string())
         .arg(s.host.to_string())
         .arg(ups.len().to_string())
-        .arg(mode.name())
+        .arg(word)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -613,7 +681,8 @@ pub(super) fn start_gateway(
     // SAFETY: dup2, setrlimit, prctl and getppid only, all async-signal-safe
     unsafe {
         cmd.pre_exec(move || {
-            // udp 53 at 3, its tcp listener 4, fake mode's at 5, upstreams from 6
+            // udp 53 at 3, its tcp listener 4, fake mode's at 5, upstreams
+            // from 6, the CA's key at 7
             for &(fd, to) in &raw {
                 crate::sys::dup_to(fd, to)?;
             }
@@ -695,8 +764,8 @@ pub(super) fn start_gateway(
                 upstreams: ups.iter().map(|u| u.to_string()).collect(),
             });
             l.fake_use = mode.fake().then(|| crate::netlog::FakeUse {
-                tls: "sni".into(),
-                ca_sha256: None,
+                tls: if ca.is_some() { "ca" } else { "sni" }.into(),
+                ca_sha256: ca.map(|c| c.sha256.clone()),
             });
         }
     });
@@ -1027,9 +1096,10 @@ pub(super) fn start_mac(
                 upstreams: u.iter().map(|u| u.to_string()).collect(),
             })
     };
+    let sha = crate::fakenet::ca::held_sha256().filter(|_| mode == Mode::Fake);
     let fake_use = mode.fake().then(|| crate::netlog::FakeUse {
-        tls: "sni".into(),
-        ca_sha256: None,
+        tls: if sha.is_some() { "ca" } else { "sni" }.into(),
+        ca_sha256: sha,
     });
     let coll = Arc::new(Mutex::new(Some(Collector::new(
         model,

@@ -924,7 +924,13 @@ impl Gw<'_> {
         let kind = if to_dns {
             LocalKind::Dns(Vec::new())
         } else {
-            let (sess, line) = crate::fakenet::Session::new(gport, dst, port, StdInstant::now());
+            let (sess, line) = crate::fakenet::Session::with_ca(
+                gport,
+                dst,
+                port,
+                StdInstant::now(),
+                self.args.ca.clone(),
+            );
             self.events.send(&line);
             LocalKind::Fake(Box::new(sess))
         };

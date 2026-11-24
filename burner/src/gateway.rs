@@ -10,7 +10,9 @@
 //! gateway's port 53 on the VM's tap, 4 a tcp listener the same, 5 in fake
 //! mode a tcp listener on the gateway's FAKE_PORT that every tcp connection
 //! from the tap is redirected to, 6.. one udp socket connected to each
-//! upstream's port 53 (none in fake mode, which asks nobody). log lines are written
+//! upstream's port 53 (none in fake mode, which asks nobody), and in fake
+//! mode with the run's CA, 7 the pipe its key comes down once, read and
+//! closed before the filter goes on. log lines are written
 //! blocking, before what they say goes anywhere: a run that stops reading
 //! them stops its dns, never gets a lookup it didn't log
 
@@ -67,6 +69,8 @@ fn original_dst(fd: i32) -> Option<(Ipv4Addr, u16)> {
 }
 /// the first upstream; the rest follow
 const UP0: i32 = 6;
+/// fake mode with the run's CA: the pipe its key comes down
+pub const KEY: i32 = 7;
 /// tcp streams from the guest at once, and how long one may idle
 const STREAMS: usize = 8;
 const STREAM_IDLE: Duration = Duration::from_secs(10);
@@ -140,6 +144,30 @@ fn only_these_fds(want: &[i32]) -> bool {
         }
     }
     true
+}
+
+/// everything on KEY to its end, no more than the CA's pipe ever carries
+fn read_key() -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    use crate::fakenet::ca::SECRET_MAX;
+    let mut v = zeroize::Zeroizing::new(vec![0u8; SECRET_MAX + 1]);
+    let mut n = 0;
+    loop {
+        // SAFETY: read into the rest of a live buffer
+        let r = unsafe { libc::read(KEY, v[n..].as_mut_ptr().cast(), v.len() - n) };
+        match r {
+            0 => break,
+            r if r > 0 => {
+                n += r as usize;
+                if n > SECRET_MAX {
+                    return None;
+                }
+            }
+            _ if errno() == libc::EINTR => {}
+            _ => return None,
+        }
+    }
+    v.truncate(n);
+    Some(v)
 }
 
 fn errno() -> i32 {
@@ -275,6 +303,8 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
         return ExitCode::from(2);
     }
     let fake = matches!(mode, "fake" | "fake=sni");
+    // fake on its own is fake with the run's CA, which comes on KEY
+    let with_ca = mode == "fake";
     let policy = match mode {
         "web" | "open" => Policy::Forward { upstreams },
         _ if fake => Policy::Fake { gateway },
@@ -299,15 +329,32 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
     if fake {
         want.push(FAKE);
     }
+    if with_ca {
+        want.push(KEY);
+    }
     want.extend(&ups);
     if !only_these_fds(&want) {
         eprintln!("burner: {GATEWAY_ARG} has an fd it wasn't given, refusing to run");
         return ExitCode::from(2);
     }
     // exec made it dumpable again: nothing else may attach to it or read
-    // its memory
+    // its memory, the CA's key in it
     // SAFETY: prctl with plain integer arguments
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    let ca = if with_ca {
+        let secret = read_key();
+        // SAFETY: closing the key's pipe, which is ours
+        unsafe { libc::close(KEY) };
+        match secret.and_then(|s| crate::fakenet::ca::Ca::from_secret(&s)) {
+            Some(ca) => Some(std::sync::Arc::new(ca)),
+            None => {
+                eprintln!("burner: {GATEWAY_ARG} didn't get the run's CA");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
     // everything it needs up front, before the filter: the seed for its
     // query ids, buffers, the maps' keys
     let mut seed = [0u8; 2];
@@ -527,8 +574,13 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
                         }
                         continue;
                     };
-                    let (s, line) =
-                        crate::fakenet::Session::new(u16::from_be(sa.sin_port), dst, port, now);
+                    let (s, line) = crate::fakenet::Session::with_ca(
+                        u16::from_be(sa.sin_port),
+                        dst,
+                        port,
+                        now,
+                        ca.clone(),
+                    );
                     if !log(std::slice::from_ref(&line)) {
                         return ExitCode::SUCCESS;
                     }
@@ -674,6 +726,24 @@ mod tests {
             }),
             sys
         );
+        // the run's CA under the filter: a leaf made, a handshake, a request
+        // answered inside it
+        let m = crate::fakenet::ca::make("burner-0123456789ab", 60).unwrap();
+        let ca = std::sync::Arc::new(crate::fakenet::ca::Ca::from_secret(&m.secret).unwrap());
+        let tls = || {
+            let (got, _) = crate::fakenet::tests::tls_run(
+                ca.clone(),
+                &[ca.cert()],
+                "get.example.com",
+                &[],
+                b"GET / HTTP/1.1\r\n\r\n",
+            );
+            if !got.starts_with(b"HTTP/1.1 200 OK") {
+                // SAFETY: leaving the forked child
+                unsafe { libc::_exit(4) };
+            }
+        };
+        assert_eq!(attempt(&allow_list, &tls), 0);
         for (what, nr) in [
             ("bind", libc::SYS_bind),
             ("listen", libc::SYS_listen),
