@@ -45,8 +45,21 @@ unit_of() {
     printf '%s' "$u"
 }
 
-set_flag() { mkdir -p "$units" 2>/dev/null && : > "$units/$(unit_of "$1").$2" 2>/dev/null; }
-clear_flag() { rm -f "$units/$(unit_of "$1").$2" 2>/dev/null; }
+# the pretend state. a change that doesn't take fails the call, so what the
+# next question gets is never older than what was said
+set_flag() {
+    f="$units/$(unit_of "$1").$2"
+    { : > "$f" && chmod 0666 "$f"; } 2>/dev/null || state_failed
+}
+clear_flag() {
+    f="$units/$(unit_of "$1").$2"
+    rm -f "$f" 2>/dev/null
+    [ ! -e "$f" ] || state_failed
+}
+state_failed() {
+    echo "burner's $tool stand-in: couldn't keep the state of this call" >&2
+    exit 1
+}
 has_flag() { [ -e "$units/$(unit_of "$1").$2" ]; }
 
 case ${0##*/} in

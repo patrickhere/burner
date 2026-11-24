@@ -555,9 +555,11 @@ mod linux {
     }
 
     /// reads every datagram that's there now, or until a signal says stop
-    fn drain(fd: &OwnedFd, st: &mut State, buf: &mut [u8]) {
+    /// reads until the socket is empty. `last`: the final pass after
+    /// SIGTERM, which reads on (the job is gone, the queue is finite)
+    fn drain(fd: &OwnedFd, st: &mut State, buf: &mut [u8], last: bool) {
         loop {
-            if STOP.load(Ordering::Relaxed) {
+            if !last && STOP.load(Ordering::Relaxed) {
                 return;
             }
             let mut from = nl_addr(0, 0);
@@ -632,6 +634,17 @@ mod linux {
                 .flatten(),
         };
         let mut buf = vec![0u8; 16 << 10];
+        // subscribed: guest init waits for this before it starts the job,
+        // so no exec of the job's comes before the listener is there
+        let ready = {
+            let mut r = out.clone();
+            r.push(".ready");
+            r
+        };
+        if std::fs::write(&ready, b"ready\n").is_err() {
+            write_end(out, "END error=ready\n");
+            return ExitCode::from(1);
+        }
         while !STOP.load(Ordering::Relaxed) {
             let mut p = libc::pollfd {
                 fd: fd.as_raw_fd(),
@@ -642,9 +655,29 @@ mod linux {
             // once a second flush prompt
             let r = unsafe { libc::poll(&mut p, 1, 100) };
             if r > 0 {
-                drain(&fd, &mut st, &mut buf);
+                drain(&fd, &mut st, &mut buf, false);
             }
             st.out.tick();
+        }
+        // what the kernel queued before the job ended is still the job's:
+        // read it all before the counts are final. drain stops at EAGAIN; a
+        // socket that never goes quiet within 2s counts as lost
+        let until = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let mut p = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one pollfd we own
+            if unsafe { libc::poll(&mut p, 1, 50) } <= 0 {
+                break;
+            }
+            drain(&fd, &mut st, &mut buf, true);
+            if Instant::now() >= until {
+                st.counts.lost += 1;
+                break;
+            }
         }
         st.out.flush();
         write_end(out, &end_line(&st.counts, started.elapsed()));

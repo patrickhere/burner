@@ -75,13 +75,16 @@ fn run(cfg: &Config, p: &Plan, id: &str, uid: u32, dns: &str) -> Result<Option<F
     let name = cgroup::inspector(id);
     let (mut child, raw, dir) = launch_vm(cfg, p, id, &name, uid, dns).map_err(failed)?;
     let deadline = Instant::now() + Duration::from_secs(HOST_SECS);
-    {
-        let led = Ledger::open(&cfg.paths.state).map_err(failed)?;
+    let marked = Ledger::open(&cfg.paths.state).and_then(|led| {
         led.update(id, |v| {
             v.status = Status::Inspecting;
             v.deadline_boot = Some(sys::boottime() + HOST_SECS as f64);
         })
-        .map_err(failed)?;
+    });
+    // a VM nobody's watching never stays up
+    if let Err(e) = marked {
+        stop(&mut child, &name);
+        return Err(failed(e));
     }
     // the console is drained, never shown: the inspector says nothing to you
     if let Some(mut out) = child.stdout.take() {
@@ -242,6 +245,10 @@ fn launch_vm(
         .create_new(true)
         .mode(0o600)
         .open(jail.join("firecracker.log"))?;
+    // the parser's files go next to the run's, which the wrapper owns. made
+    // before the VMM, so nothing after it can fail
+    let dir = cfg.paths.root.join("run").join(id).join("inspect");
+    fs::create_dir(&dir)?;
     let bin = fs::canonicalize(cfg.paths.root.join("bin")).context("no firecracker installed")?;
     let mut jailer = Command::new(bin.join("jailer"));
     jailer.process_group(0);
@@ -286,9 +293,6 @@ fn launch_vm(
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .spawn()
         .context("starting the inspector's jailer")?;
-    // the parser's files go next to the run's, which the wrapper owns
-    let dir = cfg.paths.root.join("run").join(id).join("inspect");
-    fs::create_dir(&dir)?;
     Ok((child, raw_fd, dir))
 }
 
@@ -341,7 +345,9 @@ fn launch_vm(
             Ok(())
         });
     }
-    let until = sys::boottime() + HOST_SECS as f64 + 5.0;
+    let out = cfg.paths.root.join("run").join(id).join("inspect");
+    fs::create_dir(&out)?;
+    let until = sys::boottime() + HOST_SECS as f64;
     let child = vmm
         .arg("vmm-krun")
         .arg("--kernel")
@@ -373,8 +379,6 @@ fn launch_vm(
         let _ = child.wait();
         return Err(e).context("recording the inspector's VMM");
     }
-    let out = cfg.paths.root.join("run").join(id).join("inspect");
-    fs::create_dir(&out)?;
     Ok((child, raw_fd, out))
 }
 

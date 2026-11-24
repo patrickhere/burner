@@ -401,8 +401,9 @@ start_result() {
         # root's calls and the burner user's (--user) go in the one log
         : > /run/burner/services
         chmod 0666 /run/burner/services
+        # no sticky bit: a flag root set, the burner user can clear
         mkdir -p /run/burner/units
-        chmod 1777 /run/burner/units
+        chmod 0777 /run/burner/units
     fi
 
     # raw console: no \n -> \r\n, so the live bytes match the log exactly
@@ -612,10 +613,20 @@ run_job() {
         # whether this image can be looked at after (--report)
         [ "$proto" = 2 ] && [ -x "$GUEST" ] && echo yes > /result/helper
         # the exec listener, outside the job's namespaces, before the job
+        # it says when it's subscribed; one that doesn't within 2s goes, and
+        # the report says the listener didn't start
         if [ -n "$report" ] && [ -x "$GUEST" ]; then
             "$GUEST" procs ${jobns:+--job-ns} /result/procs 2>/dev/null &
             procs_pid=$!
-            sleep 0.1
+            n=0
+            while [ ! -e /result/procs.ready ] && [ "$n" -lt 40 ]; do sleep 0.05; n=$((n + 1)); done
+            if [ ! -e /result/procs.ready ]; then
+                kill -KILL "$procs_pid" 2>/dev/null
+                wait "$procs_pid" 2>/dev/null
+                procs_pid=""
+                rm -f /result/procs /result/procs.end
+            fi
+            rm -f /result/procs.ready
         fi
         # when the job starts, by the clock the stand-in's lines use
         [ "$proto" = 2 ] && cut -d ' ' -f 1 /proc/uptime > /result/t0 2>/dev/null

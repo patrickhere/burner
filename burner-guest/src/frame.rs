@@ -54,6 +54,19 @@ fn readable(ms: i32) -> bool {
     unsafe { libc::poll(&mut p, 1, ms) > 0 }
 }
 
+/// one write per frame: a tty write keeps it whole
+fn send(out: &mut impl Write, f: &[u8]) -> io::Result<()> {
+    out.write_all(f)?;
+    out.flush()
+}
+
+/// the live view lost bytes: guest init's capture fails, and burner prints
+/// all of err.txt instead of trusting the first 64K went out
+fn failed() -> ExitCode {
+    let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+    ExitCode::from(1)
+}
+
 pub fn main(args: &[std::ffi::OsString]) -> ExitCode {
     let Some(token) = args
         .first()
@@ -69,23 +82,28 @@ pub fn main(args: &[std::ffi::OsString]) -> ExitCode {
         // an open line waits a moment for the rest, then goes out as it is
         if !buf.is_empty() && !readable(QUIET_MS) {
             for f in frames(token, &mut buf, true) {
-                let _ = out.write_all(&f).and_then(|()| out.flush());
+                if send(&mut out, &f).is_err() {
+                    return failed();
+                }
             }
         }
         let n = match input.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => return failed(),
         };
         buf.extend_from_slice(&chunk[..n]);
         for f in frames(token, &mut buf, false) {
-            // one write per frame: a tty write keeps it whole
-            let _ = out.write_all(&f).and_then(|()| out.flush());
+            if send(&mut out, &f).is_err() {
+                return failed();
+            }
         }
     }
     for f in frames(token, &mut buf, true) {
-        let _ = out.write_all(&f).and_then(|()| out.flush());
+        if send(&mut out, &f).is_err() {
+            return failed();
+        }
     }
     ExitCode::SUCCESS
 }
