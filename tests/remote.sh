@@ -595,7 +595,7 @@ ev = {"t": 0.5, "last": 0.5, "count": 1, "dir": "out", "kind": "conn", "proto": 
       "verdict": "allowed", "reason": None, "detail": None, "outcome": "answered", "names": ["github.com\u009b31m"],
       "bytes_up": None, "bytes_down": None, "name": None, "qtype": None, "rcode": None, "answers": [], "malformed": False}
 blocked = dict(ev, verdict="blocked", reason="geo", detail="a reason from later\u0085", outcome=None, dst="10.0.0.1", names=[])
-http = dict(ev, kind="http", path="/x")
+http = dict(ev, kind="quic", path="/x")
 net = {"id": "burner-feedfacecafe", "net": "web", "platform": "linux", "owner": 1000, "started_unix": 1795000000, "secs": 1.0,
        "complete": True, "lost": 0, "not_itemized": 0, "invalid": 0, "newer": 1,
        "summary": {"allowed": 2, "blocked": 1, "blocked_attempts": 1, "dns": 0, "unknown": 0, "http": 1},
@@ -666,6 +666,65 @@ BURNER_HOST=fake "$B" -H local log --list --from fake2 >"$T/lg3" 2>&1; rlo=$?
 # under its own line. the stand-in itself is the protocol part's to change
 
 # ---- 0.4: fake net and burner's dns rows from the far end
+
+# a far end's fake-mode rows: http requests with escapes and line breaks
+# in the path and headers, a tls row with a hostile sni. the client keeps
+# them, its json has no C1 or ESC, and burner log prints one line per row
+python3 -I - "$T" <<'PY'
+import json, sys
+t = sys.argv[1]
+base = {"t": 0.4, "last": 0.4, "count": 1, "dir": "out", "proto": "tcp", "dst": "172.29.217.1", "port": 443,
+        "verdict": "faked", "reason": None, "detail": "answered by burner", "outcome": "answered", "names": ["x"],
+        "bytes_up": 10, "bytes_down": 7, "name": None, "qtype": None, "rcode": None, "answers": [], "malformed": False}
+req = {"method": "GET", "path": "/a\nburner: net web: 0 connections\u001b[2J", "headers": [["host", "h\u009b31m"], ["x", "1\r\n2"]],
+       "body_bytes": 3, "body_start": "b\u0085", "cut": False}
+http = dict(base, kind="http", port=80, requests=[req], tls=None, first_bytes=None)
+tls = dict(base, kind="tls", tls={"sni": "evil\u001b]0;t\u0007.example", "alpn": ["h2"], "decrypted": False}, requests=[], first_bytes=None)
+dns = dict(base, kind="dns", port=53, name="a.example", qtype="A", answers=["172.29.217.1"], tls=None, requests=[], first_bytes=None)
+net = {"id": "burner-fa4efa4efa4e", "net": "fake", "platform": "linux", "owner": 1000, "started_unix": 1795000000, "secs": 1.0,
+       "complete": True, "lost": 0, "not_itemized": 0, "invalid": 0,
+       "summary": {"allowed": 0, "blocked": 0, "blocked_attempts": 0, "dns": 1, "unknown": 0, "faked": 2},
+       "events": [http, tls, dns], "dns": {"via": "burner", "source": "fake", "upstreams": []},
+       "fake": {"tls": "sni", "ca_sha256": None}}
+res = {"id": "burner-fa4efa4efa4e", "outcome": "exited", "rc": 0, "secs": 1.0,
+       "vm": {"img": "alpine", "net": "fake", "tag": None, "backend": "firecracker"}, "network": net}
+env = {"schema": 1, "burner": "9.9.9", "command": "run", "host": None, "exit": 0, "ok": True, "result": res, "errors": [], "warnings": []}
+open(t + "/fake3.json", "w").write(json.dumps(env))
+PY
+cat > "$T/fake3-burner" <<EOF
+#!/bin/sh
+if [ "\$1" = --version ]; then echo "$VERSION"; exit 0; fi
+T=$T
+EOF
+cat >> "$T/fake3-burner" <<'EOF'
+n=
+while [ $# -gt 0 ]; do case $1 in --remote) n=${2#1:}; shift 2 ;; --) break ;; *) shift ;; esac; done
+printf 'burner-%s status %s\n' "$n" "$(cat "$T/fake3.json")" >&2
+exit 0
+EOF
+chmod 755 "$T/fake3-burner"
+printf '\n[hosts.fake3]\naddrs = ["lo"]\nburner = "%s"\n' "$T/fake3-burner" >> "$T/xdg/burner/hosts.toml"
+"$B" -H fake3 run --net fake --json-fd 3 -- 'true' </dev/null >/dev/null 2>"$T/e.f3" 3>"$T/f3.out"; rc=$?
+"$B" log burner-fa4efa4efa4e >"$T/f3.txt" 2>/dev/null; rt=$?
+python3 -I - "$T" "$rc" "$rt" <<'PY'
+import json, sys
+t, rc, rt = sys.argv[1:]
+assert rc == "0" and rt == "0", (rc, rt)
+raw = open(t + "/f3.out", "rb").read()
+for b in [b"\x1b"] + [bytes([0xc2, c]) for c in range(0x80, 0xa0)]:
+    assert b not in raw, b
+n = json.loads(raw)["result"]["network"]
+assert [e["kind"] for e in n["events"]] == ["http", "tls", "dns"] and n["fake"]["tls"] == "sni", n["events"]
+txt = open(t + "/f3.txt", "rb").read()
+assert b"\x1b" not in txt and not any(bytes([0xc2, c]) in txt for c in range(0x80, 0xa0)), txt[:300]
+lines = [l for l in txt.decode().split("\n") if l.strip()]
+# the path's line break didn't start a line of its own
+assert not any(l.startswith("burner: net web") for l in lines), lines
+assert any("faked" in l and "http" in l for l in lines) and any("faked" in l and "tls" in l for l in lines), lines
+PY
+r=$?
+if [ "$r" = 0 ]; then ok "fake rows from a far end: kept, no C1 or ESC in the json, one line each in burner log"
+else bad "fake rows from a far end" "rc=$rc $(short "$T/e.f3") $(head -c 300 "$T/f3.txt")"; fi
 
 # ---- 0.4: protocol 2 over -H, split output, the report's copies
 
@@ -836,6 +895,23 @@ grep -q "^warn  doctor .*older than burner 0.3.1 and doesn't cover burner doctor
 # ---- 0.4 against the real burner, one place per part
 
 # ---- 0.4: fake net and burner's dns over -H
+
+# fake mode over -H: the far end does it all, the client gets its summary
+# and its rows, and nothing left there either
+"$B" -H lo run --net fake --json-fd 3 -- 'curl -s -m 5 -o /dev/null -w "%{http_code}" http://198.51.100.9:8080/x' </dev/null >"$T/rf.out" 2>"$T/rf.err" 3>"$T/rf.js"; rc=$?
+python3 -I - "$T" "$rc" <<'PY'
+import json, sys
+t, rc = sys.argv[1:]
+d = json.load(open(t + "/rf.js"))
+n = d["result"]["network"]
+ok = rc == "0" and open(t + "/rf.out").read() == "200" and d["host"] == "lo" and n["net"] == "fake" \
+    and any(e["kind"] == "http" and e["verdict"] == "faked" and e["dst"] == "198.51.100.9" for e in n["events"]) \
+    and "burner: net fake: nothing left this machine" in open(t + "/rf.err").read()
+sys.exit(0 if ok else 1)
+PY
+r=$?
+if [ "$r" = 0 ]; then ok "real: --net fake over -H, the far end answers and logs, the client shows it"
+else bad "real fake over -H" "rc=$rc $(short "$T/rf.err")"; fi
 
 # ---- 0.4: protocol 2 over -H, split output, the report's copies
 

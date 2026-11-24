@@ -29,6 +29,9 @@ const READY_WAIT: Duration = Duration::from_secs(10);
 pub const READER_DIED: &str =
     "the network log reader stopped, VM stopped so nothing goes unrecorded";
 
+/// what the run says when burner's dns went away under a running VM
+pub const GATEWAY_DIED: &str = "burner's dns stopped, VM stopped so nothing goes unrecorded";
+
 /// and when it was there but stopped passing messages on
 #[cfg(target_os = "linux")]
 const READER_STALLED: &str =
@@ -76,9 +79,44 @@ struct Live {
     thread: Option<JoinHandle<()>>,
     /// linux: the stall watchdog
     watch: Option<JoinHandle<()>>,
+    /// linux: burner's dns for the VM, its log lines' thread, and whether it
+    /// went away under a running VM
+    gw: Option<Child>,
+    gw_thread: Option<JoinHandle<()>>,
+    gw_died: Arc<AtomicBool>,
+    /// how the VM's dns goes, for the log
+    dns_use: Option<crate::netlog::DnsUse>,
+    /// --net fake: how https is answered
+    fake_use: Option<crate::netlog::FakeUse>,
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+
+/// `--net fake` for a run: the run's own CA (stream-x.md 2.7), held here
+/// for the process that answers the guest's tls, and its cert for the job.
+/// a shell has no job to install it from yet, so a shell's https shows the
+/// name only, as with fake=sni. None for anything else. it's made before
+/// the run queues for a slot, so it's good for the longest wait as well as
+/// the run's time limit
+pub(super) fn make_ca(id: &str, p: &super::plan::Plan) -> anyhow::Result<Option<String>> {
+    if p.net != Mode::Fake || p.shell {
+        return Ok(None);
+    }
+    let good_for = p.ttl.saturating_add(p.wait_secs);
+    let m = crate::fakenet::ca::no_dumps()
+        .map_err(anyhow::Error::from)
+        .and_then(|()| crate::fakenet::ca::make(id, good_for))
+        .map_err(|e| {
+            super::exit(
+                crate::exit::EXIT_SANDBOX,
+                crate::json::Kind::Net,
+                format!("the run's CA couldn't be made: {e:#}"),
+            )
+        })?;
+    let pem = m.pem.clone();
+    crate::fakenet::ca::hold(m);
+    Ok(Some(pem))
+}
 
 fn live<T>(f: impl FnOnce(&mut Option<Live>) -> T) -> T {
     let mut g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -94,6 +132,20 @@ fn pump(
     last: Arc<Mutex<Instant>>,
     ready: Arc<AtomicBool>,
     on_eof: impl FnOnce(),
+) {
+    pump_as(src, coll, said, last, ready, on_eof, false)
+}
+
+/// pump, for the gateway process when `gateway`: only its own kinds of
+/// line count, see Collector::take_gateway
+fn pump_as(
+    src: impl Read,
+    coll: Arc<Mutex<Option<Collector>>>,
+    said: Arc<AtomicU64>,
+    last: Arc<Mutex<Instant>>,
+    ready: Arc<AtomicBool>,
+    on_eof: impl FnOnce(),
+    gateway: bool,
 ) {
     let mut r = BufReader::with_capacity(64 << 10, src);
     let mut buf = Vec::with_capacity(LINE_CAP + 1);
@@ -116,6 +168,11 @@ fn pump(
         let Some(c) = g.as_mut() else { continue };
         if buf.last() != Some(&b'\n') {
             c.invalid += 1;
+            // the gateway's lines have no counter behind them: one cut off
+            // is a record lost
+            if gateway {
+                c.gateway_lost = c.gateway_lost.saturating_add(1);
+            }
             drop(g);
             // the rest of an overlong line
             let mut skip = Vec::new();
@@ -132,6 +189,10 @@ fn pump(
         match std::str::from_utf8(&buf[..buf.len() - 1]) {
             Ok(s) => {
                 let lost = c.lost;
+                if gateway {
+                    c.take_gateway(s, now);
+                    continue;
+                }
                 c.take(s, now);
                 // what the producer says itself was lost, kept apart from
                 // the gaps in nflog's numbering, under the collector's lock
@@ -511,6 +572,366 @@ pub(super) fn watch_linux(tap: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// a pipe holding `secret` and nothing more: its read end, the write end
+/// closed so the reader sees the end of it
+#[cfg(target_os = "linux")]
+fn key_pipe(secret: &[u8]) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // SAFETY: pipe2 into a live array of two
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both fds are new and ours
+    let (r, w) = unsafe {
+        (
+            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+        )
+    };
+    // far less than a pipe holds, so this never waits on the reader
+    std::fs::File::from(w).write_all(secret)?;
+    Ok(r)
+}
+
+/// linux, as root, with the slot's tap up and its watch on, before the VM
+/// starts: burner's dns for the VM. root makes its sockets (bound to the
+/// slot's gateway address and the tap, and one connected to each upstream)
+/// and starts `burner __gateway` on them under the VM's gateway uid, its
+/// lines folded into the same log as the reader's. one that never says it's
+/// ready ends the run here; one that dies later stops the VM. with the
+/// run's CA (`--net fake` for a run), its key goes down a pipe to the
+/// gateway once, and this process keeps no copy
+#[cfg(target_os = "linux")]
+pub(super) fn start_gateway(
+    cfg: &Config,
+    id: &str,
+    s: &crate::net::Slot,
+    mode: Mode,
+    vm_uid: u32,
+) -> anyhow::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    use anyhow::Context;
+
+    let no_dns = |why: String| {
+        super::exit(
+            crate::exit::EXIT_SANDBOX,
+            crate::json::Kind::Net,
+            format!("burner's dns didn't start, no network without it ({why})"),
+        )
+    };
+    // fake mode asks nobody
+    let ups = if mode.fake() {
+        Vec::new()
+    } else {
+        crate::net::dns_upstreams(cfg).map_err(|e| {
+            super::exit(
+                crate::exit::EXIT_SANDBOX,
+                crate::json::Kind::Net,
+                format!("{e:#}"),
+            )
+        })?
+    };
+    let gu = cfg
+        .helper_uid(vm_uid, crate::config::Helper::Gateway)
+        .context("the VM's uid is outside jail.uid_base's range")?;
+    let ca = if mode == Mode::Fake {
+        crate::fakenet::ca::take()
+    } else {
+        None
+    };
+    let ca = ca.as_ref();
+    let mut socks = gateway_sockets(s, &ups, mode.fake()).map_err(|e| no_dns(e.to_string()))?;
+    if let Some(ca) = ca {
+        socks.push((
+            key_pipe(&ca.secret).map_err(|e| no_dns(e.to_string()))?,
+            crate::gateway::KEY,
+        ));
+    }
+    // the tls a fake run's gateway answers: with the CA, or the name only
+    let word = match (mode.fake(), ca.is_some()) {
+        (true, true) => "fake",
+        (true, false) => "fake=sni",
+        _ => mode.name(),
+    };
+    // staged above 10 so moving them to 3 to 8 can't clobber each other
+    let staged: Vec<(std::os::fd::OwnedFd, i32)> = socks
+        .iter()
+        .map(|(f, to)| crate::sys::dup_above(f.as_raw_fd(), 10).map(|f| (f, *to)))
+        .collect::<std::io::Result<_>>()
+        .map_err(|e| no_dns(e.to_string()))?;
+    let raw: Vec<(i32, i32)> = staged.iter().map(|(f, to)| (f.as_raw_fd(), *to)).collect();
+    let parent = std::process::id() as libc::pid_t;
+    let mut cmd = Command::new(crate::sys::self_exe());
+    cmd.arg(crate::gateway::GATEWAY_ARG)
+        .arg(s.guest.to_string())
+        .arg(s.host.to_string())
+        .arg(ups.len().to_string())
+        .arg(word)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_clear()
+        .current_dir("/")
+        .uid(gu)
+        .gid(gu);
+    // SAFETY: dup2, setrlimit, prctl and getppid only, all async-signal-safe
+    unsafe {
+        cmd.pre_exec(move || {
+            // udp 53 at 3, its tcp listener 4, fake mode's at 5, upstreams
+            // from 6, the CA's key at 7
+            for &(fd, to) in &raw {
+                crate::sys::dup_to(fd, to)?;
+            }
+            // nothing else gets through: an fd burner run was handed open
+            // without close-on-exec (a connected socket from whoever started
+            // it) would be one more socket a taken-over gateway could send on
+            close_all_but(&raw)?;
+            crate::sys::limit_child(&[
+                (libc::RLIMIT_AS, 256 << 20),
+                (libc::RLIMIT_NOFILE, 64),
+                (libc::RLIMIT_NPROC, 0),
+                (libc::RLIMIT_CORE, 0),
+                (libc::RLIMIT_FSIZE, 0),
+            ])?;
+            // never outlives the run, even one killed with SIGKILL
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 || libc::getppid() != parent
+            {
+                return Err(std::io::Error::other("parent gone"));
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| no_dns(e.to_string()))?;
+    drop((socks, staged));
+    let out = child.stdout.take().context("the gateway's pipe")?;
+    let Some((coll, last, stopping)) = live(|l| {
+        l.as_ref()
+            .map(|l| (l.coll.clone(), l.last.clone(), l.stopping.clone()))
+    }) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!("the network log isn't running");
+    };
+    let died = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let (died, ready, stopping, id) = (
+            died.clone(),
+            ready.clone(),
+            stopping.clone(),
+            id.to_string(),
+        );
+        let said = Arc::new(AtomicU64::new(0));
+        std::thread::spawn(move || {
+            pump_as(
+                out,
+                coll,
+                said,
+                last,
+                ready,
+                || {
+                    if !stopping.load(Ordering::SeqCst) {
+                        died.store(true, Ordering::SeqCst);
+                        crate::cgroup::kill(&id);
+                        super::admin::log_line(&format!("{id}: {GATEWAY_DIED}"));
+                    }
+                },
+                true,
+            )
+        })
+    };
+    let until = Instant::now() + READY_WAIT;
+    while !ready.load(Ordering::SeqCst) && !died.load(Ordering::SeqCst) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ok = ready.load(Ordering::SeqCst) && !died.load(Ordering::SeqCst);
+    live(|l| {
+        if let Some(l) = l.as_mut() {
+            l.gw = Some(child);
+            l.gw_thread = Some(thread);
+            l.gw_died = died;
+            l.dns_use = Some(crate::netlog::DnsUse {
+                via: "burner".into(),
+                source: if mode.fake() {
+                    "fake".into()
+                } else {
+                    crate::net::dns_source(cfg).into()
+                },
+                upstreams: ups.iter().map(|u| u.to_string()).collect(),
+            });
+            l.fake_use = mode.fake().then(|| crate::netlog::FakeUse {
+                tls: if ca.is_some() { "ca" } else { "sni" }.into(),
+                ca_sha256: ca.map(|c| c.sha256.clone()),
+            });
+        }
+    });
+    if !ok {
+        return Err(no_dns("it never said it was ready".into()));
+    }
+    Ok(())
+}
+
+/// in a forked child, after the dup2s: close every fd from 3 up but the
+/// ones `kept` moved there. close_range where the kernel has it (5.9 and
+/// up), else one close per fd up to the fd limit. async-signal-safe
+#[cfg(target_os = "linux")]
+fn close_all_but(kept: &[(i32, i32)]) -> std::io::Result<()> {
+    let top = kept.iter().map(|&(_, to)| to).max().unwrap_or(2);
+    // SAFETY: close and close_range only touch the child's fd table
+    unsafe {
+        for fd in 3..=top {
+            if !kept.iter().any(|&(_, to)| to == fd) {
+                libc::close(fd);
+            }
+        }
+        let from = (top + 1) as libc::c_uint;
+        if libc::syscall(libc::SYS_close_range, from, libc::c_uint::MAX, 0) != 0 {
+            let mut r = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for fd in from as u64..r.rlim_cur.min(1 << 20) {
+                libc::close(fd as i32);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// the gateway's sockets: udp and a tcp listener on the slot's gateway
+/// address port 53, each bound to the slot's tap so nothing that didn't come
+/// in on it reaches them, then a udp socket connected to each upstream's 53
+#[cfg(target_os = "linux")]
+fn gateway_sockets(
+    s: &crate::net::Slot,
+    ups: &[std::net::IpAddr],
+    fake: bool,
+) -> std::io::Result<Vec<(std::os::fd::OwnedFd, i32)>> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let sock = |family: i32, ty: i32| -> std::io::Result<OwnedFd> {
+        // SAFETY: socket returns a fresh fd we then own
+        let fd = unsafe { libc::socket(family, ty | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: fd is ours alone
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    let check = |r: libc::c_int, what: &str| -> std::io::Result<()> {
+        if r != 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(std::io::Error::new(e.kind(), format!("{what}: {e}")));
+        }
+        Ok(())
+    };
+    let gw = |port: u16| libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(s.host.octets()),
+        },
+        sin_zero: [0; 8],
+    };
+    let mut v = Vec::new();
+    let mut listen = vec![(libc::SOCK_DGRAM, 53, 3), (libc::SOCK_STREAM, 53, 4)];
+    if fake {
+        listen.push((libc::SOCK_STREAM, crate::net::FAKE_PORT, 5));
+    }
+    for (ty, port, to) in listen {
+        let gw = gw(port);
+        let f = sock(libc::AF_INET, ty)?;
+        let one: libc::c_int = 1;
+        // SAFETY: setsockopt and bind with live locals of the right sizes
+        unsafe {
+            check(
+                libc::setsockopt(
+                    f.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_BINDTODEVICE,
+                    s.tap.as_ptr().cast(),
+                    s.tap.len() as u32,
+                ),
+                "binding to the tap",
+            )?;
+            check(
+                libc::setsockopt(
+                    f.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    (&one as *const libc::c_int).cast(),
+                    size_of::<libc::c_int>() as u32,
+                ),
+                "SO_REUSEADDR",
+            )?;
+            check(
+                libc::bind(
+                    f.as_raw_fd(),
+                    (&gw as *const libc::sockaddr_in).cast(),
+                    size_of::<libc::sockaddr_in>() as u32,
+                ),
+                "binding the gateway's port 53",
+            )?;
+            if ty == libc::SOCK_STREAM {
+                check(libc::listen(f.as_raw_fd(), 64), "listening")?;
+            }
+        }
+        v.push((f, to));
+    }
+    for ip in ups {
+        let r = match ip {
+            std::net::IpAddr::V4(a) => {
+                let f = sock(libc::AF_INET, libc::SOCK_DGRAM)?;
+                let sa = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: 53u16.to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(a.octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                // SAFETY: connect with a live address of its size
+                let r = unsafe {
+                    libc::connect(
+                        f.as_raw_fd(),
+                        (&sa as *const libc::sockaddr_in).cast(),
+                        size_of::<libc::sockaddr_in>() as u32,
+                    )
+                };
+                (r, f)
+            }
+            std::net::IpAddr::V6(a) => {
+                let f = sock(libc::AF_INET6, libc::SOCK_DGRAM)?;
+                // SAFETY: a zeroed sockaddr_in6 is valid, then filled in
+                let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+                sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                sa.sin6_port = 53u16.to_be();
+                sa.sin6_addr.s6_addr = a.octets();
+                // SAFETY: connect with a live address of its size
+                let r = unsafe {
+                    libc::connect(
+                        f.as_raw_fd(),
+                        (&sa as *const libc::sockaddr_in6).cast(),
+                        size_of::<libc::sockaddr_in6>() as u32,
+                    )
+                };
+                (r, f)
+            }
+        };
+        check(r.0, &format!("connecting to {ip}:53"))?;
+        let to = 6 + v.iter().filter(|(_, t)| *t >= 6).count() as i32;
+        v.push((r.1, to));
+    }
+    Ok(v)
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -518,10 +939,16 @@ fn unix_now() -> u64 {
 }
 
 /// linux, as root, before the slot's tap exists: bind the slot's nflog group,
-/// start the reader as burner-parse, and fold what it says. any failure is
-/// the run's: no network without a log
+/// start the reader under the VM's reader uid (`vm_uid` is the VM's own),
+/// and fold what it says. any failure is the run's: no network without a log
 #[cfg(target_os = "linux")]
-pub(super) fn start_linux(cfg: &Config, id: &str, i: u32, mode: Mode) -> anyhow::Result<()> {
+pub(super) fn start_linux(
+    cfg: &Config,
+    id: &str,
+    i: u32,
+    mode: Mode,
+    vm_uid: u32,
+) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -533,9 +960,11 @@ pub(super) fn start_linux(cfg: &Config, id: &str, i: u32, mode: Mode) -> anyhow:
         mode,
         Platform::Linux,
         crate::net::blocked_sources(cfg).context("the network log's view of this host")?,
-    );
-    let (pu, pg) = crate::sys::user_ids(crate::result::PARSE_USER)
-        .with_context(|| format!("no {} user, see burner doctor", crate::result::PARSE_USER))?;
+    )
+    .with_gateway(s.host);
+    let ru = cfg
+        .helper_uid(vm_uid, crate::config::Helper::Reader)
+        .context("the VM's uid is outside jail.uid_base's range")?;
     let sock = crate::nflog::bind(crate::net::log_group(i)).context("the network log")?;
     let parent = std::process::id() as libc::pid_t;
     let mut cmd = Command::new(crate::sys::self_exe());
@@ -545,8 +974,8 @@ pub(super) fn start_linux(cfg: &Config, id: &str, i: u32, mode: Mode) -> anyhow:
         .stderr(Stdio::null())
         .env_clear()
         .current_dir("/")
-        .uid(pu)
-        .gid(pg);
+        .uid(ru)
+        .gid(ru);
     // SAFETY: setrlimit, prctl and getppid only, all async-signal-safe
     unsafe {
         cmd.pre_exec(move || {
@@ -629,6 +1058,11 @@ pub(super) fn start_linux(cfg: &Config, id: &str, i: u32, mode: Mode) -> anyhow:
             child: Some(child),
             thread: Some(thread),
             watch: None,
+            gw: None,
+            gw_thread: None,
+            gw_died: Arc::new(AtomicBool::new(false)),
+            dns_use: None,
+            fake_use: None,
         })
     });
     Ok(())
@@ -645,7 +1079,29 @@ pub(super) fn start_mac(
     events: std::os::fd::OwnedFd,
     blocked: Vec<crate::net::Blocked>,
 ) {
-    let model = Model::new(cfg, mode, Platform::Mac, blocked);
+    // the slot's gateway is the address just below the guest's
+    let gateway = Ipv4Addr::from(u32::from(guest).wrapping_sub(1));
+    let model = Model::new(cfg, mode, Platform::Mac, blocked).with_gateway(gateway);
+    let dns_use = if mode.fake() {
+        Some(crate::netlog::DnsUse {
+            via: "burner".into(),
+            source: "fake".into(),
+            upstreams: Vec::new(),
+        })
+    } else {
+        crate::macnet::upstreams(cfg)
+            .ok()
+            .map(|u| crate::netlog::DnsUse {
+                via: "burner".into(),
+                source: crate::net::dns_source(cfg).into(),
+                upstreams: u.iter().map(|u| u.to_string()).collect(),
+            })
+    };
+    let sha = crate::fakenet::ca::held_sha256().filter(|_| mode == Mode::Fake);
+    let fake_use = mode.fake().then(|| crate::netlog::FakeUse {
+        tls: if sha.is_some() { "ca" } else { "sni" }.into(),
+        ca_sha256: sha,
+    });
     let coll = Arc::new(Mutex::new(Some(Collector::new(
         model,
         guest,
@@ -674,6 +1130,11 @@ pub(super) fn start_mac(
             child: None,
             thread: Some(thread),
             watch: None,
+            gw: None,
+            gw_thread: None,
+            gw_died: Arc::new(AtomicBool::new(false)),
+            dns_use,
+            fake_use,
         })
     });
 }
@@ -713,8 +1174,34 @@ pub(super) fn stop() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    // the gateway says what its caught connections were in the middle of
+    // and ends on its own; one that doesn't in time is killed below, and
+    // what it didn't say leaves the log incomplete (the collector counts
+    // connections whose end never came)
+    let gw = live(|l| {
+        l.as_ref().and_then(|l| {
+            let pid = l.gw.as_ref()?.id();
+            Some((pid, l.gw_thread.as_ref().map(|t| t.is_finished())))
+        })
+    });
+    if let Some((pid, Some(false))) = gw {
+        // SAFETY: plain kill(2) of our own child, not yet waited for
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        let until = Instant::now() + Duration::from_secs(1);
+        let done = || {
+            live(|l| {
+                l.as_ref()
+                    .and_then(|l| l.gw_thread.as_ref())
+                    .is_none_or(|t| t.is_finished())
+            })
+        };
+        while !done() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     live(|l| {
-        if let Some(c) = l.as_mut().and_then(|l| l.child.as_mut()) {
+        let Some(l) = l.as_mut() else { return };
+        for c in [l.child.as_mut(), l.gw.as_mut()].into_iter().flatten() {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -742,6 +1229,8 @@ pub(super) fn died() -> Option<&'static str> {
         let l = l.as_ref()?;
         if l.died.load(Ordering::SeqCst) {
             Some(READER_DIED)
+        } else if l.gw_died.load(Ordering::SeqCst) {
+            Some(GATEWAY_DIED)
         } else {
             *l.stalled.lock().unwrap_or_else(|e| e.into_inner())
         }
@@ -783,7 +1272,10 @@ fn counts(cfg: &Config, id: &str) -> Option<crate::netlog::NetCounts> {
 pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
     stop();
     let mut l = live(|l| l.take())?;
-    for t in [l.thread.take(), l.watch.take()].into_iter().flatten() {
+    for t in [l.thread.take(), l.watch.take(), l.gw_thread.take()]
+        .into_iter()
+        .flatten()
+    {
         let _ = t.join();
     }
     let c = l.coll.lock().unwrap_or_else(|e| e.into_inner()).take()?;
@@ -796,7 +1288,11 @@ pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
         Platform::Linux => "linux",
         Platform::Mac => "macos",
     };
-    Some(c.finish(
+    // linux: the gateway's end line says it read and said everything
+    // still queued when the run ended. without it (killed, or past its
+    // second) some of that may never have come
+    let gw_unsaid = l.gw.is_some() && !c.gateway_end;
+    let mut log = c.finish(
         &l.id,
         l.mode.name(),
         platform,
@@ -804,7 +1300,13 @@ pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
         l.started_unix,
         Instant::now(),
         check,
-    ))
+    );
+    if gw_unsaid {
+        log.complete = false;
+    }
+    log.dns = l.dns_use.take();
+    log.fake = l.fake_use.take();
+    Some(log)
 }
 
 #[cfg(test)]

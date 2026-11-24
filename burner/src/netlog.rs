@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::dns;
 use crate::netmodel::{Model, Proto, Reason, Verdict};
 
-/// a producer line longer than this is dropped and counted
-pub const LINE_CAP: usize = 2048;
+/// a producer line longer than this is dropped and counted. room for one
+/// http request whose fields the gateway process cut to fit
+pub const LINE_CAP: usize = 8192;
 /// rows of each verdict past which new destinations are only counted
 pub const ROW_CAP: usize = 10_000;
 /// a stored log is cut to this
@@ -35,6 +36,10 @@ const PENDING_CAP: usize = 20_000;
 pub enum Kind {
     Conn,
     Dns,
+    /// --net fake: an http request burner answered
+    Http,
+    /// --net fake: a tls connection burner answered
+    Tls,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, PartialOrd, Ord)]
@@ -86,7 +91,45 @@ pub struct Event {
     pub answers: Vec<String>,
     /// dns: the message didn't parse, so there's no name
     pub malformed: bool,
+    /// --net fake: what the tls hello said, and whether burner read what
+    /// came inside
+    #[serde(default)]
+    pub tls: Option<TlsInfo>,
+    /// --net fake: the http requests on the row, at most 16
+    #[serde(default)]
+    pub requests: Vec<Request>,
+    /// --net fake: the first bytes of a connection that was neither http
+    /// nor tls, escaped, at most 512 of them
+    #[serde(default)]
+    pub first_bytes: Option<String>,
 }
+
+/// a tls hello's server name and protocols, the guest's words
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsInfo {
+    pub sni: Option<String>,
+    pub alpn: Vec<String>,
+    pub decrypted: bool,
+}
+
+/// one http request a fake run made: method, path and headers as the guest
+/// sent them, escaped (header names lowercase), and how big its body was
+/// with its first 512 bytes. `cut` says something didn't fit
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body_bytes: u64,
+    pub body_start: String,
+    pub cut: bool,
+}
+
+/// requests kept per row, and headers per request
+pub const REQUESTS: usize = 16;
+pub const HEADERS: usize = 32;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +144,9 @@ pub struct Summary {
     /// attempts whose verdict the log lost (a message that never came)
     #[serde(default)]
     pub unknown: u64,
+    /// --net fake: connections burner caught and answered
+    #[serde(default)]
+    pub faked: u64,
 }
 
 /// one run's log: what burner log prints and the run's result.network
@@ -125,6 +171,33 @@ pub struct NetLog {
     pub invalid: u64,
     pub summary: Summary,
     pub events: Vec<Event>,
+    /// how the VM's dns went: through burner, asking which resolvers. null
+    /// without a network, and in a log from before 0.4
+    #[serde(default)]
+    pub dns: Option<DnsUse>,
+    /// --net fake: how https was answered, `ca` (the run's own CA, the
+    /// requests inside read) or `sni` (only the server name), and the CA's
+    /// sha256. null outside fake mode
+    #[serde(default)]
+    pub fake: Option<FakeUse>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FakeUse {
+    pub tls: String,
+    pub ca_sha256: Option<String>,
+}
+
+/// a run's dns: `via` burner (the VM asked its gateway, burner asked again
+/// in its own words), `source` host (this host's resolvers) or resolvers
+/// (net.resolvers), and the `upstreams` burner asked
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsUse {
+    pub via: String,
+    pub source: String,
+    pub upstreams: Vec<String>,
 }
 
 /// a dns message as a producer reports it
@@ -253,6 +326,68 @@ pub enum Line {
     /// macOS, when macnet exits: blocked attempts it decided, and those past
     /// its itemization limit
     Counts { blocked: u64, not_itemized: u64 },
+    /// linux: the gateway's last line, after everything still queued at the
+    /// end was read and said. a log without it isn't whole
+    End,
+    /// --net fake: burner took a connection to dst:port (its destination
+    /// before the redirect)
+    Caught {
+        sport: u16,
+        dst: Ipv4Addr,
+        port: u16,
+    },
+    /// --net fake: an http request on a caught connection, its Host
+    /// header's or SNI's name
+    Http {
+        sport: u16,
+        dst: Ipv4Addr,
+        port: u16,
+        host: Option<String>,
+        req: Request,
+    },
+    /// --net fake: a caught connection's tls hello
+    Tls {
+        sport: u16,
+        dst: Ipv4Addr,
+        port: u16,
+        tls: TlsInfo,
+    },
+    /// --net fake: what a caught connection that was neither sent first
+    First {
+        sport: u16,
+        dst: Ipv4Addr,
+        port: u16,
+        bytes: String,
+    },
+}
+
+/// a guest's text in a line: escaped as guesttext writes it, and short
+fn guest_ok(s: &str, max: usize) -> bool {
+    s.len() <= max && crate::guesttext::is_escaped(s)
+}
+
+/// a name from a Host header or an SNI: the guest's words, escaped, at most
+/// 256 bytes before escaping
+fn host_ok(s: &str) -> bool {
+    !s.is_empty() && guest_ok(s, 256 * 4)
+}
+
+fn request_ok(r: &Request) -> bool {
+    !r.method.is_empty()
+        && r.method.len() <= 16
+        && r.method
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b == b'-')
+        && guest_ok(&r.path, 4096)
+        && r.headers.len() <= HEADERS
+        && r.headers.iter().all(|(k, v)| {
+            !k.is_empty()
+                && k.len() <= 64
+                && k.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && guest_ok(v, 2048)
+        })
+        && guest_ok(&r.body_start, 2048)
 }
 
 /// a producer line, if it's one: short enough, the strict schema, and every
@@ -274,6 +409,13 @@ pub fn accept_line(s: &str) -> Option<Line> {
             matches!(p.as_str(), "t" | "o" | "q" | "a" | "r") && dns.as_ref().is_none_or(dns_ok)
         }
         Line::Dns { dns, .. } | Line::Answer { dns, .. } => dns_ok(dns),
+        Line::Http { host, req, .. } => host.as_deref().is_none_or(host_ok) && request_ok(req),
+        Line::Tls { tls, .. } => {
+            tls.sni.as_deref().is_none_or(host_ok)
+                && tls.alpn.len() <= 8
+                && tls.alpn.iter().all(|a| guest_ok(a, 255 * 4))
+        }
+        Line::First { bytes, .. } => guest_ok(bytes, 2048),
         _ => true,
     };
     ok.then_some(l)
@@ -353,6 +495,14 @@ pub struct Collector {
     pub allowed_without_try: u64,
     /// macOS: macnet said its final counts
     pub saw_counts: bool,
+    /// linux: records the gateway process couldn't get into the log. kept
+    /// apart from lost, which the reader's watchdog reads: nothing the
+    /// gateway writes may move that
+    pub gateway_lost: u64,
+    /// the gateway's end line came: it said everything it had
+    pub gateway_end: bool,
+    /// --net fake: caught connections, and the row each landed in
+    caught: HashMap<(u16, Ipv4Addr, u16), Option<usize>>,
     seq: Option<u32>,
     summary: Summary,
 }
@@ -385,6 +535,9 @@ impl Collector {
             evicted: 0,
             allowed_without_try: 0,
             saw_counts: false,
+            caught: HashMap::new(),
+            gateway_lost: 0,
+            gateway_end: false,
             seq: None,
             summary: Summary::default(),
         }
@@ -395,6 +548,34 @@ impl Collector {
         match accept_line(raw) {
             Some(l) => self.line(l, now),
             None => self.invalid += 1,
+        }
+    }
+
+    /// a raw line from linux's gateway process, which only ever speaks for
+    /// what it served: dns at the VM's gateway, and in fake mode the
+    /// connections it caught. a line of any other kind (the reader's
+    /// packets, losses, counts) would be a gateway faking the reader's
+    /// witness, so it's dropped as invalid and never counted
+    pub fn take_gateway(&mut self, raw: &str, now: Instant) {
+        let ok = |c: &Collector, l: &Line| match l {
+            Line::Dns { dst, .. } | Line::Answer { dst, .. } => Some(*dst) == c.model.gateway,
+            Line::Caught { .. } | Line::Http { .. } | Line::Tls { .. } | Line::First { .. } => {
+                c.model.mode.fake()
+            }
+            Line::Bytes {
+                sport, dst, port, ..
+            } => c.caught.contains_key(&(*sport, *dst, *port)),
+            _ => false,
+        };
+        match accept_line(raw) {
+            Some(Line::End) => self.gateway_end = true,
+            Some(l) if ok(self, &l) => self.line(l, now),
+            // nothing else counts what the gateway served: a line of it
+            // that can't be taken is a record lost
+            _ => {
+                self.invalid += 1;
+                self.gateway_lost = self.gateway_lost.saturating_add(1);
+            }
         }
     }
 
@@ -475,11 +656,28 @@ impl Collector {
                 up,
                 down,
             } => {
-                if let Some(&(i, _)) = self.flows.get(&(Proto::Tcp, sport, dst, port)) {
+                let i = match self.flows.get(&(Proto::Tcp, sport, dst, port)) {
+                    Some(&(i, _)) => Some(i),
+                    // a caught connection that closed: one that never sent
+                    // a byte gets its row now, empty
+                    None if self.caught.contains_key(&(sport, dst, port)) => {
+                        let i = self.faked_row((sport, dst, port), Kind::Conn, None, now);
+                        if let Some(i) = i
+                            && self.rows[i].kind == Kind::Conn
+                        {
+                            self.rows[i].first_bytes.get_or_insert_with(String::new);
+                        }
+                        i
+                    }
+                    None => None,
+                };
+                if let Some(i) = i {
                     let e = &mut self.rows[i];
                     e.bytes_up = Some(e.bytes_up.unwrap_or(0).saturating_add(up));
                     e.bytes_down = Some(e.bytes_down.unwrap_or(0).saturating_add(down));
                 }
+                // a caught connection's bytes come once, at its close
+                self.caught.remove(&(sport, dst, port));
             }
             Line::Dns {
                 dst,
@@ -493,11 +691,98 @@ impl Collector {
             }
             Line::Answer { dst, sport, dns } => self.answer(dst, sport, dns),
             Line::Lost { n } => self.lost = self.lost.saturating_add(n),
+            Line::Caught { sport, dst, port } => {
+                self.summary.faked += 1;
+                if self.caught.len() < PENDING_CAP {
+                    self.caught.insert((sport, dst, port), None);
+                } else {
+                    // no row for what it says next: the log isn't whole
+                    self.allowed_not_itemized += 1;
+                }
+            }
+            Line::Http {
+                sport,
+                dst,
+                port,
+                host,
+                req,
+            } => {
+                if let Some(i) = self.faked_row((sport, dst, port), Kind::Http, host, now) {
+                    let e = &mut self.rows[i];
+                    if e.requests.len() < REQUESTS {
+                        e.requests.push(req);
+                    } else {
+                        self.allowed_not_itemized += 1;
+                    }
+                }
+            }
+            Line::Tls {
+                sport,
+                dst,
+                port,
+                tls,
+            } => {
+                if let Some(i) = self.faked_row((sport, dst, port), Kind::Tls, tls.sni.clone(), now)
+                {
+                    self.rows[i].tls.get_or_insert(tls);
+                }
+            }
+            Line::First {
+                sport,
+                dst,
+                port,
+                bytes,
+            } => {
+                if let Some(i) = self.faked_row((sport, dst, port), Kind::Conn, None, now) {
+                    self.rows[i].first_bytes.get_or_insert(bytes);
+                }
+            }
+            // only the gateway's own end counts (take_gateway)
+            Line::End => {}
             Line::Counts { not_itemized, .. } => {
                 self.saw_counts = true;
                 self.unlisted(not_itemized)
             }
         }
+    }
+
+    /// the row a caught connection's words go on: one per kind, destination
+    /// and name, since in fake mode every name points at the gateway. a
+    /// connection lands on one row only, the first its words named
+    fn faked_row(
+        &mut self,
+        flow: (u16, Ipv4Addr, u16),
+        kind: Kind,
+        host: Option<String>,
+        now: Instant,
+    ) -> Option<usize> {
+        let slot = self.caught.get(&flow).copied()?;
+        if let Some(i) = slot {
+            return Some(i);
+        }
+        let (_, dst, port) = flow;
+        let i = self.row(
+            kind,
+            Verdict::Faked,
+            Proto::Tcp,
+            dst,
+            Some(port),
+            host.clone(),
+            None,
+            None,
+            Some("answered by burner, nothing left this machine".into()),
+            now,
+        )?;
+        let e = &mut self.rows[i];
+        e.outcome = Some(Outcome::Answered);
+        if let Some(h) = host
+            && e.names.len() < NAMES_PER_IP
+            && !e.names.contains(&h)
+        {
+            e.names.push(h);
+        }
+        self.caught.insert(flow, Some(i));
+        Some(i)
     }
 
     /// blocked attempts a producer counted without sending them (its own
@@ -692,7 +977,7 @@ impl Collector {
             if d.malformed {
                 self.rows[i].malformed = true;
             }
-            if verdict == Verdict::Allowed && self.queries.len() < 65536 {
+            if matches!(verdict, Verdict::Allowed | Verdict::Faked) && self.queries.len() < 65536 {
                 self.queries.insert((dst, sport, d.id), i);
             }
         }
@@ -746,18 +1031,20 @@ impl Collector {
             return Some(i);
         }
         let full = match verdict {
-            Verdict::Allowed => self.allowed_rows >= ROW_CAP,
+            Verdict::Allowed | Verdict::Faked => self.allowed_rows >= ROW_CAP,
             Verdict::Blocked | Verdict::Unknown => self.blocked_rows >= ROW_CAP,
         };
         if full {
             match verdict {
-                Verdict::Allowed | Verdict::Unknown => self.allowed_not_itemized += 1,
+                Verdict::Allowed | Verdict::Unknown | Verdict::Faked => {
+                    self.allowed_not_itemized += 1
+                }
                 Verdict::Blocked => self.not_itemized += 1,
             }
             return None;
         }
         match verdict {
-            Verdict::Allowed => self.allowed_rows += 1,
+            Verdict::Allowed | Verdict::Faked => self.allowed_rows += 1,
             Verdict::Blocked => {
                 self.blocked_rows += 1;
                 self.summary.blocked += 1;
@@ -766,7 +1053,7 @@ impl Collector {
         }
         let names = match kind {
             Kind::Conn => self.names.get(&dst).cloned().unwrap_or_default(),
-            Kind::Dns => Vec::new(),
+            Kind::Dns | Kind::Http | Kind::Tls => Vec::new(),
         };
         self.rows.push(Event {
             t,
@@ -789,6 +1076,9 @@ impl Collector {
             rcode: None,
             answers: Vec::new(),
             malformed: false,
+            tls: None,
+            requests: Vec::new(),
+            first_bytes: None,
         });
         self.index.insert(key, self.rows.len() - 1);
         Some(self.rows.len() - 1)
@@ -836,6 +1126,11 @@ impl Collector {
         let port = has_ports(proto).then_some(dport);
         let e = self.model.expect(dst, proto, dport);
         let (reason, detail) = match (e.reason, t.hook) {
+            // the gateway's own dns, which burner serves: what the filter
+            // dropped there went over its rate limit
+            (None, 1) if Some(dst) == self.model.gateway && dport == 53 => {
+                (Reason::Rate, Some("past burner's dns rate limit".into()))
+            }
             (Some(r), _) => (r, e.detail),
             // into the host itself (input), whatever the address says
             (None, 1) => (Reason::Host, Some("this host".into())),
@@ -848,7 +1143,8 @@ impl Collector {
                 (r, Some(d.into()))
             }
         };
-        let (reason, detail) = if t.hook == 1 && reason != Reason::Host {
+        let gw_rate = reason == Reason::Rate && Some(dst) == self.model.gateway;
+        let (reason, detail) = if t.hook == 1 && reason != Reason::Host && !gw_rate {
             (Reason::Host, Some(format!("this host, {dst}")))
         } else {
             (reason, detail)
@@ -933,8 +1229,29 @@ impl Collector {
                 self.rows[*i].outcome = Some(Outcome::NoAnswer);
             }
         }
+        // a caught connection's last line is its bytes, which the gateway
+        // and macnet send for every one still open when they stop. one
+        // without them is one whose end went unsaid, and what it was in the
+        // middle of with it: the log isn't whole. each still gets a row
+        self.allowed_not_itemized = self
+            .allowed_not_itemized
+            .saturating_add(self.caught.len() as u64);
+        let open: Vec<(u16, Ipv4Addr, u16)> = self
+            .caught
+            .iter()
+            .filter(|(_, r)| r.is_none())
+            .map(|(k, _)| *k)
+            .collect();
+        for f in open {
+            if let Some(i) = self.faked_row(f, Kind::Conn, None, now)
+                && self.rows[i].kind == Kind::Conn
+            {
+                self.rows[i].first_bytes.get_or_insert_with(String::new);
+            }
+        }
         let complete = counts_ok
             && self.lost == 0
+            && self.gateway_lost == 0
             && self.allowed_not_itemized == 0
             && self.evicted == 0
             && self.summary.unknown == 0;
@@ -946,11 +1263,13 @@ impl Collector {
             started_unix,
             secs: secs(now.saturating_duration_since(self.start)),
             complete,
-            lost: self.lost,
+            lost: self.lost.saturating_add(self.gateway_lost),
             not_itemized: self.not_itemized,
             invalid: self.invalid,
             summary: self.summary,
             events: self.rows,
+            dns: None,
+            fake: None,
         };
         cut_to(&mut log, FILE_CAP);
         log
@@ -977,13 +1296,17 @@ pub fn cut_to(log: &mut NetLog, cap: usize) {
         }
         let n = over / per + 1;
         for _ in 0..n {
+            // blocked rows first, then what fake mode caught, allowed last
             let i = log
                 .events
                 .iter()
-                .rposition(|e| e.verdict != Verdict::Allowed)
+                .rposition(|e| matches!(e.verdict, Verdict::Blocked | Verdict::Unknown))
                 .or_else(|| {
                     log.complete = false;
-                    log.events.len().checked_sub(1)
+                    log.events
+                        .iter()
+                        .rposition(|e| e.verdict == Verdict::Faked)
+                        .or(log.events.len().checked_sub(1))
                 });
             let Some(i) = i else { break };
             let e = log.events.remove(i);
@@ -1062,6 +1385,9 @@ impl NetLog {
             rcode: None,
             answers: Vec::new(),
             malformed: false,
+            tls: None,
+            requests: Vec::new(),
+            first_bytes: None,
         };
         let sample = NetLog {
             id: String::new(),
@@ -1076,6 +1402,8 @@ impl NetLog {
             invalid: 0,
             summary: Summary::default(),
             events: Vec::new(),
+            dns: None,
+            fake: None,
         };
         let (top, sum, ev) = (
             keys_of(&sample),
@@ -1118,6 +1446,7 @@ impl NetLog {
 
 fn dest(e: &Event) -> String {
     match (e.kind, e.port) {
+        (Kind::Http | Kind::Tls, _) => caught_words(e),
         (Kind::Dns, _) => format!(
             "dns {} {} {}",
             e.dst,
@@ -1137,14 +1466,124 @@ fn plural(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// the network part of --report, lines as summary_lines words them. the
-/// summary for now: the rows burner answers itself go here once they exist
+/// the network part of --report, lines as summary_lines words them, and in
+/// fake mode every request caught, one line each
 pub fn report_lines(log: &NetLog) -> Vec<String> {
-    summary_lines(log)
+    let mut out = summary_lines(log);
+    if log.net.starts_with("fake") {
+        for e in log.events.iter().filter(|e| e.verdict == Verdict::Faked) {
+            if e.requests.is_empty() {
+                out.push(sanitize(&format!("  caught  {}", caught_words(e))));
+            }
+            for r in &e.requests {
+                out.push(sanitize(&format!("  caught  {}", request_words(e, r))));
+            }
+        }
+    }
+    out
+}
+
+/// a size in words: bytes, KB, MB
+fn size(n: u64) -> String {
+    match n {
+        n if n < 1000 => format!("{n} bytes"),
+        n if n < 1_000_000 => format!("{:.1} KB", n as f64 / 1000.0),
+        n => format!("{:.1} MB", n as f64 / 1e6),
+    }
+}
+
+/// a caught connection in a few words: the first request, the tls name, or
+/// the address and what it sent
+fn caught_words(e: &Event) -> String {
+    if let Some(r) = e.requests.first() {
+        return request_words(e, r);
+    }
+    let port = e.port.unwrap_or(0);
+    match (e.kind, &e.tls) {
+        (Kind::Tls, Some(t)) => {
+            let name = t.sni.clone().unwrap_or_else(|| format!("{}:{port}", e.dst));
+            if t.decrypted {
+                format!("tls {name}")
+            } else {
+                format!("tls {name} (not decrypted, sni only)")
+            }
+        }
+        _ => {
+            let sent = e
+                .bytes_up
+                .map_or_else(String::new, |b| format!(" ({})", size(b)));
+            format!("tcp {}:{port}{sent}", e.dst)
+        }
+    }
+}
+
+/// one request: method, scheme, host and path, and the body's size
+fn request_words(e: &Event, r: &Request) -> String {
+    let host = r
+        .headers
+        .iter()
+        .find(|(k, _)| k == "host")
+        .map(|(_, v)| v.clone())
+        .or_else(|| e.tls.as_ref().and_then(|t| t.sni.clone()))
+        .unwrap_or_else(|| format!("{}:{}", e.dst, e.port.unwrap_or(0)));
+    let scheme = if e.kind == Kind::Tls { "https" } else { "http" };
+    let body = match r.body_bytes {
+        0 => String::new(),
+        n => format!(" ({})", size(n)),
+    };
+    format!("{} {scheme}://{host}{}{body}", r.method, r.path)
+}
+
+/// fake mode's summary: nothing left, what was caught
+fn fake_summary(log: &NetLog) -> Vec<String> {
+    let s = &log.summary;
+    let mut head = format!(
+        "net {}: nothing left this machine. {} caught, {} answered",
+        log.net,
+        plural(s.faked, "connection", "connections"),
+        plural(s.dns, "dns lookup", "dns lookups"),
+    );
+    if s.blocked > 0 {
+        head += &format!(", {} blocked", s.blocked);
+    }
+    if !log.complete {
+        head += ", log incomplete";
+    }
+    head += &format!(" (burner log {} for all of it)", log.id);
+    let mut out = vec![head];
+    let caught: Vec<String> = log
+        .events
+        .iter()
+        .filter(|e| e.verdict == Verdict::Faked && e.kind != Kind::Dns)
+        .map(caught_words)
+        .collect();
+    if !caught.is_empty() {
+        let mut line = caught
+            .iter()
+            .take(SUMMARY_LINES)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if caught.len() > SUMMARY_LINES {
+            line += &format!(", +{} more", caught.len() - SUMMARY_LINES);
+        }
+        out.push(format!("  caught: {line}"));
+    }
+    // fake mode lets nothing out: an allowed row means burner has a bug
+    if log.events.iter().any(|e| e.verdict == Verdict::Allowed) {
+        out.push(
+            "  something was allowed out in fake mode, which must never happen: please report it (burner log)"
+                .into(),
+        );
+    }
+    out.into_iter().map(|l| sanitize(&l)).collect()
 }
 
 /// the lines after a run, each starting "burner: "
 pub fn summary_lines(log: &NetLog) -> Vec<String> {
+    if log.net.starts_with("fake") {
+        return fake_summary(log);
+    }
     let s = &log.summary;
     let blocked = if s.blocked_attempts > s.blocked {
         format!("{} blocked ({} attempts)", s.blocked, s.blocked_attempts)
@@ -1298,6 +1737,8 @@ pub fn table(log: &NetLog) -> String {
     for e in &log.events {
         let proto = match e.kind {
             Kind::Dns => "dns",
+            Kind::Http => "http",
+            Kind::Tls => "tls",
             Kind::Conn => e.proto.name(),
         };
         let name = match e.kind {
@@ -1310,8 +1751,8 @@ pub fn table(log: &NetLog) -> String {
             )
             .trim_end()
             .to_string(),
-            Kind::Conn if e.names.is_empty() => "-".into(),
-            Kind::Conn => e.names.join(","),
+            Kind::Conn | Kind::Http | Kind::Tls if e.names.is_empty() => "-".into(),
+            Kind::Conn | Kind::Http | Kind::Tls => e.names.join(","),
         };
         let mut note = match (e.verdict, e.kind) {
             (Verdict::Blocked | Verdict::Unknown, _) => e
@@ -1322,11 +1763,28 @@ pub fn table(log: &NetLog) -> String {
                 format!("-> {}", e.answers.join(", "))
             }
             (Verdict::Allowed, Kind::Dns) => e.rcode.clone().unwrap_or_else(|| "no answer".into()),
-            (Verdict::Allowed, Kind::Conn) => match e.outcome {
+            (Verdict::Allowed, _) => match e.outcome {
                 Some(Outcome::Answered) => "answered".into(),
                 Some(Outcome::Refused) => "refused".into(),
                 Some(Outcome::Timeout) => "timed out".into(),
                 Some(Outcome::NoAnswer) | None => "no answer".into(),
+            },
+            (Verdict::Faked, Kind::Dns) if !e.answers.is_empty() => {
+                format!("-> {}", e.answers.join(", "))
+            }
+            (Verdict::Faked, Kind::Dns) => e.rcode.clone().unwrap_or_else(|| "answered".into()),
+            (Verdict::Faked, _) => match (&e.first_bytes, e.requests.len()) {
+                (Some(b), _) if b.is_empty() => "caught, sent nothing".into(),
+                (Some(b), _) => format!("caught: {}", b.chars().take(80).collect::<String>()),
+                (None, 0) => caught_words(e),
+                (None, n) => {
+                    let first = request_words(e, &e.requests[0]);
+                    if n > 1 {
+                        format!("{first}, +{} more", n - 1)
+                    } else {
+                        first
+                    }
+                }
             },
         };
         if let (Some(u), Some(d)) = (e.bytes_up, e.bytes_down) {
@@ -1341,6 +1799,7 @@ pub fn table(log: &NetLog) -> String {
                 Verdict::Allowed => "allowed".into(),
                 Verdict::Blocked => "blocked".into(),
                 Verdict::Unknown => "unknown".into(),
+                Verdict::Faked => "faked".into(),
             },
             proto.into(),
             e.dst.to_string(),
@@ -1399,6 +1858,184 @@ mod tests {
     use crate::netmodel::Platform;
 
     const GUEST: Ipv4Addr = Ipv4Addr::new(172, 29, 217, 2);
+
+    #[test]
+    fn burners_dns_rows() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        let mut c = Collector::new(model(Mode::Web).with_gateway(gw), GUEST, t0);
+        // what the gateway process writes: the query, then its answer
+        let q = dns::tests::query(0x21, "github.com", 1);
+        let r = dns::tests::response(0x21, "github.com", &[[140, 82, 112, 3]]);
+        c.line(
+            Line::Dns {
+                dst: gw,
+                sport: 4000,
+                verdict: Verdict::Allowed,
+                reason: None,
+                dns: DnsInfo::query(&q, 0),
+            },
+            t0,
+        );
+        c.line(
+            Line::Answer {
+                dst: gw,
+                sport: 4000,
+                dns: DnsInfo::response(&r),
+            },
+            t0,
+        );
+        // past the gateway's dns meter the filter dropped one: rate, not host
+        let mut over = pkt("t", 17, "172.29.217.2", "172.29.217.1", 4001, 53, 0);
+        if let Line::Pkt { hook, .. } = &mut over {
+            *hook = 1;
+        }
+        c.line(with_dns(over, DnsInfo::query(&q, 0)), t0);
+        // and ssh to the gateway is the host as ever
+        let mut ssh = pkt("t", 6, "172.29.217.2", "172.29.217.1", 4002, 22, 2);
+        if let Line::Pkt { hook, .. } = &mut ssh {
+            *hook = 1;
+        }
+        c.line(ssh, t0);
+        let log = finish(c, t0);
+        let dns_rows: Vec<&Event> = log.events.iter().filter(|e| e.kind == Kind::Dns).collect();
+        let ok = dns_rows
+            .iter()
+            .find(|e| e.verdict == Verdict::Allowed)
+            .unwrap();
+        assert_eq!((ok.dst, ok.name.as_deref()), (gw, Some("github.com")));
+        assert_eq!(ok.answers, ["cdn.github.com", "140.82.112.3"]);
+        let rated = dns_rows
+            .iter()
+            .find(|e| e.verdict == Verdict::Blocked)
+            .unwrap();
+        assert_eq!(rated.reason, Some(Reason::Rate));
+        let host = log
+            .events
+            .iter()
+            .find(|e| e.kind == Kind::Conn && e.port == Some(22))
+            .unwrap();
+        assert_eq!(host.reason, Some(Reason::Host));
+        assert!(log.complete);
+    }
+
+    #[test]
+    fn the_gateway_speaks_only_for_itself() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        let mut c = Collector::new(model(Mode::Web).with_gateway(gw), GUEST, t0);
+        // what only the reader may say: packets, losses, counts, and dns
+        // rows for anywhere but the gateway
+        for l in [
+            r#"{"k":"pkt","p":"t","hook":2,"proto":6,"src":"172.29.217.2","dst":"1.1.1.1","sport":1,"dport":443,"flags":2,"dns":null,"seq":9}"#,
+            r#"{"k":"lost","n":5}"#,
+            r#"{"k":"counts","blocked":0,"not_itemized":0}"#,
+            r#"{"k":"dns","dst":"8.8.8.8","sport":1,"verdict":"allowed","reason":null,"dns":{"id":1,"name":"a","qtype":1,"rcode":null}}"#,
+            r#"{"k":"caught","sport":1,"dst":"1.2.3.4","port":80}"#,
+            r#"{"k":"bytes","sport":1,"dst":"1.2.3.4","port":80,"up":1,"down":1}"#,
+        ] {
+            c.take_gateway(l, t0);
+        }
+        assert_eq!(
+            (
+                c.invalid,
+                c.tries_seen,
+                c.lost,
+                c.summary.dns,
+                c.summary.faked
+            ),
+            // each is a record lost, so the log can't say it's whole, but
+            // none of them moves what the reader's watchdog reads
+            (6, 0, 0, 0, 0)
+        );
+        assert_eq!(c.gateway_lost, 6);
+        // its own: dns at the gateway
+        c.take_gateway(
+            r#"{"k":"dns","dst":"172.29.217.1","sport":1,"verdict":"allowed","reason":null,"dns":{"id":1,"name":"a","qtype":1,"rcode":null}}"#,
+            t0,
+        );
+        assert_eq!((c.invalid, c.summary.dns), (6, 1));
+        // and in fake mode what it caught
+        let mut f = Collector::new(model(Mode::Fake).with_gateway(gw), GUEST, t0);
+        f.take_gateway(r#"{"k":"caught","sport":1,"dst":"1.2.3.4","port":80}"#, t0);
+        f.take_gateway(
+            r#"{"k":"bytes","sport":1,"dst":"1.2.3.4","port":80,"up":1,"down":1}"#,
+            t0,
+        );
+        assert_eq!((f.invalid, f.summary.faked), (0, 1));
+    }
+
+    #[test]
+    fn caught_connections_past_the_caps() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        // connections one after another, closed each time: their flows are
+        // retired, so far more than the map holds still get their rows
+        let mut c = Collector::new(model(Mode::Fake).with_gateway(gw), GUEST, t0);
+        for n in 0..(PENDING_CAP as u32 + 100) {
+            // one destination, so they fold into one row and only the
+            // flow map could run out
+            let (sport, d, port) = ((n % 60000) as u16 + 1, 9, 80);
+            c.take_gateway(
+                &format!(r#"{{"k":"caught","sport":{sport},"dst":"9.9.9.{d}","port":{port}}}"#),
+                t0,
+            );
+            c.take_gateway(
+                &format!(r#"{{"k":"bytes","sport":{sport},"dst":"9.9.9.{d}","port":{port},"up":0,"down":0}}"#),
+                t0,
+            );
+        }
+        assert_eq!((c.invalid, c.allowed_not_itemized), (0, 0));
+        // seventeen requests on one row, from seventeen connections: the
+        // last doesn't fit, and the log says it isn't whole
+        let mut c = Collector::new(model(Mode::Fake).with_gateway(gw), GUEST, t0);
+        for n in 1..=17u16 {
+            c.take_gateway(
+                &format!(r#"{{"k":"caught","sport":{n},"dst":"172.29.217.1","port":80}}"#),
+                t0,
+            );
+            c.take_gateway(
+                &format!(r#"{{"k":"http","sport":{n},"dst":"172.29.217.1","port":80,"host":"h","req":{{"method":"GET","path":"/{n}","headers":[],"body_bytes":0,"body_start":"","cut":false}}}}"#),
+                t0,
+            );
+            c.take_gateway(
+                &format!(
+                    r#"{{"k":"bytes","sport":{n},"dst":"172.29.217.1","port":80,"up":1,"down":1}}"#
+                ),
+                t0,
+            );
+        }
+        let log = finish(c, t0);
+        assert_eq!(log.events[0].requests.len(), REQUESTS);
+        assert!(!log.complete);
+    }
+
+    #[test]
+    fn a_caught_connection_whose_end_went_unsaid() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        let run = |close: bool| {
+            let mut c = Collector::new(model(Mode::Fake).with_gateway(gw), GUEST, t0);
+            c.take_gateway(r#"{"k":"caught","sport":7,"dst":"1.2.3.4","port":80}"#, t0);
+            c.take_gateway(
+                r#"{"k":"http","sport":7,"dst":"1.2.3.4","port":80,"host":"h","req":{"method":"GET","path":"/","headers":[],"body_bytes":0,"body_start":"","cut":false}}"#,
+                t0,
+            );
+            if close {
+                c.take_gateway(
+                    r#"{"k":"bytes","sport":7,"dst":"1.2.3.4","port":80,"up":1,"down":1}"#,
+                    t0,
+                );
+            }
+            finish(c, t0)
+        };
+        // its bytes came: whole. they never did (the gateway or macnet
+        // stopped without saying what it was in the middle of): not whole
+        assert!(run(true).complete);
+        let log = run(false);
+        assert!(!log.complete);
+        assert_eq!(log.events[0].requests.len(), 1);
+    }
 
     #[test]
     fn words_stay_on_one_line() {
@@ -1591,6 +2228,7 @@ mod tests {
                 blocked_attempts: 5,
                 dns: 2,
                 unknown: 0,
+                faked: 0,
             }
         );
         assert!(log.complete);

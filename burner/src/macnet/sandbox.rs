@@ -81,13 +81,18 @@ mod tests {
     /// runs again as a child, sandboxed, and tries what a compromised macnet would
     #[test]
     fn sandbox_holds() {
-        if std::env::var_os(CHILD).is_some() {
+        if let Some(which) = std::env::var_os(CHILD) {
             let home = std::env::var("HOME").unwrap();
             let mut o = std::io::stdout();
             // home is read before entering, the way macnet has its config by
             // then, and the log's pipe is open before it too
             let (_r, w) = super::super::events_pipe().unwrap();
-            super::enter().unwrap();
+            // fake mode's macnet has no network at all
+            if which == "fake" {
+                super::apply(super::NOTHING).unwrap();
+            } else {
+                super::enter().unwrap();
+            }
             attempt(&mut o, "write to an inherited pipe", {
                 use std::os::fd::AsRawFd;
                 // SAFETY: write from a live buffer to an fd we own
@@ -170,17 +175,36 @@ mod tests {
             );
             return;
         }
-        let out = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "macnet::sandbox::tests::sandbox_holds",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
+        let run = |which: &str| {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "macnet::sandbox::tests::sandbox_holds",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, which)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        // fake mode: no network, the pipe still works
+        let fake = run("fake");
+        eprintln!("{fake}");
+        for denied in [
+            "tcp to 1.1.1.1:443",
+            "udp to 9.9.9.9:53",
+            "a listening socket",
+            "read /etc/passwd",
+            "spawn /bin/sh",
+        ] {
+            assert!(
+                fake.contains(&format!("{denied}: denied")),
+                "fake: {denied}"
+            );
+        }
+        assert!(fake.contains("write to an inherited pipe: allowed"));
+        let text = run("1");
         eprintln!("{text}");
         for denied in [
             "list ~/.ssh",

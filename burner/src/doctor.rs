@@ -399,6 +399,8 @@ fn vpn_and_dns(r: &mut Report, cfg: &Config) {
     {
         r.line(level(sev), "dns", msg);
     }
+    let (sev, msg) = net::upstream_check(cfg);
+    r.line(level(sev), "dns", msg);
 }
 
 fn level(s: net::Severity) -> Level {
@@ -512,23 +514,7 @@ fn install(r: &mut Report, cfg: &Config) {
         }
     }
     vm_uids(r, cfg);
-    // the result parser's user: unprivileged, and never sharing an id with a VM
-    let vms = cfg.vm_uids();
-    match sys::user_ids(crate::result::PARSE_USER) {
-        Some((u, g)) if u != 0 && g != 0 && !vms.contains(&u) && !vms.contains(&g) => {
-            r.line(Level::Ok, "users", format!("burner-parse ({u})"))
-        }
-        Some(_) => r.line(
-            Level::Fail,
-            "users",
-            "burner-parse must be a non-root user with a uid and gid outside the VM range",
-        ),
-        None => r.line(
-            Level::Warn,
-            "users",
-            "burner-parse missing, install.sh creates it",
-        ),
-    }
+    helpers(r, cfg);
     // images carry a copy of the guest init they were built with; one from an
     // older burner still runs the old init inside every VM
     let mut images = 0;
@@ -574,11 +560,75 @@ fn install(r: &mut Report, cfg: &Config) {
     }
 }
 
-/// the uids and gids VMs run as must belong to nobody else: an account, a group
-/// or a container's mapped uid with the same number could signal a VM's
-/// firecracker or open its disks
+/// the helpers that read a VM's bytes (the network log's reader, the result
+/// parser) run under a uid of their own per VM, from the same range as the
+/// VMs', each under a syscall allowlist. the allowlist is tried on a
+/// throwaway child here: one that can't install it, or that still opens a
+/// file under it, fails
+fn helpers(r: &mut Report, cfg: &Config) {
+    let ids = cfg.all_uids();
+    let range = format!("{}-{}", ids.start + crate::config::VM_UIDS, ids.end - 1);
+    match seccomp_holds() {
+        Ok(()) => r.line(
+            Level::Ok,
+            "helpers",
+            format!("per-VM uids {range}, seccomp ok"),
+        ),
+        Err(e) => r.line(
+            Level::Fail,
+            "helpers",
+            format!("per-VM uids {range}, but the syscall filter doesn't hold here: {e}"),
+        ),
+    }
+}
+
+/// a child under the parser's filter tries to open a file: it must die of
+/// SIGSYS, after it got the filter on
+fn seccomp_holds() -> std::result::Result<(), String> {
+    let path = std::ffi::CString::new("/").expect("no nul");
+    // SAFETY: the child only installs the filter, makes raw syscalls and
+    // _exits; the parent waits for it
+    let st = unsafe {
+        let pid = libc::fork();
+        if pid < 0 {
+            return Err("fork failed".into());
+        }
+        if pid == 0 {
+            let mut prog = crate::result::parser_filter(libc::getpid() as u32);
+            if crate::seccomp::install(&mut prog).is_err() {
+                libc::_exit(3);
+            }
+            libc::syscall(
+                libc::SYS_openat,
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                libc::O_RDONLY,
+            );
+            libc::_exit(0);
+        }
+        let mut st = 0;
+        if libc::waitpid(pid, &mut st, 0) != pid {
+            return Err("lost the child".into());
+        }
+        st
+    };
+    match (
+        libc::WIFSIGNALED(st),
+        libc::WTERMSIG(st),
+        libc::WEXITSTATUS(st),
+    ) {
+        (true, libc::SIGSYS, _) => Ok(()),
+        (false, _, 3) => Err("the kernel refused the filter".into()),
+        (false, _, 0) => Err("a filtered child still opened a file".into()),
+        _ => Err(format!("the child ended oddly ({st:#x})")),
+    }
+}
+
+/// the uids and gids VMs and their helpers run as must belong to nobody
+/// else: an account, a group or a container's mapped uid with the same
+/// number could signal a VM's firecracker or helper, or open its disks
 fn vm_uids(r: &mut Report, cfg: &Config) {
-    let ids = cfg.vm_uids();
+    let ids = cfg.all_uids();
     let mut clash = Vec::new();
     for db in ["passwd", "group"] {
         let keys: Vec<String> = ids.clone().map(|i| i.to_string()).collect();

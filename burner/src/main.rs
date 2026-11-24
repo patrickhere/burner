@@ -99,6 +99,15 @@ enum Cmd {
     #[cfg(target_os = "linux")]
     #[command(name = "__read-netlog", hide = true)]
     ReadNetlog,
+    /// burner's dns for one VM, started by burner run
+    #[cfg(target_os = "linux")]
+    #[command(name = "__gateway", hide = true)]
+    Gateway {
+        guest: std::net::Ipv4Addr,
+        gateway: std::net::Ipv4Addr,
+        upstreams: usize,
+        mode: String,
+    },
     /// the VMM for one VM, started by burner run
     #[cfg(target_os = "macos")]
     #[command(name = "vmm-krun", hide = true)]
@@ -129,6 +138,16 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     if let Cmd::ReadNetlog = &cli.cmd {
         return burnervm::nflog::child_main();
+    }
+    #[cfg(target_os = "linux")]
+    if let Cmd::Gateway {
+        guest,
+        gateway,
+        upstreams,
+        mode,
+    } = &cli.cmd
+    {
+        return burnervm::gateway::child_main(*guest, *gateway, *upstreams, mode);
     }
     #[cfg(target_os = "macos")]
     match cli.cmd {
@@ -256,6 +275,8 @@ impl Cmd {
             Cmd::ParseResult { .. } => "__parse-result",
             #[cfg(target_os = "linux")]
             Cmd::ReadNetlog => "__read-netlog",
+            #[cfg(target_os = "linux")]
+            Cmd::Gateway { .. } => "__gateway",
             #[cfg(target_os = "macos")]
             Cmd::VmmKrun(_) => "vmm-krun",
             #[cfg(target_os = "macos")]
@@ -639,7 +660,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Setup(a) => setup::main(&cfg, a),
         Cmd::ParseResult { .. } => unreachable!("handled before the config loads"),
         #[cfg(target_os = "linux")]
-        Cmd::ReadNetlog => unreachable!("handled before the config loads"),
+        Cmd::ReadNetlog | Cmd::Gateway { .. } => unreachable!("handled before the config loads"),
         #[cfg(target_os = "macos")]
         Cmd::VmmKrun(_) | Cmd::Macnet(_) => unreachable!("handled before the config loads"),
     }

@@ -508,21 +508,26 @@ sudo burner run --img "$IMG" --tag rofd --json-fd 2 -- 'sleep 20' </dev/null >/d
   || bad "json fd not writable" "json=$r1 json-fd=$r2 $(head -c 200 "$T/ro1.err")"
 
 # 30 the network log's reader parses packets the guest sent: it runs as
-# burner-parse, never root and never the VM's own uid, and goes with the run
+# the VM's reader uid (the VM's own plus 1024), never root, never the VM's
+# own uid and never another run's, and goes with the run
 if sudo nft list table inet burner >/dev/null 2>&1; then
     ( sudo burner run --img "$IMG" --net web --ttl 60s --tag netlog -- 'sleep 15' </dev/null >/dev/null 2>&1 ) &
     for _ in $(seq 30); do pgrep -f -- '__read-netlog' >/dev/null && break; sleep 1; done
     rpid=$(pgrep -f -- '__read-netlog' | head -n 1)
     uids=$(ps -o uid= -p "$(pgrep -d, -f -- '__read-netlog')" 2>/dev/null | sort -u | tr -d ' ')
+    gids=$(ps -o gid= -p "$(pgrep -d, -f -- '__read-netlog')" 2>/dev/null | sort -u | tr -d ' ')
+    vmuid=$(for p in $(cat /sys/fs/cgroup/burner/burner-*/cgroup.procs 2>/dev/null); do awk '/^Uid:/{print $3}' "/proc/$p/status"; done | sort -u | head -n 1)
+    base=$(sudo burner config | awk '$1 == "uid_base" {print $3}')
     # its syscall filter is on: nothing past the few it needs, no new privileges
     filt=$(sudo grep -E '^(Seccomp|NoNewPrivs|CapEff):' "/proc/$rpid/status" 2>/dev/null | tr -s '\t ' ' ' | tr '\n' ' ')
     vid=$(sudo burner ls | awk '/ netlog /{print $1}'); [ -n "$vid" ] && sudo burner kill "$vid" >/dev/null
     wait
     sleep 1
-    [ -n "$uids" ] && [ "$uids" = "$(id -u burner-parse)" ] && [ -z "$(pgrep -f -- '__read-netlog')" ] \
+    [ -n "$uids" ] && [ -n "$vmuid" ] && [ -n "$base" ] && [ "$uids" = $((vmuid + 1024)) ] && [ "$gids" = "$uids" ] \
+      && [ "$vmuid" -ge "$base" ] && [ "$vmuid" -lt $((base + 1024)) ] && [ -z "$(pgrep -f -- '__read-netlog')" ] \
       && [[ "$filt" == *"NoNewPrivs: 1"* ]] && [[ "$filt" == *"Seccomp: 2"* ]] && [[ "$filt" == *"CapEff: 0000000000000000"* ]] \
-      && ok "the network log's reader runs as burner-parse, no capabilities, under its syscall filter, and goes with its run" \
-      || bad "network log reader" "uids=$uids $filt left=$(pgrep -f -- '__read-netlog' | tr '\n' ' ')"
+      && ok "the network log's reader runs as its VM's reader uid ($uids for VM $vmuid), no capabilities, under its syscall filter, and goes with its run" \
+      || bad "network log reader" "uids=$uids gids=$gids vm=$vmuid base=$base $filt left=$(pgrep -f -- '__read-netlog' | tr '\n' ' ')"
 else
     echo "SKIP  network log reader  (no burner net up)"
 fi
@@ -532,6 +537,35 @@ fi
 # block changes that block
 
 # ---- 0.4: the parser's and the reader's sandbox (block 30 is this part's)
+
+# 30b the result parser reads the tar the guest wrote: as its VM's parser
+# uid (the VM's own plus 3072), under a syscall filter of its own. a result
+# with plenty in it comes back whole, so the filter has every call it needs
+cat > "$T/parser-watch.sh" <<'SH'
+while :; do
+    for p in $(pgrep -f -- '__parse-result'); do
+        u=$(awk '/^Uid:/{print $3}' "/proc/$p/status" 2>/dev/null)
+        f=$(grep -E '^(Seccomp|NoNewPrivs):' "/proc/$p/status" 2>/dev/null | tr -s '\t ' ' ' | tr '\n' ' ')
+        [ -n "$u" ] && echo "$u $f"
+    done
+    sleep 0.01
+done
+SH
+# sudo closes every fd past 2, so --json-fd 3 gets its fd from a root shell
+# that opens it and runs the command: json3 FILE CMD...
+json3() { local j=$1; shift; sudo sh -c 'j=$1; shift; exec "$@" 3>"$j"' sh "$j" "$@"; }
+sudo bash "$T/parser-watch.sh" > "$T/parser-seen" 2>/dev/null &
+pw=$!
+json3 "$T/parser.json" burner run --img "$IMG" --result tar --json-fd 3 -- 'mkdir -p /out/d/e; for i in $(seq 200); do echo "$i" > /out/d/e/f$i; done; head -c 40000000 /dev/urandom > /out/big; echo done' </dev/null > "$T/parser.tar" 2>/dev/null; prc=$?
+sudo kill "$pw" 2>/dev/null; wait "$pw" 2>/dev/null
+base=$(sudo burner config | awk '$1 == "uid_base" {print $3}')
+pu=$(awk '{print $1}' "$T/parser-seen" | sort -u | tr '\n' ' ')
+n=$(tar -tf "$T/parser.tar" 2>/dev/null | grep -c '^out/d/e/f')
+[ "$prc" = 0 ] && [ "$n" = 200 ] && [ "$(tar -xOf "$T/parser.tar" out/big | wc -c)" = 40000000 ] && [ -n "$base" ] \
+  && [ "$(echo "$pu" | wc -w)" = 1 ] && [ "${pu% }" -ge $((base + 3072)) ] && [ "${pu% }" -lt $((base + 4096)) ] \
+  && grep -q 'Seccomp: 2' "$T/parser-seen" && grep -q 'NoNewPrivs: 1' "$T/parser-seen" \
+  && ok "the result parser runs as its VM's parser uid ($pu), under its syscall filter, and parses a full result" \
+  || bad "result parser" "rc=$prc files=$n uids=$pu base=$base $(head -c 200 "$T/parser-seen")"
 
 # ---- 0.4: guest protocol 2, --user, the stand-in and --report (31 and up)
 

@@ -124,7 +124,7 @@ fn run(cfg: &Config, p: &Plan, id: &str, uid: u32, dns: &str) -> Result<Option<F
         tar_err: false,
         report: &rep,
     };
-    let meta = result::parse_inspect(raw, &sinks, &cfg.paths.state);
+    let meta = result::parse_inspect(raw, &sinks, cfg, uid);
     let got = super::report::read_back(&rep).and_then(|g| g.files);
     let _ = fs::remove_dir_all(&dir);
     match (got, meta.fatal) {

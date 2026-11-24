@@ -31,6 +31,12 @@ pub const TARGETS: &[(&str, Check)] = &[
     ("remote_frames", remote_frames),
     ("remote_envelope", remote_envelope),
     ("macnet_classify", macnet_classify),
+    ("resolver", resolver),
+    ("fake_dns", fake_dns),
+    ("http_request", http_request),
+    ("client_hello", client_hello),
+    ("fake_session", fake_session),
+    ("fake_tls", fake_tls),
 ];
 
 /// the parser child's answer on stdout, as the parent reads it: at most 64K
@@ -480,6 +486,27 @@ pub fn dns(data: &[u8]) {
             }
         }
     }
+    // burner's own resolver: what it rebuilds is the same question, nothing
+    // more, and the answers it makes or passes on parse back as answers to it
+    if let Ok(q) = crate::dns::parse_question(data) {
+        assert!(crate::dns::shown_name_ok(&q.name), "{:?}", q.name);
+        assert!((512..=crate::dns::UDP_MAX).contains(&q.udp_max));
+        let up = crate::dns::build_query(0x5151, &q.labels, q.qtype);
+        let back = crate::dns::parse_question(&up).expect("burner's own query parses");
+        assert_eq!(
+            (&back.labels, &back.name, back.qtype, back.qclass),
+            (&q.labels, &q.name, q.qtype, 1)
+        );
+        let mine = crate::dns::build_answer(&q, true, 3, &[Ipv4Addr::new(172, 29, 217, 1)], 5);
+        let r = crate::dns::parse_response(&mine).expect("burner's own answer parses");
+        assert_eq!((r.id, r.qtype, &r.name), (q.id, q.qtype, &q.name));
+        for max in [512, q.udp_max, 65535] {
+            if let Some(a) = crate::dns::answer_for_guest(data, q.id, &q, max) {
+                assert!(a.len() <= max, "{} over {max}", a.len());
+                assert_eq!(&a[..2], &q.id.to_be_bytes());
+            }
+        }
+    }
     for d in [DnsInfo::query(data, 7), DnsInfo::response(data)] {
         assert!(d.malformed == d.name.is_none());
         let line = netlog::Line::Answer {
@@ -768,6 +795,22 @@ pub fn macnet_classify(data: &[u8]) {
                 assert_eq!(key, (be(l4, 0), dst, be(l4, 2)));
                 assert!(!known(&key));
                 assert_eq!(l4[13] & 0x17, 0x02, "flags {:#x}", l4[13]);
+                // and smoltcp, which gets the syn replayed, reads it the
+                // same: header and checksums good, the same ports
+                use smoltcp::phy::ChecksumCapabilities;
+                use smoltcp::wire::{IpAddress, Ipv4Packet, Ipv4Repr, TcpPacket, TcpRepr};
+                let caps = ChecksumCapabilities::default();
+                let p = Ipv4Packet::new_checked(ip).expect("smoltcp takes the ip header");
+                let r = Ipv4Repr::parse(&p, &caps).expect("smoltcp takes the ip header");
+                let t = TcpPacket::new_checked(p.payload()).expect("smoltcp takes the tcp header");
+                let tr = TcpRepr::parse(
+                    &t,
+                    &IpAddress::Ipv4(r.src_addr),
+                    &IpAddress::Ipv4(r.dst_addr),
+                    &caps,
+                )
+                .expect("smoltcp takes the tcp header");
+                assert_eq!((tr.src_port, r.dst_addr, tr.dst_port), key);
             }
             (V::Pass, 17) => assert_eq!(be(l4, 2), 53),
             (V::Refuse(Proto::Udp, d, sp, dp), 17) => {
@@ -780,6 +823,391 @@ pub fn macnet_classify(data: &[u8]) {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = data;
+}
+
+/// burner's resolver driven by a guest and an upstream at once: each step
+/// is an op byte, a big-endian u16 length and that many bytes. op 0 a guest query
+/// (udp or tcp, from a port), 1 an upstream's message, 2 an answer made from
+/// the last query burner sent with these bytes after it, 3 time passing.
+/// what goes upstream is always a query burner built, what goes to the
+/// guest fits its transport, nothing runs past the in-flight cap, and every
+/// log line reads back
+pub fn resolver(data: &[u8]) {
+    use crate::resolver::{From, IN_FLIGHT, Out, Policy, Resolver};
+    let gw = Ipv4Addr::new(172, 29, 217, 1);
+    let t0 = Instant::now();
+    let mut now = t0;
+    let mut r = Resolver::new(Policy::Forward { upstreams: 3 }, gw, 0x1234, t0);
+    let mut last: Option<(usize, Vec<u8>)> = None;
+    let mut at = 0;
+    while at + 3 <= data.len() {
+        let (op, len) = (
+            data[at],
+            usize::from(u16::from_be_bytes([data[at + 1], data[at + 2]])),
+        );
+        let body = &data[at + 3..(at + 3 + len).min(data.len())];
+        at += 3 + len;
+        let (outs, lines) = match op % 4 {
+            0 => r.guest_query(
+                From {
+                    port: u16::from(op >> 3),
+                    tcp: op & 4 != 0,
+                },
+                body,
+                now,
+            ),
+            1 => r
+                .upstream_answer(usize::from(op >> 2) % 3, body, now)
+                .map_or((Vec::new(), Vec::new()), |(o, l)| (vec![o], vec![l])),
+            2 => {
+                let Some((up, q)) = &last else { continue };
+                let mut a = q.clone();
+                a[2] |= 0x80;
+                a[3] = (a[3] & 0xf0) | (op >> 4);
+                a.extend_from_slice(body);
+                r.upstream_answer(*up, &a, now)
+                    .map_or((Vec::new(), Vec::new()), |(o, l)| (vec![o], vec![l]))
+            }
+            _ => {
+                now += Duration::from_millis(u64::from(op) * 40);
+                r.tick(now)
+            }
+        };
+        assert!(r.in_flight() <= IN_FLIGHT);
+        for o in outs {
+            match o {
+                Out::Upstream { upstream, bytes } => {
+                    assert!(upstream < 3);
+                    let q = crate::dns::parse_question(&bytes).expect("burner's own query");
+                    // the room it offers: udp's, or more for a guest on tcp
+                    assert!(
+                        [crate::dns::UDP_MAX as u16, crate::dns::TCP_UPSTREAM]
+                            .iter()
+                            .any(|&u| bytes
+                                == crate::dns::build_query_for(q.id, &q.labels, q.qtype, u)),
+                        "{bytes:02x?}"
+                    );
+                    last = Some((upstream, bytes));
+                }
+                Out::Guest { to, bytes } => {
+                    let max = if to.tcp { 65535 } else { crate::dns::UDP_MAX };
+                    assert!(bytes.len() <= max, "{} to {to:?}", bytes.len());
+                    assert!(bytes.len() >= 12 && bytes[2] & 0x80 != 0, "not an answer");
+                }
+            }
+        }
+        for l in lines {
+            let s = serde_json::to_string(&l).expect("it serializes");
+            assert!(
+                s.len() > LINE_CAP || netlog::accept_line(&s) == Some(l),
+                "{s}"
+            );
+        }
+    }
+}
+
+/// a line fake mode writes always fits and reads back: none is ever lost
+/// to the size cap, whatever the guest sent
+fn fits_and_reads_back(l: netlog::Line) {
+    let s = serde_json::to_string(&l).expect("it serializes");
+    assert!(
+        s.len() <= LINE_CAP,
+        "{} bytes: {}",
+        s.len(),
+        &s[..200.min(s.len())]
+    );
+    assert_eq!(netlog::accept_line(&s), Some(l), "{s}");
+}
+
+/// a line reads back as written, or is too long and counted as invalid
+fn reads_back(l: netlog::Line) {
+    let s = serde_json::to_string(&l).expect("it serializes");
+    assert!(
+        s.len() > LINE_CAP || netlog::accept_line(&s) == Some(l),
+        "{s}"
+    );
+}
+
+/// fake mode's dns: whatever the guest asks, the answer is burner's own,
+/// to that question, and nothing goes upstream
+pub fn fake_dns(data: &[u8]) {
+    use crate::resolver::{From, Out, Policy, Resolver};
+    let gw = Ipv4Addr::new(172, 29, 217, 1);
+    let t0 = Instant::now();
+    let mut r = Resolver::new(Policy::Fake { gateway: gw }, gw, 1, t0);
+    let from = From {
+        port: 4000,
+        tcp: data.first().is_some_and(|b| b & 1 == 1),
+    };
+    let (outs, lines) = r.guest_query(from, data, t0);
+    assert_eq!(r.in_flight(), 0);
+    for o in outs {
+        let Out::Guest { bytes, .. } = o else {
+            panic!("fake mode asked upstream")
+        };
+        if let Ok(q) = crate::dns::parse_question(data) {
+            let a = crate::dns::parse_response(&bytes).expect("burner's own answer");
+            assert_eq!((a.id, a.qtype, &a.name), (q.id, q.qtype, &q.name));
+            for rec in &a.records {
+                assert_eq!(*rec, crate::dns::Data::A(gw));
+            }
+        }
+    }
+    lines.into_iter().for_each(reads_back);
+}
+
+/// an http stream as burner's own parser reads it, then the guest
+/// stopping: the same requests and the same raw bytes however it's cut,
+/// each one a line the collector takes back
+pub fn http_request(data: &[u8]) {
+    use crate::fakenet::http::Http;
+    let (pieces, body) = cuts(data);
+    let mut h = Http::default();
+    let whole = h.feed(body);
+    let mut h2 = Http::default();
+    let (mut split, mut split_raw) = (Vec::new(), Vec::new());
+    let mut closed = false;
+    for p in &pieces {
+        let r = h2.feed(p);
+        split.extend(r.done);
+        split_raw.extend(r.raw);
+        closed |= r.close;
+    }
+    assert!(whole.close || !closed);
+    let (mut done, mut raw) = (whole.done, whole.raw);
+    let end = h.end();
+    assert!(end.close);
+    done.extend(end.done);
+    raw.extend(end.raw);
+    let end = h2.end();
+    split.extend(end.done);
+    split_raw.extend(end.raw);
+    assert_eq!(
+        (&done, &raw),
+        (&split, &split_raw),
+        "where the reads were cut changed the requests"
+    );
+    assert!(done.len() <= netlog::REQUESTS);
+    assert!(raw.len() <= 24 << 10);
+    for (req, host, _) in done {
+        fits_and_reads_back(netlog::Line::Http {
+            sport: 1,
+            dst: Ipv4Addr::new(172, 29, 217, 1),
+            port: 80,
+            host,
+            req,
+        });
+    }
+}
+
+/// a tls hello: whatever it holds, the name and protocols come out escaped
+pub fn client_hello(data: &[u8]) {
+    let Some(tls) = crate::fakenet::tls::hello(data) else {
+        return;
+    };
+    assert!(!tls.decrypted && tls.alpn.len() <= 8);
+    fits_and_reads_back(netlog::Line::Tls {
+        sport: 1,
+        dst: Ipv4Addr::new(172, 29, 217, 1),
+        port: 443,
+        tls,
+    });
+}
+
+/// a guest's tls client and a session with the run's CA, the handshake
+/// done between them in memory
+fn shaken() -> (rustls::ClientConnection, crate::fakenet::Session) {
+    use std::sync::Arc;
+    let ca = fuzz_ca();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca.cert().clone()).expect("the CA's cert");
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let name = "h.example".try_into().expect("a name");
+    let mut c = rustls::ClientConnection::new(Arc::new(cfg), name).expect("a client");
+    let t0 = Instant::now();
+    let (mut s, _) =
+        crate::fakenet::Session::with_ca(1, Ipv4Addr::new(203, 0, 113, 9), 443, t0, Some(ca));
+    while c.is_handshaking() {
+        let mut up = Vec::new();
+        while c.wants_write() {
+            c.write_tls(&mut up).expect("client records");
+        }
+        let st = s.input(&up, t0);
+        let mut rd = &st.out[..];
+        while !rd.is_empty() && c.read_tls(&mut rd).is_ok_and(|n| n > 0) {}
+        c.process_new_packets().expect("the handshake");
+    }
+    (c, s)
+}
+
+/// http inside tls ended with the run's CA, after a real handshake: the
+/// records cut anywhere, the same requests and raw bytes as the plain
+/// reader gets from the same bytes. the first byte, if odd, also flips a
+/// byte of the records somewhere (where, its other bits say): then
+/// whatever comes out still reads back, and it's never more than the
+/// clean records give
+pub fn fake_tls(data: &[u8]) {
+    use std::io::Write;
+    let Some((&flip, data)) = data.split_first() else {
+        return;
+    };
+    let (pieces, body) = cuts(data);
+    // what the plain reader makes of the same bytes, the guest then closing
+    let mut h = crate::fakenet::http::Http::default();
+    let mut want = h.feed(body);
+    let end = h.end();
+    want.done.extend(end.done);
+    want.raw.extend(end.raw);
+    let (mut c, mut s) = shaken();
+    c.writer().write_all(body).expect("plaintext in");
+    let mut ct = Vec::new();
+    while c.wants_write() {
+        c.write_tls(&mut ct).expect("records");
+    }
+    if flip & 1 == 1 && !ct.is_empty() {
+        let at = (usize::from(flip >> 1) * ct.len() / 128).min(ct.len() - 1);
+        ct[at] ^= 0x40;
+    }
+    // the records cut at the same fractions as the plaintext's pieces
+    let mut cut_at: Vec<usize> = Vec::new();
+    let mut n = 0;
+    for p in &pieces {
+        n += p.len();
+        cut_at.push(n * ct.len() / body.len().max(1));
+    }
+    let t0 = Instant::now();
+    let mut lines = Vec::new();
+    let mut from = 0;
+    for &to in &cut_at {
+        let to = to.clamp(from, ct.len());
+        let st = s.input(&ct[from..to], t0);
+        lines.extend(st.lines);
+        from = to;
+        if s.closed() {
+            break;
+        }
+    }
+    if !s.closed() && from < ct.len() {
+        lines.extend(s.input(&ct[from..], t0).lines);
+    }
+    lines.extend(s.done(t0));
+    let reqs: Vec<netlog::Request> = lines
+        .iter()
+        .filter_map(|l| match l {
+            netlog::Line::Http { req, .. } => Some(req.clone()),
+            _ => None,
+        })
+        .collect();
+    let firsts: Vec<String> = lines
+        .iter()
+        .filter_map(|l| match l {
+            netlog::Line::First { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .collect();
+    let want_reqs: Vec<netlog::Request> = want.done.into_iter().map(|d| d.0).collect();
+    if flip & 1 == 0 {
+        assert_eq!(reqs, want_reqs, "the requests inside tls");
+        let want_raw: Vec<String> = (!want.raw.is_empty())
+            .then(|| crate::guesttext::escape(&want.raw[..want.raw.len().min(512)]))
+            .into_iter()
+            .collect();
+        assert_eq!(firsts, want_raw, "the raw bytes inside tls");
+    } else {
+        assert!(
+            reqs.len() <= want_reqs.len().max(1),
+            "more requests than were sent"
+        );
+    }
+    lines.into_iter().for_each(fits_and_reads_back);
+}
+
+/// one CA for every fake_session input: making one is the slow part
+fn fuzz_ca() -> std::sync::Arc<crate::fakenet::ca::Ca> {
+    static CA: std::sync::OnceLock<std::sync::Arc<crate::fakenet::ca::Ca>> =
+        std::sync::OnceLock::new();
+    CA.get_or_init(|| {
+        let m = crate::fakenet::ca::make("burner-0123456789ab", 600).expect("a CA");
+        std::sync::Arc::new(crate::fakenet::ca::Ca::from_secret(&m.secret).expect("its secret"))
+    })
+    .clone()
+}
+
+/// a whole caught connection, in pieces, with fake=sni and with the run's
+/// CA: the same lines however it's cut (and with sni, the same answer: the
+/// CA's handshake has randomness of its own), it never answers before the
+/// guest sent something, and every line reads back
+pub fn fake_session(data: &[u8]) {
+    use crate::fakenet::Session;
+    let (pieces, body) = cuts(data);
+    let t0 = Instant::now();
+    let with_ca = |parts: &[&[u8]]| {
+        let (mut s, caught) = Session::with_ca(
+            40000,
+            Ipv4Addr::new(172, 29, 217, 1),
+            443,
+            t0,
+            Some(fuzz_ca()),
+        );
+        let (mut out, mut lines) = (Vec::new(), vec![caught]);
+        for p in parts {
+            let st = s.input(p, t0);
+            out.extend(st.out);
+            lines.extend(st.lines);
+            if st.close {
+                break;
+            }
+        }
+        lines.extend(
+            s.done(t0)
+                .into_iter()
+                .filter(|l| !matches!(l, netlog::Line::Bytes { .. })),
+        );
+        (out, lines)
+    };
+    let (out, lines) = with_ca(&[body]);
+    assert_eq!(lines, with_ca(&pieces).1, "cut differently, with the CA");
+    assert!(
+        !body.is_empty() || out.is_empty(),
+        "burner spoke first, with the CA"
+    );
+    lines.into_iter().for_each(fits_and_reads_back);
+    let run = |parts: &[&[u8]]| {
+        let (mut s, caught) = Session::new(40000, Ipv4Addr::new(172, 29, 217, 1), 443, t0);
+        let (mut out, mut lines) = (Vec::new(), vec![caught]);
+        for p in parts {
+            let st = s.input(p, t0);
+            out.extend(st.out);
+            lines.extend(st.lines);
+            if st.close {
+                break;
+            }
+        }
+        if !s.closed() {
+            let st = s.eof(t0);
+            out.extend(st.out);
+            lines.extend(st.lines);
+        }
+        // once it's closed, all that's left is its byte counts (which do
+        // depend on the reads: what came with the last one was received)
+        let done = s.done(t0);
+        assert!(matches!(&done[..], [netlog::Line::Bytes { .. }]));
+        (out, lines)
+    };
+    let (out, lines) = run(&[body]);
+    assert_eq!(
+        (out.clone(), lines.clone()),
+        run(&pieces),
+        "cut differently"
+    );
+    assert!(!body.is_empty() || out.is_empty(), "burner spoke first");
+    lines.into_iter().for_each(fits_and_reads_back);
 }
 
 #[cfg(test)]

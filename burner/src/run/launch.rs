@@ -66,10 +66,11 @@ fn guest_words(p: &Plan) -> String {
     w
 }
 
-/// the resolvers guest init writes into the VM's resolv.conf
-fn dns_word(cfg: &Config) -> String {
-    let dns: Vec<String> = cfg.net.resolvers.iter().map(|r| r.to_string()).collect();
-    format!(" burner.dns={}", dns.join(","))
+/// what guest init writes into the VM's resolv.conf: the VM's own gateway,
+/// where burner answers its dns (the gateway process on linux, macnet on a
+/// mac). every image since 0.3 takes it as it is
+fn dns_word(gateway: std::net::Ipv4Addr) -> String {
+    format!(" burner.dns={gateway}")
 }
 
 /// --report's parts when nothing was looked at
@@ -559,10 +560,12 @@ fn run_vm(
     }
     // a shell has no job: its job disk carries the caller's terminal size
     let size = sys::term_size(1).unwrap_or((24, 80));
+    // --net fake: the run's own CA, its cert for the job (X 6.7)
+    let ca_pem = super::netwire::make_ca(id, p)?;
     if p.shell {
         tty_disk(&job, size)?;
     } else {
-        build_job(&job, &p.cmd, a.input, spool.as_deref())?;
+        build_job(&job, &p.cmd, a.input, spool.as_deref(), ca_pem.as_deref())?;
     }
 
     record::mark(Mark::Queue);
@@ -820,7 +823,7 @@ fn run_vm(
                 tar_err: p.split() && tar_err_ok(a),
                 report: &rep_path,
             };
-            let meta = result::parse(raw_fd, &sinks, &cfg.paths.state);
+            let meta = result::parse(raw_fd, &sinks, cfg, uid);
             let guest = (!meta.fatal)
                 .then(|| super::report::read_back(&rep_path))
                 .flatten();
@@ -1229,14 +1232,16 @@ fn launch(
     let mut tap = None;
     if let Some(i) = net_slot {
         // the log's reader first: a tap never passes traffic nobody records
-        super::netwire::start_linux(cfg, id, i, p.net)?;
+        super::netwire::start_linux(cfg, id, i, p.net, uid)?;
         let s = net::tap_up(cfg, i, p.net, uid)?;
         // and its watch, from a starting point before the VM can send
         super::netwire::watch_linux(&s.tap)?;
+        // burner's dns at the VM's gateway, also before the VM can ask
+        super::netwire::start_gateway(cfg, id, &s, p.net, uid)?;
         let rate = json!({"bandwidth": {"size": cfg.net.rate, "refill_time": 1000}});
         ifaces.push(json!({"iface_id": "eth0", "host_dev_name": s.tap, "guest_mac": format!("06:00:ac:1d:{:02x}:{:02x}", i >> 8, i & 0xff),
                            "rx_rate_limiter": rate, "tx_rate_limiter": rate}));
-        dns = dns_word(cfg);
+        dns = dns_word(s.host);
         tap = Some(s.tap.clone());
         boot += &format!(
             " ip={}::{}:255.255.255.252:burner:eth0:off{}",
@@ -1424,7 +1429,7 @@ fn launch(
     let net = match net_slot {
         Some(i) => {
             let s = net::slot(cfg, i)?;
-            dns = dns_word(cfg);
+            dns = dns_word(s.host);
             boot += &format!(
                 " ip={}::{}:255.255.255.252:burner:eth0:off{}",
                 s.guest, s.host, dns
@@ -1650,13 +1655,43 @@ fn tty_disk(path: &Path, size: (u16, u16)) -> Result<()> {
     Ok(())
 }
 
-fn build_job(job: &Path, cmd: &str, mode: Input, spool: Option<&Path>) -> Result<()> {
+/// the guest takes the run's CA before the command: into the system bundle
+/// (or, when the job can't write it, a bundle of its own), where an
+/// installer's update-ca-certificates keeps it, and named in the variables
+/// tools read. a tool that's missing never fails the job (X 6.7, the same
+/// install a protocol 2 init will do)
+const CA_PROLOGUE: &str = r#"if [ -f /job/ca.pem ]; then
+b=/etc/ssl/certs/ca-certificates.crt
+if ! { cat /job/ca.pem >> "$b"; } 2>/dev/null; then b=/tmp/burner-ca.crt; { cat /etc/ssl/certs/ca-certificates.crt /job/ca.pem > "$b"; } 2>/dev/null || b=/job/ca.pem; fi
+{ mkdir -p /usr/local/share/ca-certificates && cp /job/ca.pem /usr/local/share/ca-certificates/burner-run.crt; } 2>/dev/null || :
+export SSL_CERT_FILE="$b" CURL_CA_BUNDLE="$b" REQUESTS_CA_BUNDLE="$b" NODE_EXTRA_CA_CERTS=/job/ca.pem PIP_CERT="$b" GIT_SSL_CAINFO="$b" CARGO_HTTP_CAINFO="$b"
+unset b
+fi
+"#;
+
+fn build_job(
+    job: &Path,
+    cmd: &str,
+    mode: Input,
+    spool: Option<&Path>,
+    ca: Option<&str>,
+) -> Result<()> {
     let f = File::create(job)?;
     let mut b = tar::Builder::new(f);
+    let script = match ca {
+        Some(_) => format!("{CA_PROLOGUE}{cmd}\n"),
+        None => format!("{cmd}\n"),
+    };
     let mut h = tar::Header::new_ustar();
-    h.set_size(cmd.len() as u64 + 1);
+    h.set_size(script.len() as u64);
     h.set_mode(0o644);
-    b.append_data(&mut h, "run.sh", format!("{cmd}\n").as_bytes())?;
+    b.append_data(&mut h, "run.sh", script.as_bytes())?;
+    if let Some(pem) = ca {
+        let mut h = tar::Header::new_ustar();
+        h.set_size(pem.len() as u64);
+        h.set_mode(0o644);
+        b.append_data(&mut h, "ca.pem", pem.as_bytes())?;
+    }
     if let Some(sp) = spool {
         let mut f = File::open(sp)?;
         let mut h = tar::Header::new_ustar();

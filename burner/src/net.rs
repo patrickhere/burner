@@ -31,10 +31,15 @@ fn helper(prog: &str, args: &[&str], input: Option<&[u8]>) -> Result<std::proces
         .with_context(|| format!("running {prog}"))
 }
 
-/// ordered from least to most reach, so a config ceiling can compare them
+/// ordered from least to most reach, so a config ceiling can compare them.
+/// fake (burner answers every name and every tcp connection itself, nothing
+/// leaves) sits between none and web: it still gives the VM a tap and a host
+/// process to talk to. fake=sni is fake without the run's CA, so below it
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Mode {
     None,
+    FakeSni,
+    Fake,
     Web,
     Open,
 }
@@ -43,6 +48,8 @@ impl Mode {
     pub fn parse(s: &str) -> Option<Mode> {
         match s {
             "none" => Some(Mode::None),
+            "fake" => Some(Mode::Fake),
+            "fake=sni" => Some(Mode::FakeSni),
             "web" => Some(Mode::Web),
             "open" => Some(Mode::Open),
             _ => None,
@@ -52,9 +59,21 @@ impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Mode::None => "none",
+            Mode::FakeSni => "fake=sni",
+            Mode::Fake => "fake",
             Mode::Web => "web",
             Mode::Open => "open",
         }
+    }
+
+    /// burner answers everything itself, with or without the CA
+    pub fn fake(self) -> bool {
+        matches!(self, Mode::Fake | Mode::FakeSni)
+    }
+
+    /// the nft set a tap in this mode goes in: both fakes share one
+    fn set(self) -> &'static str {
+        if self.fake() { "fake" } else { self.name() }
     }
 }
 
@@ -383,6 +402,40 @@ enum Load {
     InPlace,
 }
 
+/// where the gateway process takes a fake tap's redirected connections
+pub const FAKE_PORT: u16 = 29217;
+
+/// --net fake's redirect, a transaction of its own after the ruleset, so a
+/// kernel without nat redirect (nft_redir) loses fake mode only: every new
+/// tcp connection from a fake tap, to any address and port but 53, lands
+/// at the tap's own gateway (redirect takes the incoming interface's
+/// address). over its rate limit it isn't redirected: forward logs it with
+/// its real destination and drops it. a reload keeps fake_taps and the
+/// rate limit's state, like the main table's
+fn fake_nat_script() -> String {
+    format!(
+        r#"table ip {NAT_TABLE} {{
+    set fake_taps {{ type ifname; }}
+    set {TABLE}_fake {{ type ifname; size 65535; flags dynamic; }}
+    chain prerouting {{
+        type nat hook prerouting priority dstnat; policy accept;
+    }}
+}}
+flush chain ip {NAT_TABLE} prerouting
+table ip {NAT_TABLE} {{
+    chain prerouting {{
+        iifname @fake_taps tcp dport != 53 ct state new update @{TABLE}_fake {{ iifname limit rate 50/second burst 100 packets }} redirect to :{FAKE_PORT}
+    }}
+}}
+"#
+    )
+}
+
+/// the loaded nat table has fake mode's redirect
+pub fn fake_ok() -> bool {
+    run("nft", &["list", "set", "ip", NAT_TABLE, "fake_taps"]).is_ok()
+}
+
 /// the base chains whose rules a reload replaces, one flush each
 const FILLED_CHAINS: [&str; 4] = ["ingress", "input", "forward", "log_after"];
 /// and the sets it refills. the per-slot ones (tap_ip, tap_gw, the mode
@@ -391,8 +444,11 @@ const FILLED_SETS: [&str; 2] = ["blocked4", "resolvers"];
 
 /// the per-tap rate limits, each a set named burner_<this>. a reload keeps
 /// them, so it doesn't hand a VM a fresh burst either
-const RATES: [&str; 7] = [
+const RATES: [&str; 10] = [
     "pps",
+    "gwdns_fake",
+    "gwdns_web",
+    "gwdns_open",
     "dns_web",
     "dns_open",
     "ping_web",
@@ -433,6 +489,7 @@ fn ruleset_for(cfg: &Config, uplink: &str, blocked: &[String], load: Load) -> St
     set resolvers {{ type ipv4_addr; }}
     set mode_web {{ type ifname; }}
     set mode_open {{ type ifname; }}
+    set mode_fake {{ type ifname; }}
     set tap_ip {{ type ifname . ipv4_addr; }}
     # each tap's gateway address, its host side. also what says a loaded
     # table has this layout, so a reload can go in place
@@ -490,12 +547,29 @@ table inet {TABLE} {{
     }}
 
     chain input {{
+        # burner's own dns, at a VM's own gateway address from its own tap
+        # only, before the log's jump: the gateway process logs what it
+        # serves, and what the filter decides keeps its message
+        iifname "{t}*" iifname . ip daddr @tap_gw tcp dport {{ 53, {FAKE_PORT} }} ct state established accept
+        iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_fake {{ iifname limit rate 20/second burst 50 packets }} accept
+        # --net fake: every tcp connection from a fake tap was redirected
+        # here. only a redirected one: past the redirect's rate limit, a
+        # connection straight to this port is logged and dropped like the rest
+        iifname @mode_fake iifname . ip daddr @tap_gw tcp dport {FAKE_PORT} ct status dnat accept
+        iifname @mode_web iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_web {{ iifname limit rate 20/second burst 50 packets }} accept
+        iifname @mode_open iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_open {{ iifname limit rate 20/second burst 50 packets }} accept
         iifname "{t}*" ct state new iifname vmap @log_try
         iifname "{t}*" drop
+        # a VM's gateway address answers on its own tap and nowhere else:
+        # not to the host itself, the LAN or another VM
+        ip daddr {subnet} drop
     }}
 
     chain forward {{
         iifname "{t}*" ct state new iifname vmap @log_try
+        # nothing from or to a fake tap is ever forwarded
+        iifname @mode_fake drop
+        oifname @mode_fake drop
         iifname "{t}*" meta nfproto ipv6 drop
         oifname "{t}*" meta nfproto ipv6 drop
         iifname "{t}*" iifname . ip saddr != @tap_ip drop
@@ -589,6 +663,65 @@ fn egress_route(uplink: &str) -> Result<Vec<String>> {
     Ok(route)
 }
 
+/// where the resolvers burner asks for VMs come from, in words
+pub fn dns_source(cfg: &Config) -> &'static str {
+    match cfg.net.dns {
+        config::Dns::Host => "host",
+        config::Dns::Resolvers => "resolvers",
+    }
+}
+
+/// the resolvers burner's own dns asks for VMs, at most 3: this host's own
+/// (the nameserver lines of /etc/resolv.conf: on linux a systemd-resolved
+/// stub is fine and usual, so split and VPN dns follow the host; on a mac
+/// configd writes the primary ones there), or net.resolvers
+pub fn dns_upstreams(cfg: &Config) -> Result<Vec<std::net::IpAddr>> {
+    match cfg.net.dns {
+        config::Dns::Resolvers => Ok(cfg
+            .net
+            .resolvers
+            .iter()
+            .take(crate::resolver::UPSTREAMS)
+            .map(|&r| r.into())
+            .collect()),
+        config::Dns::Host => {
+            let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+            let found = resolv_conf(&text);
+            if found.is_empty() {
+                bail!(
+                    "net.dns = \"host\" but this host's /etc/resolv.conf names no resolver. set net.dns = \"resolvers\" in {}",
+                    crate::config::default_path().display()
+                );
+            }
+            Ok(found)
+        }
+    }
+}
+
+/// the nameserver lines of a resolv.conf, at most 3, in order. a scoped
+/// ipv6 link-local address (fe80::1%eth0) can't be asked from a socket that
+/// isn't on that link, so it's left out, as is anything that doesn't parse
+pub fn resolv_conf(text: &str) -> Vec<std::net::IpAddr> {
+    let mut v: Vec<std::net::IpAddr> = Vec::new();
+    for l in text.lines() {
+        let mut w = l.split_whitespace();
+        if w.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(Ok(ip)) = w.next().map(str::parse::<std::net::IpAddr>) else {
+            continue;
+        };
+        if ip.is_unspecified() || v.contains(&ip) {
+            continue;
+        }
+        v.push(ip);
+        if v.len() == crate::resolver::UPSTREAMS {
+            break;
+        }
+    }
+    v
+}
+
 /// the uplink's default gateway, if it has one
 pub fn default_gateway(uplink: &str) -> Option<Ipv4Addr> {
     let r = egress_route(uplink).ok()?;
@@ -643,7 +776,7 @@ pub fn routing_ok(cfg: &Config) -> bool {
 /// ingress chain drops every packet from a VM, so connections that were already
 /// open stop as well, not only new ones
 fn fail_closed_script() -> String {
-    ["tap_ip", "mode_web", "mode_open"]
+    ["tap_ip", "tap_gw", "mode_web", "mode_open", "mode_fake"]
         .iter()
         .map(|s| format!("flush set inet {TABLE} {s}\n"))
         .collect()
@@ -713,8 +846,13 @@ pub fn up(cfg: &Config) -> Result<Vec<String>> {
     routing_up(cfg).context("setting up the VM routing table")?;
     nft(&rules, true)?;
     nft(&rules, false)?;
-    readd_running(cfg)?;
     let mut notes = Vec::new();
+    if let Err(e) = nft(&fake_nat_script(), false) {
+        notes.push(format!(
+            "this kernel can't redirect connections (nft_redir), so --net fake won't run here: {e:#}"
+        ));
+    }
+    readd_running(cfg)?;
     if std::fs::read_to_string(IP_FORWARD).is_ok_and(|v| v.trim() != "1") {
         std::fs::write(IP_FORWARD, "1")?;
         // remembered, so net down only turns it off again if burner turned it on
@@ -797,10 +935,14 @@ fn slot_elements(s: &Slot, mode: Mode) -> String {
         o += &format!("add element inet {TABLE} {map} {{ \"{tap}\" : jump {c}_{tap} }}\n");
     }
     o += &format!(
-        "add element inet {TABLE} tap_ip {{ {tap} . {} }}\nadd element inet {TABLE} mode_{} {{ {tap} }}\n",
+        "add element inet {TABLE} tap_ip {{ {tap} . {} }}\nadd element inet {TABLE} tap_gw {{ {tap} . {} }}\nadd element inet {TABLE} mode_{} {{ {tap} }}\n",
         s.guest,
-        mode.name()
+        s.host,
+        mode.set()
     );
+    if mode.fake() {
+        o += &format!("add element ip {NAT_TABLE} fake_taps {{ {tap} }}\n");
+    }
     o
 }
 
@@ -1214,6 +1356,9 @@ pub fn tap_up(cfg: &Config, i: u32, mode: Mode, uid: u32) -> Result<Slot> {
         bail!("the VM network was set up by an older burner, run burner net up again");
     }
     let s = slot(cfg, i)?;
+    if mode.fake() && !fake_ok() {
+        bail!("this kernel can't redirect connections (nft_redir), --net fake needs it");
+    }
     if !sys::which("conntrack") {
         bail!(
             "conntrack not found (package conntrack). burner needs it to clear old connections when a network slot is reused"
@@ -1327,18 +1472,31 @@ fn drop_elements(s: &Slot) {
         let args: Vec<&str> = cmd.split(' ').collect();
         let _ = run("nft", &args);
     }
+    for (set, ip) in [("tap_ip", s.guest), ("tap_gw", s.host)] {
+        let _ = run(
+            "nft",
+            &[
+                "delete",
+                "element",
+                "inet",
+                TABLE,
+                set,
+                &format!("{{ {} . {ip} }}", s.tap),
+            ],
+        );
+    }
     let _ = run(
         "nft",
         &[
             "delete",
             "element",
-            "inet",
-            TABLE,
-            "tap_ip",
-            &format!("{{ {} . {} }}", s.tap, s.guest),
+            "ip",
+            NAT_TABLE,
+            "fake_taps",
+            &format!("{{ {} }}", s.tap),
         ],
     );
-    for m in ["web", "open"] {
+    for m in ["web", "open", "fake"] {
         let _ = run(
             "nft",
             &[
@@ -1595,6 +1753,64 @@ pub fn resolver_checks(
     })
 }
 
+/// doctor's line for burner's own dns: the resolvers it asks for VMs, and
+/// whether one answers from here. none at all fails, none answering warns
+pub fn upstream_check(cfg: &Config) -> (Severity, String) {
+    upstream_check_asking(
+        cfg,
+        dns_upstreams(cfg).map_err(|e| format!("{e:#}")),
+        |ip| ask_resolver(ip, Duration::from_secs(2)),
+    )
+}
+
+fn upstream_check_asking(
+    cfg: &Config,
+    ups: std::result::Result<Vec<std::net::IpAddr>, String>,
+    ask: impl Fn(Ipv4Addr) -> std::result::Result<Duration, String>,
+) -> (Severity, String) {
+    let ups = match ups {
+        Ok(u) => u,
+        Err(e) => {
+            return (
+                Severity::Fail,
+                format!("burner's dns has nobody to ask: {e}"),
+            );
+        }
+    };
+    let from = match cfg.net.dns {
+        config::Dns::Host => "this host's, from /etc/resolv.conf",
+        config::Dns::Resolvers => "net.resolvers",
+    };
+    let list: Vec<String> = ups.iter().map(|u| u.to_string()).collect();
+    let mut tried = Vec::new();
+    for u in &ups {
+        let std::net::IpAddr::V4(v4) = u else {
+            continue;
+        };
+        match ask(*v4) {
+            Ok(t) => {
+                return (
+                    Severity::Ok,
+                    format!(
+                        "VMs ask burner, which asks {} ({from}): {v4} answered in {}ms",
+                        list.join(", "),
+                        t.as_millis()
+                    ),
+                );
+            }
+            Err(e) => tried.push(format!("{v4}: {e}")),
+        }
+    }
+    (
+        Severity::Warn,
+        format!(
+            "VMs ask burner, which asks {} ({from}), and none answered from here ({})",
+            list.join(", "),
+            tried.join("; ")
+        ),
+    )
+}
+
 /// resolver_checks with the question asked by `ask`, for tests
 fn checks_asking(
     cfg: &Config,
@@ -1778,7 +1994,7 @@ pub(crate) mod tests {
     #[test]
     fn fail_closed_empties_every_pass_set() {
         let s = fail_closed_script();
-        for set in ["tap_ip", "mode_web", "mode_open"] {
+        for set in ["tap_ip", "tap_gw", "mode_web", "mode_open"] {
             assert!(
                 s.contains(&format!("flush set inet {TABLE} {set}\n")),
                 "{set}"
@@ -1947,6 +2163,7 @@ pub(crate) mod tests {
         // the elements only: no counter, chain or rule made again
         assert!(e.lines().all(|l| l.starts_with("add element ")), "{e}");
         assert!(e.contains("add element inet burner tap_ip { bn3 . 172.29.217.14 }"));
+        assert!(e.contains("add element inet burner tap_gw { bn3 . 172.29.217.13 }"));
         assert!(e.contains("add element inet burner mode_open { bn3 }"));
         assert!(slot_script(&s, 3, Mode::Open).ends_with(&e));
         // what nft list table prints for a slot, on 1.0.9 and 1.1
@@ -1964,9 +2181,17 @@ pub(crate) mod tests {
     fn the_filter_itself_is_unchanged() {
         let cfg = Config::default();
         let r = ruleset_for(&cfg, "eth0", &["10.0.0.0/8".into()], Load::Fresh);
-        // forward: the one new line at the top, then every rule as before
-        let fwd = chain(&r, "forward");
+        // forward: the log's line at the top, the fake taps' drop, then
+        // every rule as before
+        let fwd: Vec<&str> = chain(&r, "forward")
+            .into_iter()
+            .filter(|l| !l.starts_with('#'))
+            .collect();
         assert_eq!(fwd[0], "iifname \"bn*\" ct state new iifname vmap @log_try");
+        assert_eq!(
+            fwd[1..3],
+            ["iifname @mode_fake drop", "oifname @mode_fake drop"]
+        );
         let before = [
             "iifname \"bn*\" meta nfproto ipv6 drop",
             "oifname \"bn*\" meta nfproto ipv6 drop",
@@ -1986,15 +2211,43 @@ pub(crate) mod tests {
             "oifname \"bn*\" ct state established,related accept",
             "oifname \"bn*\" drop",
         ];
-        assert_eq!(&fwd[1..], &before[..]);
-        let input = chain(&r, "input");
+        assert_eq!(&fwd[3..], &before[..]);
+        // input: burner's own dns at the VM's own gateway first, then the
+        // log and the drop as before, then nothing else to the VM subnet
+        let input: Vec<&str> = chain(&r, "input")
+            .into_iter()
+            .filter(|l| !l.starts_with('#'))
+            .collect();
         assert_eq!(
             input,
             [
+                "iifname \"bn*\" iifname . ip daddr @tap_gw tcp dport { 53, 29217 } ct state established accept",
+                "iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_fake { iifname limit rate 20/second burst 50 packets } accept",
+                "iifname @mode_fake iifname . ip daddr @tap_gw tcp dport 29217 ct status dnat accept",
+                "iifname @mode_web iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_web { iifname limit rate 20/second burst 50 packets } accept",
+                "iifname @mode_open iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_open { iifname limit rate 20/second burst 50 packets } accept",
                 "iifname \"bn*\" ct state new iifname vmap @log_try",
-                "iifname \"bn*\" drop"
+                "iifname \"bn*\" drop",
+                "ip daddr 172.29.217.0/24 drop",
             ]
         );
+        // every accept in it names the VM's own gateway on its own tap
+        for l in input.iter().filter(|l| l.ends_with(" accept")) {
+            assert!(
+                l.contains("iifname . ip daddr @tap_gw")
+                    && (l.contains("dport 53") || l.contains("29217")),
+                "{l}"
+            );
+        }
+        // the redirect, every tcp port but dns, to the gateway's fake port
+        let nat = fake_nat_script();
+        assert!(nat.contains("iifname @fake_taps tcp dport != 53 ct state new update @burner_fake { iifname limit rate 50/second burst 100 packets } redirect to :29217"));
+        assert!(!nat.contains("delete") && nat.contains("flush chain ip burner_nat prerouting"));
+        let s = slot(&cfg, 2).unwrap();
+        let fake = slot_elements(&s, Mode::FakeSni);
+        assert!(fake.contains("add element inet burner mode_fake { bn2 }"));
+        assert!(fake.contains("add element ip burner_nat fake_taps { bn2 }"));
+        assert!(!slot_elements(&s, Mode::Web).contains("fake_taps"));
         // the log chain after it decides nothing: vmap jumps into chains that
         // only return, and returns, which end it as its accept policy would
         let after = chain(&r, "log_after");
@@ -2511,6 +2764,40 @@ pub(crate) mod tests {
         // nothing on a loopback port that never answers
         let e = ask_resolver(Ipv4Addr::new(127, 0, 0, 1), Duration::from_millis(300));
         assert!(e.is_err(), "{e:?}");
+    }
+
+    #[test]
+    fn doctors_dns_line() {
+        let cfg = Config::default();
+        let ups = || Ok(vec!["192.168.1.2".parse().unwrap(), "::1".parse().unwrap()]);
+        let (sev, msg) = upstream_check_asking(&cfg, ups(), |_| Ok(Duration::from_millis(12)));
+        assert_eq!(sev, Severity::Ok);
+        assert!(msg.contains("asks 192.168.1.2, ::1 (this host's, from /etc/resolv.conf): 192.168.1.2 answered in 12ms"), "{msg}");
+        let (sev, msg) = upstream_check_asking(&cfg, ups(), |_| Err("no answer in 2s".into()));
+        assert_eq!(sev, Severity::Warn);
+        assert!(
+            msg.contains("none answered from here (192.168.1.2: no answer in 2s)"),
+            "{msg}"
+        );
+        let (sev, _) = upstream_check_asking(&cfg, Err("no resolver".into()), |_| unreachable!());
+        assert_eq!(sev, Severity::Fail);
+    }
+
+    #[test]
+    fn resolvers_from_resolv_conf() {
+        let text = "# generated\nnameserver 127.0.0.53\noptions edns0 trust-ad\nsearch lan\nnameserver fe80::1%eth0\nnameserver  192.168.1.2  # pi-hole\nnameserver 127.0.0.53\nnameserver 0.0.0.0\nnameserver ::1\nnameserver 9.9.9.9\n";
+        let got: Vec<String> = resolv_conf(text).iter().map(|i| i.to_string()).collect();
+        assert_eq!(got, ["127.0.0.53", "192.168.1.2", "::1"]);
+        assert!(resolv_conf("search lan\n#nameserver 1.1.1.1\n").is_empty());
+        let mut cfg = Config::default();
+        cfg.net.dns = config::Dns::Resolvers;
+        let up: Vec<String> = dns_upstreams(&cfg)
+            .unwrap()
+            .iter()
+            .map(|i| i.to_string())
+            .collect();
+        assert_eq!(up, ["9.9.9.9", "1.1.1.1"]);
+        assert_eq!(dns_source(&cfg), "resolvers");
     }
 
     #[test]

@@ -18,8 +18,13 @@ pub mod exit;
 #[doc(hidden)]
 pub mod explain;
 #[doc(hidden)]
+pub mod fakenet;
+#[doc(hidden)]
 #[cfg(any(test, fuzzing))]
 pub mod fuzzcheck;
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub mod gateway;
 #[doc(hidden)]
 pub mod guesttext;
 #[doc(hidden)]
@@ -47,11 +52,16 @@ pub mod probe;
 #[doc(hidden)]
 pub mod remote;
 #[doc(hidden)]
+pub mod resolver;
+#[doc(hidden)]
 pub mod result;
 #[doc(hidden)]
 pub mod run;
 #[doc(hidden)]
 pub mod runlog;
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub mod seccomp;
 #[doc(hidden)]
 pub mod setup;
 #[doc(hidden)]

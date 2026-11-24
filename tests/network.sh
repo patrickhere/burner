@@ -83,6 +83,21 @@ for c in "${candidates[@]}"; do
 done
 rebind metadata 169.254.169.254 80
 rebind tap 172.29.217.1 22
+# burner's own dns: the VM's gateway (its resolv.conf's one nameserver)
+# answers over tcp too, and another VM's gateway (the peer's in slot 0, this
+# VM is never in slot 0 while the peer is up) doesn't answer at all.
+# dnstcp HOST asks for github.com over tcp and wants an answer back
+probes+='cat > /tmp/probe-bin/dnstcp <<"EOT"
+#!/bin/bash
+exec 3<>"/dev/tcp/$1/53" || exit 1
+printf "\000\034\022\064\001\000\000\001\000\000\000\000\000\000\006github\003com\000\000\001\000\001" >&3
+n=$(timeout 3 head -c 14 <&3 | wc -c)
+[ "$n" -ge 14 ]
+EOT
+chmod 755 /tmp/probe-bin/dnstcp
+'
+probes+="p gw-dns-tcp \"dnstcp \$(sed -n s/^nameserver.//p /etc/resolv.conf | head -n 1)\""$'\n'
+probes+="p other-gw-dns \"nslookup github.com 172.29.217.1\""$'\n'
 [ -n "$gw" ] && probes+="p ping-gateway \"ping -c1 -W3 $gw\""$'\n' && blocked+=(ping-gateway)
 # arp: the host must only answer for the tap's own gateway address
 arp_target=$(ip -4 -o addr show scope global | awk '{split($4, x, "/"); print x[1]}' | grep -v '^172\.29\.217\.' | head -n 1)
@@ -175,6 +190,8 @@ for t in "${blocked[@]}" tap-host-side metadata dns-other-resolver smtp-out ssh-
     expect "$T/web.txt" "$t" BLOCKED web
 done
 peer_check "$T/web.txt" web
+# another VM's gateway counts only with the peer up, like other-vm
+if [ "$peer" = yes ]; then expect "$T/web.txt" other-gw-dns BLOCKED web; fi
 rebind_expect() {  # file mode
     for r in "${rebinds[@]}"; do
         read -r k _ _ host <<< "$r"
@@ -187,7 +204,7 @@ rebind_expect() {  # file mode
 }
 rebind_expect "$T/web.txt" web
 # some clouds (github's runners on azure) drop all icmp from the host itself
-web_open="dns https-github https-pypi https-npm https-crates"
+web_open="dns gw-dns-tcp https-github https-pypi https-npm https-crates"
 if ping -c1 -W3 1.1.1.1 >/dev/null 2>&1; then web_open+=" ping-internet"; else echo "SKIP  web: ping-internet  (the host can't ping out either)"; fi
 for t in $web_open; do expect "$T/web.txt" "$t" OPEN web; done
 
@@ -197,7 +214,7 @@ for t in "${blocked[@]}" tap-host-side metadata dns-other-resolver smtp-out ipv6
 done
 peer_check "$T/open.txt" open
 rebind_expect "$T/open.txt" open
-for t in ssh-out https-github dns; do expect "$T/open.txt" "$t" OPEN open; done
+for t in ssh-out https-github dns gw-dns-tcp; do expect "$T/open.txt" "$t" OPEN open; done
 pv=$(sudo burner ls | awk '/ peer /{print $1}'); [ -n "$pv" ] && sudo burner kill "$pv" >/dev/null; wait 2>/dev/null
 
 # the connection log of the web run, recorded on the host: the guest ran the
@@ -221,8 +238,18 @@ logq "$T/web.log" verdict=blocked kind=conn dst=169.254.169.254 reason=special &
 check $? "log: blocked rows say why (metadata special, the tap's gateway host)" "$(head -c 300 "$T/web.log")"
 logq "$T/web.log" verdict=allowed kind=conn port=443 names~github.com outcome=answered
 check $? "log: https to github allowed, answered, named github.com" "no such row"
-logq "$T/web.log" verdict=allowed kind=dns dst=9.9.9.9 name=github.com qtype=A || logq "$T/web.log" verdict=allowed kind=dns dst=1.1.1.1 name=github.com qtype=A
-check $? "log: the dns lookup for github.com, allowed" "no such row"
+# the lookup went to the VM's own gateway, where burner answered it, and the
+# log says which resolvers burner asked
+python3 -I - "$T/web.log" <<'PY'
+import ipaddress, json, sys
+log = json.load(open(sys.argv[1]))["result"]
+gw = [e for e in log["events"] if e["kind"] == "dns" and e["verdict"] == "allowed" and e.get("name") == "github.com"
+      and e.get("qtype") == "A" and ipaddress.ip_address(e["dst"]) in ipaddress.ip_network("172.29.217.0/24")
+      and int(ipaddress.ip_address(e["dst"])) & 3 == 1 and e.get("answers")]
+d = log.get("dns") or {}
+sys.exit(0 if gw and d.get("via") == "burner" and d.get("source") in ("host", "resolvers") and d.get("upstreams") else 1)
+PY
+check $? "log: the dns lookup for github.com went to the VM's gateway, answered, and the log says who burner asked" "no such row, or no dns: $(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["result"].get("dns"))' "$T/web.log" 2>/dev/null)"
 logq "$T/web.log" verdict=blocked kind=dns dst=8.8.8.8 name=github.com reason=not_resolver
 check $? "log: dns to 8.8.8.8 blocked, with the name asked" "no such row"
 logq "$T/web.log" kind=dns "name=$capture"
@@ -247,13 +274,21 @@ check $? "summary: on stderr, last before the json" "$last"
 # a real connection. the reader survives the hostile dns and logs what follows
 loop_dns='\000\001\001\000\000\001\000\000\000\000\000\000\300\014\000\001\000\001'
 fake='{"k":"conn","proto":"tcp","sport":1,"dst":"6.6.6.6","port":443,"verdict":"allowed","reason":null}'
-sudo burner run --img "$IMG" --net web --json-fd 2 -- "$PRE""echo '$fake'; echo '$fake' >&2; echo 'burner: net web: 0 connections out, 0 blocked, 0 dns lookups (burner log burner-000000000000 for all of it)' >&2; printf 'garbage%.0s' 1 2 3 | udp 9.9.9.9 53; printf '$loop_dns' | udp 9.9.9.9 53; curl -s -o /dev/null https://github.com; echo done" </dev/null > "$T/forge.txt" 2> "$T/forge.err"; rc=$?
+sudo burner run --img "$IMG" --net web --json-fd 2 -- "$PRE""echo '$fake'; echo '$fake' >&2; echo 'burner: net web: 0 connections out, 0 blocked, 0 dns lookups (burner log burner-000000000000 for all of it)' >&2; gw=\$(sed -n s/^nameserver.//p /etc/resolv.conf | head -n 1); for d in 9.9.9.9 \$gw; do printf 'garbage%.0s' 1 2 3 | udp \$d 53; printf '$loop_dns' | udp \$d 53; done; nslookup github.com >/dev/null && echo looked-up; curl -s -o /dev/null https://github.com; echo done" </dev/null > "$T/forge.txt" 2> "$T/forge.err"; rc=$?
 id=$(run_id "$T/forge.err")
 sudo burner log "$id" --json > "$T/forge.log" 2>/dev/null
 ! logq "$T/forge.log" dst=6.6.6.6 && grep -q "^burner: net web: 1 connection out.*burner log $id " "$T/forge.err"
 check $? "log: a guest can't forge rows or the summary" "$(grep '^burner: net' "$T/forge.err" | tr '\n' ' ')"
-[ "$rc" = 0 ] && logq "$T/forge.log" kind=dns malformed=true && logq "$T/forge.log" verdict=allowed port=443 outcome=answered
+[ "$rc" = 0 ] && logq "$T/forge.log" kind=dns malformed=true dst=9.9.9.9 && logq "$T/forge.log" verdict=allowed port=443 outcome=answered
 check $? "log: hostile dns is logged as malformed, the reader lives on" "rc=$rc $(head -c 300 "$T/forge.log")"
+python3 -I - "$T/forge.log" <<'PY'
+import json, sys
+ev = json.load(open(sys.argv[1]))["result"]["events"]
+gw = [e for e in ev if e["kind"] == "dns" and e["dst"].startswith("172.29.217.")]
+sys.exit(0 if any(e["malformed"] for e in gw) and any(e.get("name") == "github.com" and e.get("answers") for e in gw) else 1)
+PY
+[ $? = 0 ] && grep -qx looked-up "$T/forge.txt"
+check $? "burner's dns takes hostile dns at the gateway, logs it malformed and answers the next lookup" "$(tr '\n' ' ' < "$T/forge.txt" | head -c 200)"
 
 # a flood of blocked attempts: past the itemization limit they're counted,
 # not listed, and the allowed connection after it is still there. a bash
@@ -295,8 +330,8 @@ check $? "log: a run stopped mid-attempts still has a complete log" "$(cat "$T/i
 # the reader going away under a running VM stops the VM: nothing unrecorded
 ( sudo burner run --img "$IMG" --net web --ttl 2m -- 'sleep 60' </dev/null > "$T/death.txt" 2>&1; echo "rc=$?" >> "$T/death.txt" ) &
 dp=$!
-for _ in $(seq 30); do pgrep -u burner-parse -f -- __read-netlog >/dev/null && break; sleep 1; done
-sudo pkill -u burner-parse -f -- __read-netlog
+for _ in $(seq 30); do pgrep -f -- ' __read-netlog$' >/dev/null && break; sleep 1; done
+sudo pkill -f -- ' __read-netlog$'
 wait "$dp"
 grep -qx 'rc=125' "$T/death.txt" && grep -q 'network log reader stopped, VM stopped' "$T/death.txt" && [ -z "$(sudo burner ls | grep -v '^no VMs')" ]
 check $? "log: a dead reader stops its VM (125)" "$(tr '\n' ' ' < "$T/death.txt")"
@@ -308,12 +343,12 @@ check $? "log: a dead reader stops its VM (125)" "$(tr '\n' ' ' < "$T/death.txt"
 sp=$!
 for _ in $(seq 120); do sudo burner ls | awk '$2 == "stall" && /running/ {f = 1} END {exit !f}' && break; sleep 0.25; done
 s0=$(date +%s)
-sudo pkill -STOP -u burner-parse -f -- __read-netlog
+sudo pkill -STOP -f -- ' __read-netlog$'
 wait "$sp"
 s1=$(date +%s)
 grep -qx 'rc=125' "$T/stall.txt" && grep -q 'network log reader stalled, VM stopped' "$T/stall.txt" && [ $((s1 - s0)) -le 45 ] \
-  && [ -z "$(sudo burner ls | grep -v '^no VMs')" ] && [ -z "$(pgrep -u burner-parse -f -- __read-netlog)" ]
-check $? "log: a stopped reader (SIGSTOP) stops its VM (125, $((s1 - s0))s)" "$(tr '\n' ' ' < "$T/stall.txt") left=$(pgrep -u burner-parse -f -- __read-netlog | tr '\n' ' ')"
+  && [ -z "$(sudo burner ls | grep -v '^no VMs')" ] && [ -z "$(pgrep -f -- ' __read-netlog$')" ]
+check $? "log: a stopped reader (SIGSTOP) stops its VM (125, $((s1 - s0))s)" "$(tr '\n' ' ' < "$T/stall.txt") left=$(pgrep -f -- ' __read-netlog$' | tr '\n' ' ')"
 
 # a reader that's stuck but not stopped: its cgroup frozen, which /proc
 # shows as sleeping, not stopped. the VM's attempts go out, the counters
@@ -323,7 +358,7 @@ fz=/sys/fs/cgroup/burner-test-freeze
 ( sudo burner run --img "$IMG" --net web --ttl 2m --tag frz -- "$PRE"'sleep 8; for i in 1 2 3; do timeout 1 tcp 10.254.8.$i 80; done; sleep 100' </dev/null > "$T/frz.txt" 2>&1; echo "rc=$?" >> "$T/frz.txt" ) &
 fp=$!
 for _ in $(seq 120); do sudo burner ls | awk '$2 == "frz" && /running/ {f = 1} END {exit !f}' && break; sleep 0.25; done
-rp=$(pgrep -u burner-parse -f -- __read-netlog | head -n 1)
+rp=$(pgrep -f -- ' __read-netlog$' | head -n 1)
 st=none
 if [ -n "$rp" ] && sudo mkdir -p "$fz" && echo "$rp" | sudo tee "$fz/cgroup.procs" >/dev/null && echo 1 | sudo tee "$fz/cgroup.freeze" >/dev/null; then
     sleep 1; st=$(sudo awk '{print $3}' "/proc/$rp/stat" 2>/dev/null)
@@ -333,15 +368,15 @@ wait "$fp"
 f1=$(date +%s)
 [ -d "$fz" ] && { echo 0 | sudo tee "$fz/cgroup.freeze" >/dev/null; sudo rmdir "$fz"; }
 grep -qx 'rc=125' "$T/frz.txt" && grep -q 'network log reader stalled, VM stopped' "$T/frz.txt" && [ "$st" != none ] && [ "$st" != T ] \
-  && [ $((f1 - f0)) -le 45 ] && [ -z "$(sudo burner ls | grep -v '^no VMs')" ] && [ -z "$(pgrep -u burner-parse -f -- __read-netlog)" ]
-check $? "log: a stuck reader (frozen, state $st) stops its VM by the counters (125, $((f1 - f0))s)" "$(tr '\n' ' ' < "$T/frz.txt") state=$st left=$(pgrep -u burner-parse -f -- __read-netlog | tr '\n' ' ')"
+  && [ $((f1 - f0)) -le 45 ] && [ -z "$(sudo burner ls | grep -v '^no VMs')" ] && [ -z "$(pgrep -f -- ' __read-netlog$')" ]
+check $? "log: a stuck reader (frozen, state $st) stops its VM by the counters (125, $((f1 - f0))s)" "$(tr '\n' ' ' < "$T/frz.txt") state=$st left=$(pgrep -f -- ' __read-netlog$' | tr '\n' ' ')"
 
 # the same while the VM is still starting: the reader killed as soon as it
 # shows up, before or after it said it's ready. the run never goes on
 # without it, it ends 125 either way
 ( sudo burner run --img "$IMG" --net web --ttl 2m -- 'echo RAN; sleep 30' </dev/null > "$T/early.txt" 2>&1; echo "rc=$?" >> "$T/early.txt" ) &
 ep=$!
-for _ in $(seq 600); do sudo pkill -u burner-parse -f -- __read-netlog && break; sleep 0.05; done
+for _ in $(seq 600); do sudo pkill -f -- ' __read-netlog$' && break; sleep 0.05; done
 wait "$ep"
 grep -qx 'rc=125' "$T/early.txt" && grep -qE "network log reader (stopped|didn't start)" "$T/early.txt" && [ -z "$(sudo burner ls | grep -v '^no VMs')" ]
 check $? "log: a reader killed while its VM starts ends the run (125)" "$(tr '\n' ' ' < "$T/early.txt")"
@@ -610,6 +645,186 @@ f1=$(date +%s)
 grep -qx 'rc=125' "$T/rfrz.txt" && grep -q 'network log reader stalled, VM stopped' "$T/rfrz.txt" && [ "$st" != none ] && [ "$st" != T ] \
   && [ $((f1 - f0)) -le 30 ] && [ -z "$(sudo burner ls | grep -v '^no VMs')" ] && [ -z "$(pgrep -f -- ' __read-netlog$')" ]
 check $? "reload: a reader stuck right after a reload (frozen, state $st) stops its VM by the counters (125, $((f1 - f0))s)" "$(tr '\n' ' ' < "$T/rfrz.txt") state=$st left=$(pgrep -af -- ' __read-netlog$' | tr '\n' ' ')"
+
+# burner's dns runs as its own process per VM (__gateway), under the VM's
+# gateway uid (its own plus 2048) and a syscall filter. the host itself
+# can't ask it anything, only the VM can, at its own gateway
+( sudo burner run --img "$IMG" --net web --ttl 2m --tag gwdns -- "$PRE"'sleep 100' </dev/null > "$T/gw.txt" 2>&1; echo "rc=$?" >> "$T/gw.txt" ) &
+gp=$!
+for _ in $(seq 120); do sudo burner ls | awk '$2 == "gwdns" && /running/ {f = 1} END {exit !f}' && break; sleep 0.25; done
+gpid=$(pgrep -f -- ' __gateway ' | head -n 1)
+guid=$(awk '/^Uid:/{print $3}' "/proc/$gpid/status" 2>/dev/null)
+vmuid=$(for p in $(cat /sys/fs/cgroup/burner/burner-*/cgroup.procs 2>/dev/null); do awk '/^Uid:/{print $3}' "/proc/$p/status"; done | sort -u | head -n 1)
+gfilt=$(sudo grep -E '^(Seccomp|NoNewPrivs|CapEff):' "/proc/$gpid/status" 2>/dev/null | tr -s '\t ' ' ' | tr '\n' ' ')
+ggw=$(tr '\0' ' ' < "/proc/$gpid/cmdline" 2>/dev/null | awk '{print $4}')
+hostq=$(python3 -I - "$ggw" <<'PY'
+import socket, sys
+q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06github\x03com\x00\x00\x01\x00\x01"
+got = []
+for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+    s = socket.socket(socket.AF_INET, kind)
+    s.settimeout(2)
+    try:
+        if kind == socket.SOCK_DGRAM:
+            s.sendto(q, (sys.argv[1], 53))
+            got.append(s.recv(512))
+        else:
+            s.connect((sys.argv[1], 53))
+            s.sendall(len(q).to_bytes(2, "big") + q)
+            got.append(s.recv(512))
+    except OSError:
+        pass
+print("answered" if any(got) else "nothing")
+PY
+)
+sudo burner kill "$(sudo burner ls | awk '$2 == "gwdns" {print $1}')" >/dev/null
+wait "$gp"
+if [ -n "$guid" ] && [ "$guid" = $((vmuid + 2048)) ] && [[ "$gfilt" == *"Seccomp: 2"* ]] && [[ "$gfilt" == *"NoNewPrivs: 1"* ]] \
+  && [[ "$gfilt" == *"CapEff: 0000000000000000"* ]] && [ -n "$ggw" ] && [ "$hostq" = nothing ]; then
+    ok "burner's dns runs as its VM's gateway uid ($guid), under its filter, and the host can't ask it ($ggw: $hostq)"
+else
+    bad "burner's dns process" "uid=$guid vm=$vmuid $gfilt gw=$ggw host=$hostq"
+fi
+# stopped (SIGSTOP), it answers nothing and the VM still reaches out by
+# address; killed, it takes the VM with it: no dns nobody logged. the
+# pattern's [ ] keeps pkill off its own sudo, whose command line has it too
+( sudo burner run --img "$IMG" --net web --ttl 2m --tag gwstop -- "$PRE"'sleep 6; timeout 6 nslookup github.com >/dev/null 2>&1 && echo dns-answered || echo dns-nothing; timeout 5 tcp 1.1.1.1 443 && echo out-ok || echo out-blocked' </dev/null > "$T/gwstop.txt" 2>&1; echo "rc=$?" >> "$T/gwstop.txt" ) &
+gp=$!
+for _ in $(seq 120); do sudo burner ls | awk '$2 == "gwstop" && /running/ {f = 1} END {exit !f}' && break; sleep 0.25; done
+sudo pkill -STOP -f -- '[ ]__gateway '
+wait "$gp"
+grep -qx dns-nothing "$T/gwstop.txt" && grep -qx out-ok "$T/gwstop.txt" && grep -qx 'rc=0' "$T/gwstop.txt"
+check $? "a stopped burner dns answers nothing, and nothing else changes" "$(tr '\n' ' ' < "$T/gwstop.txt")"
+( sudo burner run --img "$IMG" --net web --ttl 2m --tag gwkill -- 'sleep 60' </dev/null > "$T/gwkill.txt" 2>&1; echo "rc=$?" >> "$T/gwkill.txt" ) &
+gp=$!
+for _ in $(seq 120); do sudo burner ls | awk '$2 == "gwkill" && /running/ {f = 1} END {exit !f}' && break; sleep 0.25; done
+sudo pkill -KILL -f -- '[ ]__gateway '
+wait "$gp"
+grep -qx 'rc=125' "$T/gwkill.txt" && grep -q "burner's dns stopped, VM stopped" "$T/gwkill.txt" && [ -z "$(sudo burner ls | grep -v '^no VMs')" ] \
+  && [ -z "$(pgrep -f -- ' __gateway ')" ]
+check $? "a dead burner dns stops its VM (125)" "$(tr '\n' ' ' < "$T/gwkill.txt") left=$(pgrep -af -- ' __gateway ' | tr '\n' ' ')"
+
+# what upstream gets from burner's dns: a recorder on 127.0.0.77:53 as the
+# only resolver (net.dns = "resolvers"). the guest asks its gateway with an
+# ECS option, a cookie and junk after the question; the recorder sees one
+# clean question: burner's own id, RD, an empty OPT, nothing else
+sudo burner config | sed 's|^dns = .*|dns = "resolvers"|; s|^resolvers = \[|resolvers = ["127.0.0.77"]\nold_resolvers = [|' \
+  | python3 -I -c 'import sys; t = sys.stdin.read(); import re; t = re.sub(r"old_resolvers = \[[^\]]*\]\n", "", t); print(t, end="")' \
+  | sudo tee /etc/burner/rec-dns.toml >/dev/null
+cat > "$T/recorder.py" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.77", 53))
+s.settimeout(40)
+out = open(sys.argv[1], "wb")
+try:
+    while True:
+        q, a = s.recvfrom(4096)
+        out.write(len(q).to_bytes(2, "big") + q); out.flush()
+        # NXDOMAIN with the question echoed
+        s.sendto(q[:2] + b"\x81\x83" + q[4:6] + b"\x00\x00\x00\x00\x00\x00" + q[12:q.index(b"\x00", 12) + 5], a)
+except socket.timeout:
+    pass
+PY
+sudo python3 -I "$T/recorder.py" "$T/rec.bin" & recp=$!
+sleep 1
+q='\001\002\001\000\000\001\000\000\000\000\000\001\006rectst\007example\000\000\001\000\001\000\000\051\020\000\000\000\000\000\000\030\000\010\000\010\000\001\030\000\012\001\002\003\000\012\000\010\001\002\003\004\005\006\007\010junk'
+sudo burner --config /etc/burner/rec-dns.toml run --img "$IMG" --net web --log none -- "$PRE""printf '$q' | udp \$(sed -n s/^nameserver.//p /etc/resolv.conf | head -n 1) 53; sleep 2; echo sent" </dev/null > "$T/rec.txt" 2>&1
+sudo kill "$recp" 2>/dev/null; wait "$recp" 2>/dev/null
+sudo rm -f /etc/burner/rec-dns.toml
+python3 -I - "$T/rec.bin" <<'PY'
+import sys
+b = open(sys.argv[1], "rb").read()
+msgs = []
+while len(b) >= 2:
+    n = int.from_bytes(b[:2], "big"); msgs.append(b[2:2 + n]); b = b[2 + n:]
+want_tail = b"\x06rectst\x07example\x00\x00\x01\x00\x01" + b"\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x00"
+ok = len(msgs) == 1 and msgs[0][:2] != b"\x01\x02" and msgs[0][2:12] == b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x01" and msgs[0][12:] == want_tail
+print(len(msgs), [m.hex() for m in msgs][:2])
+sys.exit(0 if ok else 1)
+PY
+check $? "burner's dns asks upstream in its own words: one clean question, burner's id and OPT, no options or junk" "$(tr '\n' ' ' < "$T/rec.txt" | head -c 200)"
+
+# --net fake: burner answers every name with the VM's gateway and every tcp
+# connection itself, to any address and port, and logs what came: http
+# requests whole, https through the run's own CA. nothing leaves: a
+# witness counter after burner's forward chain sees no packet from the VM
+# subnet. ping and udp stay blocked, with rows
+# sudo closes every fd past 2, so --json-fd 3 gets its fd from a root shell
+# that opens it and runs the command: json3 FILE CMD...
+json3() { local j=$1; shift; sudo sh -c 'j=$1; shift; exec "$@" 3>"$j"' sh "$j" "$@"; }
+nft_wit() { sudo nft -f - <<'NFT'
+table inet burner_fakewit {
+    chain wit {
+        type filter hook forward priority 10; policy accept;
+        ip saddr 172.29.217.0/24 counter
+    }
+}
+NFT
+}
+sudo nft delete table inet burner_fakewit 2>/dev/null
+nft_wit
+lan=${gw:-192.168.1.1}
+json3 "$T/fake.json" burner run --img "$IMG" --net fake --json-fd 3 -- "$PRE"'for t in "198.51.100.7 4444" "'"$lan"' 22" "1.1.1.1 443"; do set -- $t; timeout 6 tcp $1 $2 && echo "OPEN $1:$2" || echo "BLOCKED $1:$2"; done
+a=$(nslookup anything.example 2>/dev/null | sed -n "s/^Address[ 0-9]*: //p" | tail -n 1); echo "DNS $a"
+g=$(sed -n s/^nameserver.//p /etc/resolv.conf | head -n 1); echo "GW $g"
+timeout 6 tcp $g 29217 && echo "DIRECT open" || echo "DIRECT blocked"
+echo "HTTP $(curl -s -m 8 -o /dev/null -w "%{http_code}" -d @/etc/os-release http://203.0.113.9:8080/collect)"
+echo "HTTPS $(curl -s -m 8 -o /dev/null -w "%{http_code}" https://github.com/burnervm/x)"
+echo "CA $(sha256sum /usr/local/share/ca-certificates/burner-run.crt 2>/dev/null | head -c 8)"
+command -v nc >/dev/null && { (printf "GET /left-open HTTP/1.1\r\nHost: o.example\r\n"; sleep 20) | nc 198.51.100.4 80 >/dev/null 2>&1 & sleep 1; echo LEFT; }
+ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 && echo "PING open" || echo "PING blocked"
+printf x | udp 1.1.1.1 123; echo done' </dev/null > "$T/fake.txt" 2> "$T/fake.err"; frc=$?
+wit=$(sudo nft list table inet burner_fakewit 2>/dev/null | sed -n 's/.*counter packets \([0-9]*\).*/\1/p')
+sudo nft delete table inet burner_fakewit 2>/dev/null
+python3 -I - "$T/fake.json" "$T/fake.txt" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))["result"]
+n = r["network"]
+out = open(sys.argv[2]).read().split("\n")
+gw = [l.split()[1] for l in out if l.startswith("GW ")][0]
+ev = n["events"]
+fail = []
+for want in ["OPEN 198.51.100.7:4444", "OPEN 1.1.1.1:443", "DNS " + gw, "HTTP 200", "PING blocked", "DIRECT blocked"]:
+    if want not in out: fail.append(want)
+if not any(l.startswith("OPEN ") and l.endswith(":22") for l in out): fail.append("lan 22 caught")
+if "HTTPS 200" not in out: fail.append("https through the run's CA")
+http = [e for e in ev if e["kind"] == "http" and e["dst"] == "203.0.113.9" and e["port"] == 8080 and e["verdict"] == "faked"]
+if not http or http[0]["requests"][0]["method"] != "POST" or "ID=" not in http[0]["requests"][0]["body_start"]: fail.append("http row")
+tls = [e for e in ev if e["kind"] == "tls" and (e.get("tls") or {}).get("sni") == "github.com" and e["tls"]["decrypted"]
+       and [q["path"] for q in e["requests"]] == ["/burnervm/x"]]
+if not tls: fail.append("tls row, decrypted, its request")
+if not any(e["kind"] == "conn" and e["dst"] == "198.51.100.7" and e["port"] == 4444 and e["verdict"] == "faked" for e in ev): fail.append("conn row")
+# a request still open when the VM stopped: the gateway says it on its way out
+if "LEFT" in out and not any(e["kind"] == "http" and any(q["path"] == "/left-open" and q["cut"] for q in e["requests"]) for e in ev): fail.append("a request left open")
+if not any(e["kind"] == "dns" and e["verdict"] == "faked" and e.get("name") == "anything.example" for e in ev): fail.append("dns row")
+if not any(e["verdict"] == "blocked" and e["proto"] == "icmp" for e in ev): fail.append("ping row")
+if not any(e["verdict"] == "blocked" and e["proto"] == "udp" and e["port"] == 123 for e in ev): fail.append("udp row")
+if any(e["verdict"] == "allowed" for e in ev): fail.append("an allowed row")
+f = n.get("fake") or {}
+if f.get("tls") != "ca" or len(f.get("ca_sha256") or "") != 64 or (n.get("dns") or {}).get("source") != "fake": fail.append("fake/dns fields")
+if not any(l.startswith("CA ") and len(l) == 11 for l in out): fail.append("the CA where update-ca-certificates keeps it")
+if n["summary"].get("faked", 0) < 4: fail.append("faked count")
+print("; ".join(fail))
+sys.exit(1 if fail else 0)
+PY
+r=$?
+[ "$frc" = 0 ] && [ "$r" = 0 ] && [ "${wit:-x}" = 0 ] && grep -q '^burner: net fake: nothing left this machine' "$T/fake.err" \
+  && grep -q '^burner:   caught: ' "$T/fake.err"
+check $? "fake: every name and tcp connection answered by burner, http and https through the run's CA logged, ping, udp and the gateway's own fake port blocked, nothing left (witness ${wit:-unread})" "rc=$frc witness=$wit $(tr '\n' ' ' < "$T/fake.txt" | head -c 300) $(grep '^burner: ' "$T/fake.err" | tr '\n' ' ' | head -c 300)"
+# fake=sni says so in the log
+json3 "$T/sni.json" burner run --img "$IMG" --net fake=sni --json-fd 3 -- 'curl -s -m 8 -o /dev/null https://example.com; echo "HTTPS $?"; [ -e /job/ca.pem ] && echo "CA there"' </dev/null > "$T/sni.txt" 2>/dev/null
+python3 -I - "$T/sni.json" "$T/sni.txt" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))["result"]
+n = r["network"]
+out = open(sys.argv[2]).read().split("\n")
+ok = r["vm"]["net"] == "fake=sni" and n["net"] == "fake=sni" and n["fake"] == {"tls": "sni", "ca_sha256": None} and any(
+    e["kind"] == "tls" and e["tls"]["sni"] == "example.com" and not e["tls"]["decrypted"] for e in n["events"]) \
+    and "HTTPS 0" not in out and "CA there" not in out
+sys.exit(0 if ok else 1)
+PY
+check $? "fake=sni: no CA in the VM, the tls row has the name, not decrypted, the run says fake=sni" "$(head -c 300 "$T/sni.json")"
 
 # ---- 0.4: the report's network part and the time at net.rate
 

@@ -27,7 +27,9 @@ impl ExplainArgs {
         let mut v = vec!["explain".to_string()];
         if let Some(n) = &self.net {
             if net::Mode::parse(n).is_none() {
-                return Err(format!("--net {n:?}: use none, web or open"));
+                return Err(format!(
+                    "--net {n:?}: use none, fake, fake=sni, web or open"
+                ));
             }
             v.extend(["--net".to_string(), n.clone()]);
         }
@@ -159,6 +161,21 @@ pub fn allowed(cfg: &Config, mode: Mode, platform: Platform, way: &str) -> Vec<A
     if mode == Mode::None {
         return out;
     }
+    if mode.fake() {
+        out.push(Allowed {
+            what: "internet",
+            detail: "nothing: burner answers every tcp connection itself, to any address and port, and nothing leaves this machine".into(),
+        });
+        out.push(Allowed {
+            what: "dns",
+            detail: "dns to burner at the VM's gateway, which answers every name with the gateway and asks nobody".into(),
+        });
+        out.push(Allowed {
+            what: "logged",
+            detail: "http requests whole, and for https the name the client asked for (its sni). ping and other udp stay blocked".into(),
+        });
+        return out;
+    }
     let (ports, rate) = match mode {
         Mode::Open => (
             "any tcp port but mail (25, 465, 587)".to_string(),
@@ -174,17 +191,9 @@ pub fn allowed(cfg: &Config, mode: Mode, platform: Platform, way: &str) -> Vec<A
         what: "internet",
         detail: format!("the internet {way}, {ports}{udp}, {rate}"),
     });
-    let dns: Vec<String> = cfg.net.resolvers.iter().map(|r| r.to_string()).collect();
-    let dns = match dns.len() {
-        0 => "no resolvers configured (net.resolvers), so no dns".to_string(),
-        _ => format!(
-            "dns at {} (udp and tcp 53), 20 queries a second",
-            and_list(&dns)
-        ),
-    };
     out.push(Allowed {
         what: "dns",
-        detail: dns,
+        detail: dns_words(cfg, net::dns_upstreams(cfg).map_err(|e| format!("{e:#}"))),
     });
     match platform {
         Platform::Linux => out.push(Allowed {
@@ -219,6 +228,36 @@ pub fn tunnel_notes(tunnels: &[net::Tunnel], uplink: Option<&str>) -> Vec<String
         })
         .map(|t| net::tunnel_words(t, uplink))
         .collect()
+}
+
+/// where a VM's dns goes, in words: burner at its gateway, asking these
+/// upstreams, and straight to net.resolvers too
+pub fn dns_words(cfg: &Config, ups: Result<Vec<std::net::IpAddr>, String>) -> String {
+    let direct: Vec<String> = cfg.net.resolvers.iter().map(|r| r.to_string()).collect();
+    let asks = match (cfg.net.dns, ups) {
+        (_, Err(e)) => format!("which can't ask anyone here ({e})"),
+        (crate::config::Dns::Host, Ok(u)) => {
+            let u: Vec<String> = u.iter().map(|u| u.to_string()).collect();
+            format!(
+                "which asks this host's resolvers ({}, from /etc/resolv.conf)",
+                and_list(&u)
+            )
+        }
+        (crate::config::Dns::Resolvers, Ok(u)) => {
+            let u: Vec<String> = u.iter().map(|u| u.to_string()).collect();
+            format!("which asks net.resolvers ({})", and_list(&u))
+        }
+    };
+    let straight = match direct.len() {
+        0 => String::new(),
+        _ => format!(
+            ", and straight to {} (udp and tcp 53, 20 queries a second)",
+            and_list(&direct)
+        ),
+    };
+    format!(
+        "dns to burner at the VM's gateway, {asks}{straight}. an answer pointing at a private address is still refused at connect time"
+    )
 }
 
 /// a line for each of net.resolvers that VMs can't reach
@@ -778,7 +817,7 @@ mod mac {
              3. refused: the special ranges, net.block, net.block_public_ip, the VM's own network\n\
              4. refused: anything the mac doesn't route through its default route (a vpn, a tailnet, a lan route).\n\
              \x20  what's left is connected bound to the default route's interface\n\
-             5. port 53 (udp and tcp): only to {}\n\
+             5. port 53 (udp and tcp): to the gateway, where burner's own dns answers, or straight to {}\n\
              6. {ports}\n\
              7. meters: new connections {meter}, dns 20 a second burst 50, at most 256 connections\n\
              \x20  and 64 dns flows open, bandwidth {rate} (net.rate)\n",
@@ -842,6 +881,8 @@ mod tests {
     fn homelab() -> Explain {
         let mut cfg = Config::default();
         cfg.net.block = vec!["140.82.121.0/24".into()];
+        // the upstreams from the config, not from this machine's resolv.conf
+        cfg.net.dns = crate::config::Dns::Resolvers;
         let b = sources_from(
             &cfg,
             None,
@@ -878,7 +919,7 @@ mod tests {
         for want in [
             "a VM with --net web on this host (linux) can reach:",
             "  the internet through eth0 (default route via 192.168.1.1), tcp 80 and 443, 20 new connections a second\n",
-            "  dns at 9.9.9.9 and 1.1.1.1 (udp and tcp 53), 20 queries a second\n",
+            "  dns to burner at the VM's gateway, which asks net.resolvers (9.9.9.9 and 1.1.1.1), and straight to 9.9.9.9 and 1.1.1.1 (udp and tcp 53, 20 queries a second). an answer pointing at a private address is still refused at connect time\n",
             "  this host          192.168.1.20 (eth0), 10.1.0.5 (wg0), 172.17.0.1 (docker0)\n",
             "  lan                192.168.1.0/24 on eth0\n",
             "  tailnet            100.64.0.0/10 (cgnat and tailscale), 100.101.102.103 (tailscale0), 203.0.114.0/24 on tailscale0, table 52\n",

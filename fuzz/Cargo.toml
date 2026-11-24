@@ -111,6 +111,48 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "resolver"
+path = "fuzz_targets/resolver.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fake_dns"
+path = "fuzz_targets/fake_dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_request"
+path = "fuzz_targets/http_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_hello"
+path = "fuzz_targets/client_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fake_session"
+path = "fuzz_targets/fake_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fake_tls"
+path = "fuzz_targets/fake_tls.rs"
+test = false
+doc = false
+bench = false
+
 # the guest side's and the report's go under this one, each calling
 # burnervm::fuzzcheck::guest
 

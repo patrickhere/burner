@@ -11,6 +11,9 @@ use crate::netmodel::Reason;
 pub enum Mode {
     Web,
     Open,
+    /// --net fake and fake=sni: macnet answers everything itself, nothing
+    /// leaves
+    Fake,
 }
 
 impl Mode {
@@ -18,6 +21,7 @@ impl Mode {
         match s {
             "web" => Some(Mode::Web),
             "open" => Some(Mode::Open),
+            "fake" | "fake=sni" => Some(Mode::Fake),
             _ => None,
         }
     }
@@ -145,6 +149,8 @@ impl Policy {
             Mode::Web => Err(Refused::Port),
             Mode::Open if MAIL.contains(&port) => Err(Refused::Mail),
             Mode::Open => Ok(index),
+            // never asked in fake mode, and nothing to connect to if it were
+            Mode::Fake => Err(Refused::Port),
         }
     }
 

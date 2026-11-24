@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::Config;
 use crate::sys;
 
 pub const RESULT_SIZE: u64 = 256 << 20;
@@ -135,14 +136,37 @@ pub struct Sinks<'a> {
 }
 
 /// parent side: parse the already-open result disk in a limited child, write the
-/// logs and (optionally) a clean tar
-pub fn parse(raw: File, out: &Sinks, state: &Path) -> Meta {
-    unreadable(parse_inner(raw, out, state, Layout::Guest))
+/// logs and (optionally) a clean tar. as root on linux the child runs as
+/// the parser uid of the VM that ran as `vm_uid`
+pub fn parse(raw: File, out: &Sinks, cfg: &Config, vm_uid: u32) -> Meta {
+    parse_vm(raw, out, cfg, vm_uid, Layout::Guest)
 }
 
-/// the inspector VM's disk (--report), its file list to the report's fd
-pub fn parse_inspect(raw: File, out: &Sinks, state: &Path) -> Meta {
-    unreadable(parse_inner(raw, out, state, Layout::Inspect))
+/// the inspector VM's disk (--report), its file list to the report's fd.
+/// the inspector runs as the job's uid, so its parser is the job's parser uid
+pub fn parse_inspect(raw: File, out: &Sinks, cfg: &Config, vm_uid: u32) -> Meta {
+    parse_vm(raw, out, cfg, vm_uid, Layout::Inspect)
+}
+
+fn parse_vm(raw: File, out: &Sinks, cfg: &Config, vm_uid: u32, layout: Layout) -> Meta {
+    #[cfg(target_os = "linux")]
+    let ids = match sys::is_root() {
+        true => match cfg.helper_uid(vm_uid, crate::config::Helper::Parser) {
+            Some(u) => Some((u, u)),
+            None => {
+                return unreadable(Err(io::Error::other(
+                    "the VM's uid is outside jail.uid_base's range",
+                )));
+            }
+        },
+        false => None,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let ids = {
+        let _ = vm_uid;
+        None
+    };
+    unreadable(parse_inner(raw, out, &cfg.paths.state, layout, ids))
 }
 
 /// burner -H: a result tar from the far end, parsed again here before it
@@ -150,7 +174,7 @@ pub fn parse_inspect(raw: File, out: &Sinks, state: &Path) -> Meta {
 /// you. `v2`: the far end speaks remote protocol 2, and may send err.txt
 pub fn recheck(tar: File, out: &Sinks, dir: &Path, v2: bool) -> Meta {
     let layout = if v2 { Layout::Clean2 } else { Layout::Clean };
-    unreadable(parse_inner(tar, out, dir, layout))
+    unreadable(parse_inner(tar, out, dir, layout, None))
 }
 
 fn unreadable(r: io::Result<Meta>) -> Meta {
@@ -164,18 +188,17 @@ fn unreadable(r: io::Result<Meta>) -> Meta {
     }
 }
 
-fn parse_inner(raw: File, sinks: &Sinks, state: &Path, layout: Layout) -> io::Result<Meta> {
+/// `ids` is who the child runs as: a uid of its own per VM as root on
+/// linux, None to stay the caller (burner -H's client, which is never root,
+/// and macOS, which has nobody else to be)
+fn parse_inner(
+    raw: File,
+    sinks: &Sinks,
+    state: &Path,
+    layout: Layout,
+    ids: Option<(u32, u32)>,
+) -> io::Result<Meta> {
     let (log, tar_out) = (sinks.log, sinks.tar);
-    // as root the parser gets an account of its own. burner -H's client is
-    // never root, and runs it as you
-    #[cfg(target_os = "linux")]
-    let ids =
-        match sys::is_root() {
-            true => Some(sys::user_ids(PARSE_USER).ok_or_else(|| {
-                io::Error::other(format!("no {PARSE_USER} user, rerun install.sh"))
-            })?),
-            false => None,
-        };
     let cap = match layout {
         Layout::Guest | Layout::Inspect => RESULT_SIZE,
         Layout::Clean | Layout::Clean2 => CLEAN_SIZE,
@@ -227,7 +250,6 @@ fn parse_inner(raw: File, sinks: &Sinks, state: &Path, layout: Layout) -> io::Re
         .current_dir("/");
     // on macOS burner runs as you and has no other user to switch to: the
     // parser is still its own process under the same rlimits
-    #[cfg(target_os = "linux")]
     if let Some((uid, gid)) = ids {
         cmd.uid(uid).gid(gid);
     }
@@ -418,11 +440,37 @@ pub fn child_main(mode: &str) -> ExitCode {
 /// what the parser child gives up before it reads a byte the guest wrote.
 /// no user of its own to run as on macOS, so a sandbox with no rights past
 /// the fds it was handed keeps a parser bug away from your files and the
-/// net. on linux it's already a user of its own (parse_inner)
+/// net. on linux it's a user of its own as root (parse_inner) and under a
+/// syscall allowlist either way, the -H client's recheck included
 fn confine() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     crate::macnet::sandbox::apply(crate::macnet::sandbox::NOTHING).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    crate::seccomp::install(&mut parser_filter(std::process::id()))
+        .map_err(|e| format!("the parser's syscall filter: {e}"))?;
     Ok(())
+}
+
+/// linux: the parser's syscalls, all of them. it reads and seeks the tar on
+/// fd 0, writes its answer to 1, the log to 3, the clean tar to 4, stderr's
+/// log to 5 and the report's records to 6, and closes what it was handed.
+/// anything else kills it, and the run reads a parser that failed: the
+/// result is invalid
+#[cfg(target_os = "linux")]
+pub fn parser_filter(pid: u32) -> Vec<libc::sock_filter> {
+    use crate::seccomp::{BASE, Filter};
+    Filter::new()
+        .plain(BASE)
+        .arg_in(libc::SYS_read, 0, &[0])
+        .arg_in(libc::SYS_lseek, 0, &[0])
+        .arg_in(libc::SYS_write, 0, &[1, 2, 3, 4, 5, 6])
+        .arg_in(libc::SYS_writev, 0, &[1])
+        .arg_in(libc::SYS_close, 0, &[0, 1, 3, 4, 5, 6])
+        // a debug build's std asks F_GETFD of an fd before it closes it
+        .arg_in(libc::SYS_fcntl, 1, &[libc::F_GETFD as u32])
+        .arg_in(libc::SYS_tgkill, 0, &[pid])
+        .no_exec_memory()
+        .build()
 }
 
 fn fatal(msg: &str) -> io::Error {

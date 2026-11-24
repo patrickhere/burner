@@ -45,6 +45,8 @@ impl Proto {
 pub enum Verdict {
     Allowed,
     Blocked,
+    /// --net fake: burner answered it itself, nothing left the machine
+    Faked,
     /// the connection log only: the filter decided, but what it decided never
     /// reached the log and nothing else on the host says
     Unknown,
@@ -119,6 +121,9 @@ pub struct Model {
     pub resolvers: Vec<Ipv4Addr>,
     pub blocked: Vec<Blocked>,
     pub subnet: (Ipv4Addr, u8),
+    /// the VM's own gateway, where burner answers its dns: tcp and udp 53
+    /// there are allowed, the rest of the address is the host's as always
+    pub gateway: Option<Ipv4Addr>,
 }
 
 /// what the model says happens to one packet
@@ -136,6 +141,14 @@ impl Expect {
             verdict: Verdict::Allowed,
             reason: None,
             detail: None,
+        }
+    }
+
+    fn faked() -> Expect {
+        Expect {
+            verdict: Verdict::Faked,
+            reason: None,
+            detail: Some("answered by burner, nothing left this machine".into()),
         }
     }
 
@@ -224,7 +237,14 @@ impl Model {
             resolvers: cfg.net.resolvers.clone(),
             blocked,
             subnet: cfg.subnet().unwrap_or((Ipv4Addr::new(172, 29, 217, 0), 24)),
+            gateway: None,
         }
+    }
+
+    /// the model for one VM, whose gateway `gw` answers its dns
+    pub fn with_gateway(mut self, gw: Ipv4Addr) -> Model {
+        self.gateway = Some(gw);
+        self
     }
 
     /// the blocked range dst is in, the most specific one first. a route
@@ -259,6 +279,25 @@ impl Model {
     pub fn expect(&self, dst: Ipv4Addr, proto: Proto, port: u16) -> Expect {
         if self.mode == Mode::None {
             return Expect::blocked(Reason::NoNetwork, "--net none");
+        }
+        // fake: every tcp connection anywhere and dns at the gateway are
+        // burner's to answer, everything else stays on the tap
+        if self.mode.fake() {
+            return match proto {
+                Proto::Tcp if port != 53 || Some(dst) == self.gateway => Expect::faked(),
+                Proto::Udp if port == 53 && Some(dst) == self.gateway => Expect::faked(),
+                Proto::Tcp | Proto::Udp if port == 53 => {
+                    Expect::blocked(Reason::Proto, "dns only to burner in fake mode")
+                }
+                p => Expect::blocked(
+                    Reason::Proto,
+                    format!("{} is closed in fake mode", p.name()),
+                ),
+            };
+        }
+        // burner's own dns, at the VM's own gateway
+        if Some(dst) == self.gateway && matches!(proto, Proto::Tcp | Proto::Udp) && port == 53 {
+            return Expect::allowed();
         }
         // the host side of a VM's /30 is the VM's gateway, which is this host
         let (sub, sp) = self.subnet;
@@ -461,6 +500,26 @@ mod tests {
         let b = m.range_for(ip("169.254.169.254"), Reason::Special).unwrap();
         assert_eq!(b.prefix, 16);
         assert!(m.range_for(ip("140.82.112.3"), Reason::Special).is_none());
+    }
+
+    #[test]
+    fn the_gateways_own_dns() {
+        let gw = Ipv4Addr::new(172, 29, 217, 5);
+        let m = homelab(Mode::Web).with_gateway(gw);
+        for p in [Proto::Udp, Proto::Tcp] {
+            assert_eq!(m.expect(gw, p, 53).verdict, Verdict::Allowed, "{p:?}");
+        }
+        // the rest of the gateway is still the host, and so is another
+        // VM's gateway, its dns included
+        assert_eq!(m.expect(gw, Proto::Tcp, 22).reason, Some(Reason::Host));
+        assert_eq!(m.expect(gw, Proto::Icmp, 0).reason, Some(Reason::Host));
+        let other = Ipv4Addr::new(172, 29, 217, 1);
+        assert_eq!(m.expect(other, Proto::Udp, 53).reason, Some(Reason::Host));
+        // a model with no gateway (explain's, the probe's) has none of that
+        assert_eq!(
+            homelab(Mode::Web).expect(gw, Proto::Udp, 53).reason,
+            Some(Reason::Host)
+        );
     }
 
     #[test]

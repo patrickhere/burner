@@ -259,6 +259,13 @@ fn network(r: &mut Report, cfg: &Config) {
         };
         r.line(level, "dns", msg);
     }
+    let (sev, msg) = net::upstream_check(cfg);
+    let level = match sev {
+        net::Severity::Ok => Level::Ok,
+        net::Severity::Warn => Level::Warn,
+        net::Severity::Fail => Level::Fail,
+    };
+    r.line(level, "dns", msg);
 }
 
 /// what matters for a mac nobody sits at: who's at the console, sleep,

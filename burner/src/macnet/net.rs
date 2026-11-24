@@ -107,6 +107,23 @@ struct Conn {
     down: u64,
 }
 
+/// a connection macnet ends itself, with nothing behind it on the host:
+/// fake mode's caught ones, and dns over tcp to the gateway
+struct Local {
+    handle: SocketHandle,
+    kind: LocalKind,
+    /// for the guest, waiting for room in smoltcp
+    out: Vec<u8>,
+    /// done once out is sent
+    closing: bool,
+}
+
+enum LocalKind {
+    Fake(Box<crate::fakenet::Session>),
+    /// two-byte lengths, then queries for burner's dns
+    Dns(Vec<u8>),
+}
+
 struct Pending {
     sock: Socket,
     syn: Vec<u8>,
@@ -352,7 +369,7 @@ pub(crate) fn classify(frame: &[u8], guest: Ipv4Addr, known: impl Fn(&Key) -> bo
             let key = (t.src_port(), ip.dst_addr(), t.dst_port());
             if known(&key) {
                 Verdict::Pass
-            } else if t.syn() && !t.ack() && !t.rst() && !t.fin() {
+            } else if t.syn() && !t.ack() && !t.rst() && !t.fin() && smoltcp_takes(&ip, &t) {
                 Verdict::Syn(key)
             } else {
                 Verdict::Drop
@@ -371,6 +388,22 @@ pub(crate) fn classify(frame: &[u8], guest: Ipv4Addr, known: impl Fn(&Key) -> bo
         }
         _ => Verdict::Drop,
     }
+}
+
+/// the syn is one smoltcp will take when it's replayed: a header and
+/// checksums it accepts. one it would drop gets no host connection either
+fn smoltcp_takes(ip: &Ipv4Packet<&[u8]>, t: &TcpPacket<&[u8]>) -> bool {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{IpAddress, Ipv4Repr, TcpRepr};
+    let caps = ChecksumCapabilities::default();
+    Ipv4Repr::parse(ip, &caps).is_ok()
+        && TcpRepr::parse(
+            t,
+            &IpAddress::Ipv4(ip.src_addr()),
+            &IpAddress::Ipv4(ip.dst_addr()),
+            &caps,
+        )
+        .is_ok()
 }
 
 fn outcome_of(e: &io::Error) -> Outcome {
@@ -409,7 +442,16 @@ struct Gw<'a> {
     udp53: SocketHandle,
     conns: HashMap<Key, Conn>,
     pending: HashMap<Key, Pending>,
+    locals: HashMap<Key, Local>,
     dns: Vec<Dns>,
+    /// burner's own dns, for what the guest asks its gateway
+    res: crate::resolver::Resolver,
+    /// a socket per upstream, made when it's first asked
+    ups: Vec<Option<(UdpSocket, u16)>>,
+    /// room for the biggest datagram an upstream can send, so an answer is
+    /// never cut here without saying so: one too long for the guest goes
+    /// back cut on purpose, with TC set
+    up_buf: Vec<u8>,
     // the linux table's meters: new connections at 20 a second, burst 40 in
     // web mode and 50, burst 100 in open mode, and 20 dns packets a second, burst 50
     new_conns: Bucket,
@@ -478,9 +520,10 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
     u.bind(53).map_err(|e| io::Error::other(format!("{e:?}")))?;
     let udp53 = sockets.add(u);
 
+    let fake = pol.mode == Mode::Fake;
     let new_conns = match pol.mode {
         Mode::Web => Bucket::new(20.0, 40.0),
-        Mode::Open => Bucket::new(50.0, 100.0),
+        Mode::Open | Mode::Fake => Bucket::new(50.0, 100.0),
     };
     let mut gw = Gw {
         args,
@@ -492,7 +535,24 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
         udp53,
         conns: HashMap::new(),
         pending: HashMap::new(),
+        locals: HashMap::new(),
         dns: Vec::new(),
+        res: crate::resolver::Resolver::new(
+            if fake {
+                crate::resolver::Policy::Fake {
+                    gateway: args.gateway,
+                }
+            } else {
+                crate::resolver::Policy::Forward {
+                    upstreams: args.upstreams.len(),
+                }
+            },
+            args.gateway,
+            seed() as u16,
+            StdInstant::now(),
+        ),
+        ups: args.upstreams.iter().map(|_| None).collect(),
+        up_buf: vec![0u8; UP_BUF],
         new_conns,
         dns_rate: Bucket::new(20.0, 50.0),
         arp_rate: Bucket::new(20.0, 50.0),
@@ -543,6 +603,7 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
         }
         if fds[0].revents != 0 && !gw.read_vm(&mut buf)? {
             gw.log(format_args!("the VM's end of the socket closed, exiting"));
+            gw.fakes_done();
             gw.events.finish();
             return Ok(());
         }
@@ -551,16 +612,20 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
         gw.pump();
         gw.dns_out();
         gw.dns_in();
+        gw.res_in();
+        gw.locals();
         gw.poll();
         gw.reap();
         gw.events.flush();
         if !gw.flush()? {
             gw.log(format_args!("the VM's end of the socket closed, exiting"));
+            gw.fakes_done();
             gw.events.finish();
             return Ok(());
         }
         if stop {
             gw.log(format_args!("told the VM is gone, exiting"));
+            gw.fakes_done();
             gw.events.finish();
             return Ok(());
         }
@@ -573,6 +638,68 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
 }
 
 impl Gw<'_> {
+    /// macnet is going and the VM is gone, so what's queued on its socket
+    /// or read but not yet through smoltcp is all there will be: it's taken
+    /// through to the dns and the caught connections first (what goes back
+    /// to the VM is dropped, nobody's there to take it). then every caught
+    /// connection still open says what it was in the middle of and what it
+    /// carried, so the log can be whole. past LAST_FRAMES, or with frames
+    /// smoltcp wouldn't take, the log says a record was lost
+    fn fakes_done(&mut self) {
+        const LAST_FRAMES: usize = 1 << 16;
+        let mut buf = vec![0u8; 65536];
+        let (mut frames, mut more) = (0usize, true);
+        while more && frames < LAST_FRAMES {
+            more = false;
+            for _ in 0..RX_BATCH {
+                // SAFETY: recv into a buffer we own, never waiting
+                let n = unsafe {
+                    libc::recv(
+                        self.vm,
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if n > 0 {
+                    frames += 1;
+                    more = true;
+                    self.ingress(&buf[..n as usize]);
+                } else if !(n < 0 && io::Error::last_os_error().kind() == ErrorKind::Interrupted) {
+                    break;
+                }
+            }
+            self.dev.tx.clear();
+            self.poll();
+            self.dns_out();
+            self.locals();
+            self.dev.tx.clear();
+        }
+        // what smoltcp still holds, a few more turns
+        for _ in 0..8 {
+            if self.dev.rx.is_empty() {
+                break;
+            }
+            self.dev.tx.clear();
+            self.poll();
+            self.dns_out();
+            self.locals();
+        }
+        if more || !self.dev.rx.is_empty() {
+            self.events.lost += 1;
+        }
+        let now = StdInstant::now();
+        let Gw { locals, events, .. } = self;
+        for l in locals.values_mut() {
+            if let LocalKind::Fake(sess) = &mut l.kind {
+                for line in sess.done(now) {
+                    events.send(&line);
+                }
+            }
+        }
+        locals.retain(|_, l| !matches!(l.kind, LocalKind::Fake(_)));
+    }
+
     fn log(&self, msg: std::fmt::Arguments) {
         if self.args.verbose {
             eprintln!("burner net: {msg}");
@@ -626,6 +753,10 @@ impl Gw<'_> {
             fds.push(pfd(d.host.as_raw_fd(), libc::POLLIN));
             who.push(Who::Dns);
         }
+        for (u, _) in self.ups.iter().flatten() {
+            fds.push(pfd(u.as_raw_fd(), libc::POLLIN));
+            who.push(Who::Dns);
+        }
         (fds, who)
     }
 
@@ -639,6 +770,10 @@ impl Gw<'_> {
             .poll_delay(Instant::now(), &self.sockets)
             .map_or(1000, |d| d.total_millis())
             .min(1000);
+        // burner's dns moves on to the next upstream on time
+        if self.res.in_flight() > 0 {
+            ms = ms.min(250);
+        }
         if self.tx_blocked {
             ms = ms.min(1);
         }
@@ -704,7 +839,9 @@ impl Gw<'_> {
     }
 
     fn ingress(&mut self, frame: &[u8]) {
-        match classify(frame, self.args.guest, |k| self.conns.contains_key(k)) {
+        match classify(frame, self.args.guest, |k| {
+            self.conns.contains_key(k) || self.locals.contains_key(k)
+        }) {
             Verdict::Pass => self.dev.rx.push_back(frame.to_vec()),
             Verdict::Arp if self.arp_rate.take() => self.dev.rx.push_back(frame.to_vec()),
             Verdict::Arp | Verdict::Drop => {}
@@ -726,6 +863,42 @@ impl Gw<'_> {
             return;
         }
         let (sport, dst, port) = key;
+        if self.locals.contains_key(&key) {
+            return;
+        }
+        // fake mode catches every connection, and dns over tcp to the
+        // gateway is burner's in every mode: macnet ends those itself
+        let to_dns = dst == self.args.gateway && port == 53;
+        // dns anywhere but the gateway stays shut in fake mode, as on linux
+        if self.pol.mode == Mode::Fake && port == 53 && !to_dns {
+            self.events.blocked(Line::Conn {
+                proto: Proto::Tcp,
+                sport,
+                dst,
+                port,
+                verdict: crate::netmodel::Verdict::Blocked,
+                reason: Some(Reason::Proto),
+            });
+            self.reset(frame.to_vec());
+            return;
+        }
+        if self.pol.mode == Mode::Fake || to_dns {
+            let full = self.conns.len() + self.pending.len() + self.locals.len() >= MAX_FLOWS;
+            if full || !self.new_conns.take() {
+                self.events.blocked(Line::Conn {
+                    proto: Proto::Tcp,
+                    sport,
+                    dst,
+                    port,
+                    verdict: crate::netmodel::Verdict::Blocked,
+                    reason: Some(if full { Reason::Flows } else { Reason::Rate }),
+                });
+                self.reset(frame.to_vec());
+                return;
+            }
+            self.local(key, frame, to_dns);
+            return;
+        }
         let conn = |verdict, reason| Line::Conn {
             proto: Proto::Tcp,
             sport,
@@ -783,6 +956,138 @@ impl Gw<'_> {
                 self.reset(frame.to_vec());
             }
         }
+    }
+
+    /// a listener for exactly this destination takes the guest's syn, and
+    /// macnet is the other end
+    fn local(&mut self, key: Key, frame: &[u8], to_dns: bool) {
+        let (gport, dst, port) = key;
+        let mut s = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; TCP_BUF]),
+            tcp::SocketBuffer::new(vec![0; TCP_BUF]),
+        );
+        s.set_nagle_enabled(false);
+        s.set_timeout(Some(GUEST_TIMEOUT));
+        let ep = IpListenEndpoint {
+            addr: Some(IpAddress::Ipv4(dst)),
+            port,
+        };
+        if s.listen(ep).is_err() {
+            return;
+        }
+        let h = self.sockets.add(s);
+        self.dev.rx.push_back(frame.to_vec());
+        self.poll();
+        let s = self.sockets.get_mut::<tcp::Socket>(h);
+        let want = IpEndpoint::new(IpAddress::Ipv4(self.args.guest), gport);
+        if s.remote_endpoint() != Some(want) {
+            s.abort();
+            self.poll();
+            self.sockets.remove(h);
+            return;
+        }
+        let kind = if to_dns {
+            LocalKind::Dns(Vec::new())
+        } else {
+            let (sess, line) = crate::fakenet::Session::with_ca(
+                gport,
+                dst,
+                port,
+                StdInstant::now(),
+                self.args.ca.clone(),
+            );
+            self.events.send(&line);
+            LocalKind::Fake(Box::new(sess))
+        };
+        self.log(format_args!("tcp {dst}:{port} answered here"));
+        self.locals.insert(
+            key,
+            Local {
+                handle: h,
+                kind,
+                out: Vec::new(),
+                closing: false,
+            },
+        );
+    }
+
+    /// what the guest sent macnet's own connections, what goes back, and
+    /// the ones that are done
+    fn locals(&mut self) {
+        use crate::resolver::{From, Out};
+        let now = StdInstant::now();
+        let mut buf = vec![0u8; 16 << 10];
+        let mut res_outs: Vec<Out> = Vec::new();
+        let keys: Vec<Key> = self.locals.keys().copied().collect();
+        for key in keys {
+            let Some(l) = self.locals.get_mut(&key) else {
+                continue;
+            };
+            let s = self.sockets.get_mut::<tcp::Socket>(l.handle);
+            // what's waiting for the guest
+            if !l.out.is_empty()
+                && s.can_send()
+                && let Ok(n) = s.send_slice(&l.out)
+            {
+                l.out.drain(..n);
+            }
+            let mut got = Vec::new();
+            while s.can_recv() && got.len() < 64 << 10 {
+                match s.recv_slice(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            // the guest closed its side and everything it sent is read
+            let ended = guest_closed(s.state()) && !s.can_recv();
+            let mut lines = Vec::new();
+            match &mut l.kind {
+                LocalKind::Fake(sess) => {
+                    let st = sess.turn(&got, ended, now);
+                    l.out.extend(st.out);
+                    l.closing |= st.close;
+                    lines = st.lines;
+                }
+                LocalKind::Dns(inb) => {
+                    // whole messages out first: what's left is at most one
+                    // message short of its end, which always fits
+                    for msg in dns_messages(inb, &got) {
+                        let from = From {
+                            port: key.0,
+                            tcp: true,
+                        };
+                        let (o, ls) = self.res.guest_query(from, &msg, now);
+                        lines.extend(ls);
+                        // an answer for this stream goes on it now, before
+                        // a close below could leave it nowhere to go
+                        for o in o {
+                            match o {
+                                Out::Guest { to, bytes } if to == from => {
+                                    to_stream(&mut l.out, &bytes)
+                                }
+                                o => res_outs.push(o),
+                            }
+                        }
+                    }
+                    if ended
+                        && !self.res.waiting(From {
+                            port: key.0,
+                            tcp: true,
+                        })
+                    {
+                        l.closing = true;
+                    }
+                }
+            }
+            for line in &lines {
+                self.events.send(line);
+            }
+            let s = self.sockets.get_mut::<tcp::Socket>(l.handle);
+            if l.closing && l.out.is_empty() {
+                s.close();
+            }
+        }
+        self.res_out(res_outs);
     }
 
     /// no socket takes the syn, so smoltcp answers it with a reset
@@ -922,6 +1227,33 @@ impl Gw<'_> {
         });
         let now = StdInstant::now();
         self.dns.retain(|d| now.duration_since(d.last) < DNS_IDLE);
+        let Gw {
+            locals,
+            sockets,
+            events,
+            res,
+            ..
+        } = self;
+        locals.retain(|k, l| {
+            let s = sockets.get::<tcp::Socket>(l.handle);
+            if matches!(s.state(), tcp::State::Closed | tcp::State::TimeWait) {
+                match &mut l.kind {
+                    LocalKind::Fake(sess) => {
+                        for line in sess.done(now) {
+                            events.send(&line);
+                        }
+                    }
+                    LocalKind::Dns(_) => res.closed(crate::resolver::From {
+                        port: k.0,
+                        tcp: true,
+                    }),
+                }
+                sockets.remove(l.handle);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// guest dns queries out to the resolvers
@@ -934,6 +1266,20 @@ impl Gw<'_> {
                 continue;
             };
             let gport = meta.endpoint.port;
+            // the guest's own gateway: burner answers, asking upstream in
+            // its own words
+            if dst == self.args.gateway {
+                let from = crate::resolver::From {
+                    port: gport,
+                    tcp: false,
+                };
+                let (outs, lines) = self.res.guest_query(from, &data, StdInstant::now());
+                for l in &lines {
+                    self.events.send(l);
+                }
+                self.res_out(outs);
+                continue;
+            }
             let ev = |verdict, reason| Line::Dns {
                 dst,
                 sport: gport,
@@ -941,6 +1287,11 @@ impl Gw<'_> {
                 reason,
                 dns: DnsInfo::query(&data, 0),
             };
+            if self.pol.mode == Mode::Fake {
+                self.events
+                    .blocked(ev(crate::netmodel::Verdict::Blocked, Some(Reason::Proto)));
+                continue;
+            }
             let index = match self.pol.dns(dst) {
                 Ok(i) => i,
                 Err(why) => {
@@ -1003,13 +1354,93 @@ impl Gw<'_> {
         }
     }
 
+    /// what burner's dns has to send: answers to the guest from the
+    /// gateway, queries to an upstream on a socket made the first time it's
+    /// asked, bound to the interface the mac's own route to it uses
+    fn res_out(&mut self, outs: Vec<crate::resolver::Out>) {
+        use crate::resolver::Out;
+        for o in outs {
+            match o {
+                Out::Guest { to, bytes } if to.tcp => {
+                    let key = (to.port, self.args.gateway, 53);
+                    if let Some(l) = self.locals.get_mut(&key) {
+                        to_stream(&mut l.out, &bytes);
+                    }
+                }
+                Out::Guest { to, bytes } => {
+                    let s = self.sockets.get_mut::<udp::Socket>(self.udp53);
+                    let mut meta = udp::UdpMetadata::from(IpEndpoint::new(
+                        IpAddress::Ipv4(self.args.guest),
+                        to.port,
+                    ));
+                    meta.local_address = Some(IpAddress::Ipv4(self.args.gateway));
+                    let _ = s.send_slice(&bytes, meta);
+                }
+                Out::Upstream { upstream, bytes } => {
+                    let Some(&addr) = self.args.upstreams.get(upstream) else {
+                        continue;
+                    };
+                    let index = match super::route::lookup(addr, false) {
+                        Ok(r) if r.index != 0 => r.index,
+                        _ => {
+                            self.log(format_args!("dns upstream {addr}: no route"));
+                            continue;
+                        }
+                    };
+                    // the route moved: a new socket the new way
+                    if self.ups[upstream]
+                        .as_ref()
+                        .is_some_and(|(_, i)| *i != index)
+                    {
+                        self.ups[upstream] = None;
+                    }
+                    if self.ups[upstream].is_none() {
+                        match dns_socket(addr, index) {
+                            Ok(u) => self.ups[upstream] = Some((u, index)),
+                            Err(e) => {
+                                self.log(format_args!("dns upstream {addr} failed: {e}"));
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some((u, _)) = &self.ups[upstream] {
+                        let _ = u.send(&bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    /// upstreams' answers to burner's dns, and its time limits
+    fn res_in(&mut self) {
+        let buf = &mut self.up_buf;
+        let now = StdInstant::now();
+        let mut outs = Vec::new();
+        for k in 0..self.ups.len() {
+            while let Some((u, _)) = &self.ups[k] {
+                let Ok(n) = u.recv(buf) else { break };
+                if let Some((o, line)) = self.res.upstream_answer(k, &buf[..n], now) {
+                    self.events.send(&line);
+                    outs.push(o);
+                }
+            }
+        }
+        let (o, lines) = self.res.tick(now);
+        for l in &lines {
+            self.events.send(l);
+        }
+        outs.extend(o);
+        self.res_out(outs);
+    }
+
     /// resolver answers back to the guest, from the resolver's address
     fn dns_in(&mut self) {
-        let mut buf = [0u8; 4096];
+        // whole datagrams here too, never a cut one passed on as if whole
+        let buf = &mut self.up_buf;
         let s = self.sockets.get_mut::<udp::Socket>(self.udp53);
         let now = StdInstant::now();
         for d in &mut self.dns {
-            while let Ok(n) = d.host.recv(&mut buf) {
+            while let Ok(n) = d.host.recv(buf) {
                 d.last = now;
                 self.events.send(&Line::Answer {
                     dst: d.resolver,
@@ -1025,6 +1456,31 @@ impl Gw<'_> {
             }
         }
     }
+}
+
+/// a dns answer onto a tcp stream's way out, with its length, while there's
+/// room for it
+fn to_stream(out: &mut Vec<u8>, bytes: &[u8]) {
+    if out.len() + 2 + bytes.len() <= 2 * (2 + 65535) {
+        out.extend((bytes.len() as u16).to_be_bytes());
+        out.extend(bytes);
+    }
+}
+
+/// a tcp dns stream's whole messages, after `got` is added to what was
+/// held; what's held after is the start of the next, never more than one
+/// message
+fn dns_messages(inb: &mut Vec<u8>, got: &[u8]) -> Vec<Vec<u8>> {
+    inb.extend_from_slice(got);
+    let mut out = Vec::new();
+    while inb.len() >= 2 {
+        let want = usize::from(u16::from_be_bytes([inb[0], inb[1]]));
+        if inb.len() < 2 + want {
+            break;
+        }
+        out.push(inb.drain(..2 + want).skip(2).collect());
+    }
+    out
 }
 
 fn guest_closed(st: tcp::State) -> bool {
@@ -1153,6 +1609,9 @@ fn connected(s: &Socket) -> Option<io::Result<()>> {
     }
 }
 
+/// the biggest datagram an upstream can send, and more
+const UP_BUF: usize = 65536;
+
 /// connected without a bind first: the sandbox allows no binds, and connect
 /// picks the local port anyway
 pub fn dns_socket(dst: Ipv4Addr, index: u16) -> io::Result<UdpSocket> {
@@ -1174,4 +1633,48 @@ fn seed() -> u64 {
         return t.as_nanos() as u64 ^ std::process::id() as u64;
     }
     u64::from_ne_bytes(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns;
+
+    /// a largest message missing its last byte, then that byte with the
+    /// start of the next: the first is whole, nothing's thrown away
+    #[test]
+    fn tcp_dns_messages_at_the_size_limit() {
+        let mut big = vec![0xff, 0xff];
+        big.extend(vec![7u8; 65535]);
+        let mut inb = Vec::new();
+        assert!(dns_messages(&mut inb, &big[..big.len() - 1]).is_empty());
+        let mut rest = vec![*big.last().unwrap()];
+        rest.extend([0, 3, 1, 2]);
+        let m = dns_messages(&mut inb, &rest);
+        assert_eq!((m.len(), m[0].len()), (1, 65535));
+        assert_eq!(inb, [0, 3, 1, 2]);
+        assert_eq!(dns_messages(&mut inb, &[3]), vec![vec![1, 2, 3]]);
+    }
+
+    /// an upstream's answer longer than what burner offered it is read
+    /// whole, and goes to the guest cut on purpose with TC set, so the
+    /// guest asks again over tcp
+    #[test]
+    fn a_long_upstream_answer_is_read_whole() {
+        let labels = vec![b"big".to_vec(), b"example".to_vec()];
+        let q = dns::parse_question(&dns::build_query(0x1234, &labels, 1)).unwrap();
+        let addrs: Vec<Ipv4Addr> = (0..400u32).map(Ipv4Addr::from).collect();
+        let ans = dns::build_answer(&q, true, 0, &addrs, 60);
+        assert!(ans.len() > 4096);
+        let up = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let us = UdpSocket::bind("127.0.0.1:0").unwrap();
+        up.send_to(&ans, us.local_addr().unwrap()).unwrap();
+        let mut buf = vec![0u8; UP_BUF];
+        let n = us.recv(&mut buf).unwrap();
+        assert_eq!(n, ans.len());
+        let g = dns::answer_for_guest(&buf[..n], 0x1234, &q, 4096).unwrap();
+        assert!(g[2] & 0x02 != 0, "TC");
+        assert_eq!(&g[6..12], &[0; 6]);
+        assert!(g.len() < 64);
+    }
 }

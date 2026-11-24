@@ -235,6 +235,185 @@ pub fn parse_response(b: &[u8]) -> R<Answer> {
     Ok(a)
 }
 
+/// a guest's query as burner's own resolver takes it: the one question's
+/// labels as raw bytes (the name escaped as parse_query writes it, for the
+/// log), and what the guest said about itself that matters for the answer.
+/// nothing else of the guest's message is kept, so nothing else of it can
+/// reach an upstream
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct Question {
+    pub id: u16,
+    pub labels: Vec<Vec<u8>>,
+    pub name: String,
+    pub qtype: u16,
+    pub qclass: u16,
+    /// the most the guest takes over udp: 512, or what its EDNS record
+    /// offers, at most 1232
+    pub udp_max: usize,
+}
+
+/// what parse_question refuses for, so the answer can say it
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Refusal {
+    /// not a query this resolver can read: FORMERR back
+    Format,
+    /// a query, but an opcode other than a standard query: NOTIMP back
+    Opcode,
+}
+
+/// the largest udp answer burner hands a guest, and asks for upstream
+pub const UDP_MAX: usize = 1232;
+
+/// the guest's query, rebuilt from scratch upstream: see Question
+pub fn parse_question(b: &[u8]) -> Result<Question, (Option<u16>, Refusal)> {
+    let id = u16_at(b, 0).ok();
+    let flags = u16_at(b, 2).map_err(|_| (id, Refusal::Format))?;
+    if flags & 0x8000 != 0 {
+        return Err((id, Refusal::Format));
+    }
+    if (flags >> 11) & 0xf != 0 {
+        return Err((id, Refusal::Opcode));
+    }
+    let (id, shown, qtype, mut at) = question(b, false).map_err(|_| (id, Refusal::Format))?;
+    let qclass = u16_at(b, at - 2).map_err(|_| (Some(id), Refusal::Format))?;
+    // the labels again, raw: question() checked the name already
+    let mut labels = Vec::new();
+    let mut l = HEADER;
+    while b[l] != 0 {
+        let n = b[l] as usize;
+        labels.push(b[l + 1..l + 1 + n].to_vec());
+        l += 1 + n;
+    }
+    // an EDNS record among the rest says how big an answer the guest takes
+    let counts = [6, 8, 10].map(|o| u16_at(b, o).unwrap_or(0) as usize);
+    let mut udp_max = 512;
+    for _ in 0..counts.iter().sum::<usize>().min(MAX_RECORDS) {
+        let Ok((_, n)) = name(b, at) else { break };
+        let (Ok(rtype), Ok(class), Ok(rdlen)) = (
+            u16_at(b, at + n),
+            u16_at(b, at + n + 2),
+            u16_at(b, at + n + 8),
+        ) else {
+            break;
+        };
+        if rtype == 41 {
+            udp_max = usize::from(class).clamp(512, UDP_MAX);
+        }
+        at += n + 10 + rdlen as usize;
+    }
+    Ok(Question {
+        id,
+        labels,
+        name: shown,
+        qtype,
+        qclass,
+        udp_max,
+    })
+}
+
+/// the udp size burner offers upstream for a guest that asked over tcp
+pub const TCP_UPSTREAM: u16 = 4096;
+
+/// a query burner sends upstream for a guest's question: its own id, RD,
+/// the one question in class IN, and an EDNS record offering UDP_MAX with
+/// no options. built from the labels alone
+pub fn build_query(id: u16, labels: &[Vec<u8>], qtype: u16) -> Vec<u8> {
+    build_query_for(id, labels, qtype, UDP_MAX as u16)
+}
+
+/// build_query, offering `udp` bytes in its EDNS record
+pub fn build_query_for(id: u16, labels: &[Vec<u8>], qtype: u16, udp: u16) -> Vec<u8> {
+    let mut v = Vec::with_capacity(32 + labels.iter().map(|l| l.len() + 1).sum::<usize>());
+    v.extend(id.to_be_bytes());
+    v.extend([0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1]);
+    for l in labels {
+        v.push(l.len() as u8);
+        v.extend(l);
+    }
+    v.push(0);
+    v.extend(qtype.to_be_bytes());
+    v.extend([0, 1]);
+    // OPT: the root name, type 41, the udp size as its class, no ttl, no data
+    v.extend([0, 0, 41]);
+    v.extend(udp.to_be_bytes());
+    v.extend([0, 0, 0, 0, 0, 0]);
+    v
+}
+
+/// an answer burner makes itself to a guest's question: the question as
+/// the guest asked it, RD copied, RA set, `rcode`, and A records for each
+/// address (ttl `ttl`), nothing else
+pub fn build_answer(q: &Question, rd: bool, rcode: u8, a: &[Ipv4Addr], ttl: u32) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend(q.id.to_be_bytes());
+    v.push(0x80 | if rd { 1 } else { 0 });
+    v.push(0x80 | (rcode & 0xf));
+    v.extend([0, 1]);
+    v.extend((a.len() as u16).to_be_bytes());
+    v.extend([0, 0, 0, 0]);
+    for l in &q.labels {
+        v.push(l.len() as u8);
+        v.extend(l);
+    }
+    v.push(0);
+    v.extend(q.qtype.to_be_bytes());
+    v.extend(q.qclass.to_be_bytes());
+    for ip in a {
+        // the name: a pointer to the question's
+        v.extend([0xc0, 12, 0, 1, 0, 1]);
+        v.extend(ttl.to_be_bytes());
+        v.extend([0, 4]);
+        v.extend(ip.octets());
+    }
+    v
+}
+
+/// an answer to a message burner couldn't take as a question: the id when
+/// there was one, QR, the rcode, nothing else
+pub fn bare_answer(id: u16, rcode: u8) -> Vec<u8> {
+    let mut v = id.to_be_bytes().to_vec();
+    v.extend([0x80, 0x80 | (rcode & 0xf), 0, 0, 0, 0, 0, 0, 0, 0]);
+    v
+}
+
+/// whether the RD bit is set in a message's header
+pub fn rd(b: &[u8]) -> bool {
+    b.get(2).is_some_and(|f| f & 1 != 0)
+}
+
+/// an upstream's answer for the guest: the guest's id put back, and when
+/// it's longer than `max`, cut to the header and question with TC set, so
+/// the guest asks again over tcp. None when it isn't the answer to `q`
+/// under burner's id `ticket`
+pub fn answer_for_guest(b: &[u8], ticket: u16, q: &Question, max: usize) -> Option<Vec<u8>> {
+    let (id, _, qtype, end) = question(b, true).ok()?;
+    if id != ticket || qtype != q.qtype || u16_at(b, end - 2).ok()? != 1 {
+        return None;
+    }
+    // the same labels, ascii case aside: a resolver may echo 0x20 case back
+    let mut l = HEADER;
+    for want in &q.labels {
+        let n = *b.get(l)? as usize;
+        if !b.get(l + 1..l + 1 + n)?.eq_ignore_ascii_case(want) {
+            return None;
+        }
+        l += 1 + n;
+    }
+    if *b.get(l)? != 0 {
+        return None;
+    }
+    let mut v = if b.len() > max {
+        let mut v = b[..end].to_vec();
+        v[2] |= 0x02;
+        v[6..12].fill(0);
+        v
+    } else {
+        b.to_vec()
+    };
+    v[..2].copy_from_slice(&q.id.to_be_bytes());
+    Some(v)
+}
+
 pub fn qtype_name(t: u16) -> String {
     match t {
         1 => "A".into(),
@@ -475,6 +654,103 @@ pub(crate) mod tests {
                 assert!(shown_name_ok(&q.name));
             }
         }
+    }
+
+    #[test]
+    fn questions_rebuilt() {
+        // a query with the guest's own options, cookie and junk after it
+        let mut q = query(0xbeef, "Pypi.org", 28);
+        q[11] = 1;
+        q.extend([0, 0, 41, 0x10, 0x00, 0, 0, 0, 0, 0, 12]);
+        q.extend([0, 8, 0, 8, 0, 1, 24, 0, 10, 1, 2, 3]);
+        q.extend(b"trailing junk");
+        let g = parse_question(&q).unwrap();
+        assert_eq!(g.id, 0xbeef);
+        assert_eq!(g.labels, vec![b"Pypi".to_vec(), b"org".to_vec()]);
+        assert_eq!(
+            (g.name.as_str(), g.qtype, g.qclass, g.udp_max),
+            ("Pypi.org", 28, 1, 1232)
+        );
+        let up = build_query(0x1111, &g.labels, g.qtype);
+        // nothing of the guest's past its labels and type: burner's id, RD,
+        // one question, one empty OPT
+        let mut want = query(0x1111, "Pypi.org", 28);
+        want[11] = 1;
+        want.extend([0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(up, want);
+        let back = parse_question(&up).unwrap();
+        assert_eq!(
+            (back.labels, back.qtype, back.udp_max),
+            (g.labels.clone(), 28, 1232)
+        );
+        // no EDNS: 512. a tiny offer is 512 too
+        assert_eq!(parse_question(&query(1, "a.b", 1)).unwrap().udp_max, 512);
+        let mut small = query(1, "a.b", 1);
+        small[11] = 1;
+        small.extend([0, 0, 41, 0, 100, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(parse_question(&small).unwrap().udp_max, 512);
+        // what it won't take
+        let mut r = query(5, "a.b", 1);
+        r[2] |= 0x80;
+        assert_eq!(parse_question(&r), Err((Some(5), Refusal::Format)));
+        let mut op = query(6, "a.b", 1);
+        op[2] |= 2 << 3;
+        assert_eq!(parse_question(&op), Err((Some(6), Refusal::Opcode)));
+        assert_eq!(parse_question(b"x"), Err((None, Refusal::Format)));
+        assert_eq!(
+            parse_question(b"\x00\x07\x01\x00garbage"),
+            Err((Some(7), Refusal::Format))
+        );
+    }
+
+    #[test]
+    fn every_label_byte_round_trips() {
+        for c in 0..=255u8 {
+            let labels = vec![vec![b'a', c, b'z'], vec![c; 63]];
+            let q = parse_question(&build_query(1, &labels, 16)).unwrap();
+            assert_eq!(q.labels, labels, "{c}");
+            assert!(shown_name_ok(&q.name));
+        }
+    }
+
+    #[test]
+    fn answers_for_the_guest() {
+        let g = parse_question(&query(0x4242, "github.com", 1)).unwrap();
+        let mut up = response(0x0101, "GitHub.com", &[[140, 82, 112, 3]]);
+        let a = answer_for_guest(&up, 0x0101, &g, 512).unwrap();
+        assert_eq!(&a[..2], &[0x42, 0x42]);
+        assert_eq!(&a[2..], &up[2..]);
+        assert_eq!(parse_response(&a).unwrap().records.len(), 2);
+        // another ticket, another name, another type: not ours
+        assert!(answer_for_guest(&up, 0x0102, &g, 512).is_none());
+        assert!(answer_for_guest(&response(0x0101, "github.org", &[]), 0x0101, &g, 512).is_none());
+        up[12 + 12] = 0;
+        let g2 = parse_question(&query(1, "github.com", 28)).unwrap();
+        assert!(answer_for_guest(&response(0x0101, "github.com", &[]), 0x0101, &g2, 512).is_none());
+        // too big: cut to the question, TC set
+        let ips: Vec<[u8; 4]> = (0..40).map(|i| [10, 0, 0, i]).collect();
+        let big = response(9, "github.com", &ips);
+        let cut = answer_for_guest(&big, 9, &g, 512).unwrap();
+        assert!(cut.len() < 512 && cut[2] & 0x02 != 0);
+        let r = parse_response(&cut).unwrap();
+        assert!(r.records.is_empty() && r.name == "github.com");
+        assert_eq!(
+            answer_for_guest(&big, 9, &g, 4096).unwrap().len(),
+            big.len()
+        );
+    }
+
+    #[test]
+    fn answers_burner_makes() {
+        let g = parse_question(&query(7, "x.example", 1)).unwrap();
+        let a = build_answer(&g, true, 0, &[Ipv4Addr::new(172, 29, 217, 1)], 5);
+        let r = parse_response(&a).unwrap();
+        assert_eq!((r.id, r.rcode, r.name.as_str()), (7, 0, "x.example"));
+        assert_eq!(r.records, vec![Data::A(Ipv4Addr::new(172, 29, 217, 1))]);
+        let none = parse_response(&build_answer(&g, false, 3, &[], 5)).unwrap();
+        assert_eq!((none.rcode, none.records.len()), (3, 0));
+        let b = bare_answer(9, 1);
+        assert_eq!((b[2] & 0x80, b[3] & 0xf, b.len()), (0x80, 1, 12));
     }
 
     #[test]
