@@ -435,7 +435,8 @@ fn store(
     replace: bool,
 ) -> io::Result<()> {
     // the log never fills the disk the VMs need: skipped, said in syslog
-    let low = crate::sys::free_bytes(dir).is_ok_and(|f| f < STORE_FREE);
+    // free space that can't be read counts as none
+    let low = crate::sys::free_bytes(dir).map_or(true, |f| f < STORE_FREE);
     if low && keeps(keep) {
         crate::sys::syslog(&format!(
             "{}: not kept in the run log, under 1 GiB free",

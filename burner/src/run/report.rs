@@ -540,6 +540,9 @@ fn services_lines(p: Option<&serde_json::Value>, out: &mut Vec<String>) {
     if calls.len() > SERVICE_LINES {
         out.push(format!("    +{} more", calls.len() - SERVICE_LINES));
     }
+    if !whole {
+        out.push("    (the list may be missing some)".into());
+    }
 }
 
 /// the processes part
@@ -606,6 +609,9 @@ fn processes_lines(p: &serde_json::Value, out: &mut Vec<String>, limits: &mut Ve
                 st(l, "exe").unwrap_or("?"),
                 argv.join(" ")
             ));
+        }
+        if !whole {
+            out.push("      (the list may be missing some)".into());
         }
     }
 }

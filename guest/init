@@ -237,7 +237,12 @@ if [ "${1:-}" != stage2 ]; then
         echo "burner-init: scratch mount failed" > /dev/console; halt
     fi
     mkdir -p /overlay/upper /overlay/work
-    mount -t overlay overlay -o lowerdir=/,upperdir=/overlay/upper,workdir=/overlay/work /mnt || {
+    # protocol 2: the upper dir is a plain copy-up diff whatever the kernel's
+    # defaults, so the inspector reads it right. if that can't be had, the VM
+    # doesn't boot: a list read the wrong way would look whole
+    ovl=lowerdir=/,upperdir=/overlay/upper,workdir=/overlay/work
+    grep -q 'burner\.proto=2' /proc/cmdline && ovl="$ovl,redirect_dir=off,metacopy=off,index=off"
+    mount -t overlay overlay -o "$ovl" /mnt || {
         echo "burner-init: overlay failed" > /dev/console; halt; }
     mkdir -p /mnt/rom
     cd /mnt || halt
