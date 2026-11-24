@@ -79,6 +79,17 @@ systemd_image() {
     # a getty on the console= device would come from here
     sudo install -d -m 0755 "$r/etc/systemd/system-generators"
     sudo ln -sfn /dev/null "$r/etc/systemd/system-generators/systemd-getty-generator"
+    # logind's own /tmp would be a dir in the overlay's /var/tmp every boot
+    sudo install -d -m 0755 "$r/etc/systemd/system/systemd-logind.service.d"
+    sudo install -m 0644 "$g/logind.conf" "$r/etc/systemd/system/systemd-logind.service.d/burner.conf"
+    # with storage in memory there's no /var/log/journal, which tmpfiles
+    # would make and set attributes on at every boot
+    sudo install -d -m 0755 "$r/etc/tmpfiles.d"
+    sudo sh -c 'grep -v "/var/log/journal" "$1/usr/lib/tmpfiles.d/systemd.conf" > "$1/etc/tmpfiles.d/systemd.conf"' sh "$r"
+    sudo ln -sfn /dev/null "$r/etc/tmpfiles.d/journal-nocow.conf"
+    sudo rm -rf "$r/var/log/journal"
+    # what logind makes when it starts, made now
+    sudo install -d -m 0755 "$r/var/lib/systemd/linger"
     local masks=()
     while read -r u; do
         u=${u%%#*}

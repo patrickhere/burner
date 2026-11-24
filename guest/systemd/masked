@@ -6,6 +6,8 @@ console-getty.service
 emergency.service
 rescue.service
 systemd-firstboot.service
+# the guest kernel has no modules to load
+systemd-modules-load.service
 # devtmpfs has every device already and nothing here hotplugs
 systemd-udevd.service
 systemd-udevd-control.socket
@@ -20,6 +22,8 @@ systemd-update-done.service
 ldconfig.service
 systemd-journal-catalog-update.service
 systemd-journal-flush.service
+# the packages' users went in at build time, a boot would only lock /etc
+systemd-sysusers.service
 # the image's own timers, so the connection log has only what the job did
 apt-daily.timer
 apt-daily-upgrade.timer
