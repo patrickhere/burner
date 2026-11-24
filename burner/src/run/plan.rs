@@ -515,8 +515,10 @@ fn read_proto(path: &std::path::Path) -> u32 {
     if crate::config::trusted_file(path).is_err() {
         return GUEST_PROTO_MIN;
     }
-    // only a regular file is opened at all, nonblocking, and checked again
-    // on the open fd: nothing put there in between can hold the run up
+    // a regular file only, opened nonblocking and checked again on the fd.
+    // that keeps a fifo or a device left there from holding a run up, but a
+    // swap between the stat and the open, or a slow filesystem, still can:
+    // settle that before a second protocol turns this read on
     use std::os::unix::fs::OpenOptionsExt;
     if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return GUEST_PROTO_MIN;
