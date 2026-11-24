@@ -774,7 +774,12 @@ fn sgr(params: &[u8]) -> Option<Vec<u8>> {
                 [c @ ("38" | "48" | "58"), "5", n] if byte(Some(n)).is_some() => *c != "58",
                 [c @ ("38" | "48" | "58"), "2", rgb @ ..]
                     if (rgb.len() == 3 || rgb.len() == 4)
-                        && rgb[rgb.len() - 3..].iter().all(|v| byte(Some(v)).is_some()) =>
+                        && rgb[rgb.len() - 3..].iter().all(|v| byte(Some(v)).is_some())
+                        // the color space id: nothing, or a number. anything
+                        // else would go out inside the sequence as it came
+                        && rgb[..rgb.len() - 3]
+                            .iter()
+                            .all(|v| v.is_empty() || byte(Some(v)).is_some()) =>
                 {
                     *c != "58"
                 }
