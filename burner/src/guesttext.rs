@@ -33,40 +33,53 @@ pub fn escape(b: &[u8]) -> String {
     out
 }
 
-/// whether s could have come out of escape: nothing that needs escaping,
-/// and every `\` starts an escape
+/// whether s is exactly what escape writes for some bytes: nothing that
+/// needs escaping, every `\` starts an escape, and each escape is the one
+/// escape would have used (no `\x2f` for `/`, no `\u{001b}` for ESC)
 pub fn is_escaped(s: &str) -> bool {
-    let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+    unescape(s).is_some_and(|b| escape(&b) == s)
+}
+
+/// the bytes behind an escaped string, None when an escape is malformed
+fn unescape(s: &str) -> Option<Vec<u8>> {
+    let hex = |c: char| c.to_digit(16).filter(|_| !c.is_ascii_uppercase());
+    let mut out = Vec::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {
-        match c {
-            '\\' => match it.next() {
-                Some('x') => {
-                    if !(it.next().is_some_and(hex) && it.next().is_some_and(hex)) {
-                        return false;
-                    }
+        if c != '\\' {
+            let mut buf = [0; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        match it.next()? {
+            'x' => {
+                let hi = hex(it.next()?)?;
+                let lo = hex(it.next()?)?;
+                out.push((hi * 16 + lo) as u8);
+            }
+            'u' => {
+                if it.next()? != '{' {
+                    return None;
                 }
-                Some('u') => {
-                    if it.next() != Some('{') {
-                        return false;
-                    }
-                    let mut n = 0;
-                    loop {
-                        match it.next() {
-                            Some('}') if (4..=6).contains(&n) => break,
-                            Some(c) if hex(c) && n < 6 => n += 1,
-                            _ => return false,
+                let mut n = 0u32;
+                let mut digits = 0;
+                loop {
+                    match it.next()? {
+                        '}' if (4..=6).contains(&digits) => break,
+                        c if digits < 6 => {
+                            n = n * 16 + hex(c)?;
+                            digits += 1;
                         }
+                        _ => return None,
                     }
                 }
-                _ => return false,
-            },
-            '\0'..='\x1f' | '\x7f' => return false,
-            c if hidden(c) => return false,
-            _ => {}
+                let mut buf = [0; 4];
+                out.extend_from_slice(char::from_u32(n)?.encode_utf8(&mut buf).as_bytes());
+            }
+            _ => return None,
         }
     }
-    true
+    Some(out)
 }
 
 #[cfg(test)]
@@ -120,6 +133,21 @@ mod tests {
         ] {
             assert!(!is_escaped(bad), "{bad:?}");
         }
-        assert!(is_escaped("plain /path, \u{e9} and \\x00 and \\u{10ffff}"));
+        assert!(is_escaped(
+            "plain /path, \u{e9} and \\x00 and \\u{202e} and \\xff"
+        ));
+        // only the form escape itself writes
+        for other in [
+            "\\x2f",
+            "\\u{001b}",
+            "\\u{002f}",
+            "\\u{ffffff}",
+            "\\u{d800}",
+            "\\u{10ffff}",
+            "\\xc3\\xa9",
+            "\\u{00e9}",
+        ] {
+            assert!(!is_escaped(other), "{other}");
+        }
     }
 }
