@@ -166,8 +166,7 @@ pub struct Log {
     /// and none older than this. 0 keeps none
     pub keep_days: u32,
     /// and no more than this many MiB of them, the newest one always kept. 0
-    /// keeps none, default KEEP_MIB. not built yet: refused when set, left
-    /// out of burner config
+    /// keeps none, default KEEP_MIB. burner config shows it only when set
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_mib: Option<u32>,
 }
@@ -323,10 +322,6 @@ impl Config {
         }
         if self.log.keep_mib.is_some_and(|m| m > KEEP_MIB_MAX) {
             bail!("log.keep_mib goes up to {KEEP_MIB_MAX}, 10 GiB");
-        }
-        // not built yet: a setting that would quietly do nothing is refused
-        if self.log.keep_mib.is_some() {
-            bail!("log.keep_mib: not yet, leave it out for now");
         }
         let base = self.jail.uid_base;
         if !(65536..=(1 << 31) - VM_UIDS).contains(&base) {
@@ -919,12 +914,14 @@ mod tests {
     #[test]
     fn keep_mib_key() {
         assert_eq!(Config::default().log.keep_mib, None);
-        // not built yet, so it doesn't load at all
-        for n in [0, 50, 100, 10241] {
+        for n in [0, 100, 10240] {
             let c: Config = toml::from_str(&format!("[log]\nkeep_mib = {n}\n")).unwrap();
-            assert!(c.check().is_err(), "{n}");
+            assert!(c.check().is_ok(), "{n}");
+            assert_eq!(c.log.keep_mib, Some(n));
         }
-        // burner config leaves it out until it's built
+        let c: Config = toml::from_str("[log]\nkeep_mib = 10241\n").unwrap();
+        assert!(c.check().is_err());
+        // burner config shows it only when it's set
         let t = toml::to_string_pretty(&Config::default()).unwrap();
         assert!(!t.contains("keep_mib"), "{t}");
     }

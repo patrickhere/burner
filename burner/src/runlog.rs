@@ -211,10 +211,19 @@ fn keep_here(cfg: &Config, args: &RunArgs, fin: &Finished) -> io::Result<bool> {
     Ok(keeps(&cfg.log))
 }
 
-/// neither cap is 0
+/// none of the three caps is 0
 fn keeps(l: &Log) -> bool {
-    l.keep_runs > 0 && l.keep_days > 0
+    l.keep_runs > 0 && l.keep_days > 0 && keep_mib(l) > 0
 }
+
+/// log.keep_mib, or its default
+fn keep_mib(l: &Log) -> u32 {
+    l.keep_mib.unwrap_or(crate::config::KEEP_MIB)
+}
+
+/// a store never writes past this much free space on its filesystem, the
+/// 1 GiB a VM's disks keep free too
+const STORE_FREE: u64 = 1 << 30;
 
 /// a run refused after its flags were fine (an unknown image, a size or
 /// --net past the limits, an input that never ended): a head with the
@@ -398,7 +407,15 @@ fn store(
     keep: &Log,
     replace: bool,
 ) -> io::Result<()> {
-    if keeps(keep) {
+    // the log never fills the disk the VMs need: skipped, said in syslog
+    let low = crate::sys::free_bytes(dir).is_ok_and(|f| f < STORE_FREE);
+    if low && keeps(keep) {
+        crate::sys::syslog(&format!(
+            "{}: not kept in the run log, under 1 GiB free",
+            head.id
+        ));
+    }
+    if keeps(keep) && !low {
         let mut b = serde_json::to_vec(head)?;
         if b.len() >= HEAD_CAP {
             return Err(io::Error::other("the record's head is too long"));
@@ -438,17 +455,24 @@ fn store(
 }
 
 /// one owner's records: the newest keep_runs, none older than keep_days,
+/// the newest ones up to keep_mib (the newest one always, unless it's 0),
 /// and no leftovers of a write that didn't finish
 fn prune_dir(dir: &Path, keep: &Log) {
     let max_age = Duration::from_secs(u64::from(keep.keep_days) * 86_400);
+    let max_bytes = u64::from(keep_mib(keep)) << 20;
     let mut records = Vec::new();
+    let mut sizes = std::collections::HashMap::new();
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let Some(t) = e.metadata().and_then(|m| m.modified()).ok() else {
+        let Some(m) = e.metadata().ok() else {
+            continue;
+        };
+        let Some(t) = m.modified().ok() else {
             continue;
         };
         let name = e.file_name();
         let name = name.to_string_lossy();
         if record_name(&name).is_some() {
+            sizes.insert(e.path(), m.len());
             records.push((t, e.path()));
         } else if name.starts_with("burner-")
             && name.ends_with(".new")
@@ -458,9 +482,12 @@ fn prune_dir(dir: &Path, keep: &Log) {
         }
     }
     newest_first(&mut records);
+    let mut bytes = 0u64;
     for (i, (t, p)) in records.into_iter().enumerate() {
         let old = t.elapsed().is_ok_and(|a| a > max_age);
-        if i >= keep.keep_runs as usize || old {
+        bytes = bytes.saturating_add(sizes.get(&p).copied().unwrap_or(0));
+        let big = max_bytes == 0 || (i > 0 && bytes > max_bytes);
+        if i >= keep.keep_runs as usize || old || big {
             let _ = fs::remove_file(p);
         }
     }
@@ -1199,6 +1226,44 @@ mod tests {
         };
         let r = result(&id(7), None);
         store(&d, &id(7), &head(&id(7), None), &r, &none, true).unwrap();
+        assert!(records_in(&d).is_empty());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn keep_mib_prunes_by_size() {
+        let d = tmp("mib");
+        let keep = Log {
+            keep_mib: Some(1),
+            ..Log::default()
+        };
+        // five records of about 400K each: the newest two fit in 1 MiB
+        for i in 0..5 {
+            let mut r = result(&id(i), None);
+            r["guest_result"] = "x".repeat(400 << 10).into();
+            store(&d, &id(i), &head(&id(i), None), &r, &keep, true).unwrap();
+            age(&d.join(format!("{}.json", id(i))), 1000 - i as u64);
+        }
+        prune_dir(&d, &keep);
+        let left: Vec<String> = records_in(&d)
+            .iter()
+            .map(|(_, p)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, [id(4), id(3)].map(|i| format!("{i}.json")));
+        // one record bigger than the cap: the newest is still kept
+        let mut r = result(&id(6), None);
+        r["guest_result"] = "x".repeat(1100 << 10).into();
+        store(&d, &id(6), &head(&id(6), None), &r, &keep, true).unwrap();
+        let left = records_in(&d);
+        assert_eq!(left.len(), 1);
+        assert!(left[0].1.ends_with(format!("{}.json", id(6))));
+        // 0 keeps none
+        let none = Log {
+            keep_mib: Some(0),
+            ..Log::default()
+        };
+        assert!(!keeps(&none) && keeps(&Log::default()));
+        prune_dir(&d, &none);
         assert!(records_in(&d).is_empty());
         fs::remove_dir_all(&d).unwrap();
     }

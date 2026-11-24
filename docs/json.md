@@ -160,6 +160,8 @@ on linux the verdict is the kernel's and the reason is burner's explanation of i
 
 a refused run is one that got past its flags and was turned down before it had a result: an unknown image, a size or `--net` past `[limits]`, `--user` on an image from before 0.4, `net.block_public_ip` with no address yet, a `--in` spool that went idle or past 10 min or 512M. its record has outcome `refused`, its `reason` and a null `result`. one refused before it had an id gets an id for the record only, which never named a VM; the run's own `--json` is as it always was, with a null `result`. bad flags, the fd checks, not root, a config that didn't load and a shell without a terminal never got that far, and aren't kept.
 
+each owner's store keeps the newest `keep_runs` records, none older than `keep_days`, and the newest ones whose sizes add up to `keep_mib` MiB (100 by default, up to 10240; the newest record always). 0 in any of them keeps none. a record isn't written when the disk has under 1 GiB free (syslog says so).
+
 `burner log --list --json`, newest first, `--limit` of them (50 by default):
 
 ```json
