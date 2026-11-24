@@ -122,10 +122,9 @@ pub struct Net {
     pub uplink: String,
     /// where VMs' dns goes: VMs ask burner at their gateway, and burner asks
     /// the resolvers this host uses (host, the default) or net.resolvers
-    /// (resolvers). not built yet: it's refused when set, left out of
-    /// burner config, and dns goes straight to net.resolvers as before
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dns: Option<Dns>,
+    /// (resolvers). the guest's own bytes never reach either, burner asks
+    /// again in its own words
+    pub dns: Dns,
     pub resolvers: Vec<Ipv4Addr>,
     /// bytes per second, each direction, per VM
     pub rate: u64,
@@ -241,7 +240,7 @@ impl Default for Net {
         Net {
             subnet: "172.29.217.0/24".into(),
             uplink: String::new(),
-            dns: None,
+            dns: Dns::Host,
             resolvers: vec![Ipv4Addr::new(9, 9, 9, 9), Ipv4Addr::new(1, 1, 1, 1)],
             rate: 2_500_000,
             block: Vec::new(),
@@ -313,9 +312,6 @@ impl Config {
             bail!("limits.net must be none, fake, web or open");
         }
         // not built yet: a setting that would quietly do nothing is refused
-        if self.net.dns.is_some() {
-            bail!("net.dns: not yet, leave it out for now");
-        }
         if l.vcpus == 0
             || l.mem_mib < 128
             || l.disk_gib == 0
@@ -920,12 +916,11 @@ mod tests {
 
     #[test]
     fn dns_key() {
-        assert_eq!(Config::default().net.dns, None);
-        assert_eq!(Dns::default(), Dns::Host);
+        assert_eq!(Config::default().net.dns, Dns::Host);
         for (v, want) in [("resolvers", Dns::Resolvers), ("host", Dns::Host)] {
             let c: Config = toml::from_str(&format!("[net]\ndns = {v:?}\n")).unwrap();
-            assert_eq!(c.net.dns, Some(want));
-            assert!(c.check().is_err(), "not yet");
+            assert_eq!(c.net.dns, want);
+            c.check().unwrap();
         }
         for bad in ["direct", "Host", "", "1.1.1.1"] {
             assert!(
@@ -933,9 +928,9 @@ mod tests {
                 "{bad}"
             );
         }
-        // burner config leaves it out until it's built
+        // burner config says which
         let t = toml::to_string_pretty(&Config::default()).unwrap();
-        assert!(!t.contains("dns"), "{t}");
+        assert!(t.contains("\ndns = \"host\"\n"), "{t}");
     }
 
     #[test]

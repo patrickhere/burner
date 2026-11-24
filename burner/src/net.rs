@@ -589,6 +589,65 @@ fn egress_route(uplink: &str) -> Result<Vec<String>> {
     Ok(route)
 }
 
+/// where the resolvers burner asks for VMs come from, in words
+pub fn dns_source(cfg: &Config) -> &'static str {
+    match cfg.net.dns {
+        config::Dns::Host => "host",
+        config::Dns::Resolvers => "resolvers",
+    }
+}
+
+/// the resolvers burner's own dns asks for VMs, at most 3: this host's own
+/// (the nameserver lines of /etc/resolv.conf: on linux a systemd-resolved
+/// stub is fine and usual, so split and VPN dns follow the host; on a mac
+/// configd writes the primary ones there), or net.resolvers
+pub fn dns_upstreams(cfg: &Config) -> Result<Vec<std::net::IpAddr>> {
+    match cfg.net.dns {
+        config::Dns::Resolvers => Ok(cfg
+            .net
+            .resolvers
+            .iter()
+            .take(crate::resolver::UPSTREAMS)
+            .map(|&r| r.into())
+            .collect()),
+        config::Dns::Host => {
+            let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+            let found = resolv_conf(&text);
+            if found.is_empty() {
+                bail!(
+                    "net.dns = \"host\" but this host's /etc/resolv.conf names no resolver. set net.dns = \"resolvers\" in {}",
+                    crate::config::default_path().display()
+                );
+            }
+            Ok(found)
+        }
+    }
+}
+
+/// the nameserver lines of a resolv.conf, at most 3, in order. a scoped
+/// ipv6 link-local address (fe80::1%eth0) can't be asked from a socket that
+/// isn't on that link, so it's left out, as is anything that doesn't parse
+pub fn resolv_conf(text: &str) -> Vec<std::net::IpAddr> {
+    let mut v: Vec<std::net::IpAddr> = Vec::new();
+    for l in text.lines() {
+        let mut w = l.split_whitespace();
+        if w.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(Ok(ip)) = w.next().map(str::parse::<std::net::IpAddr>) else {
+            continue;
+        };
+        if ip.is_unspecified() || v.contains(&ip) {
+            continue;
+        }
+        v.push(ip);
+        if v.len() == crate::resolver::UPSTREAMS {
+            break;
+        }
+    }
+    v
+}
+
 /// the uplink's default gateway, if it has one
 pub fn default_gateway(uplink: &str) -> Option<Ipv4Addr> {
     let r = egress_route(uplink).ok()?;
@@ -2511,6 +2570,23 @@ pub(crate) mod tests {
         // nothing on a loopback port that never answers
         let e = ask_resolver(Ipv4Addr::new(127, 0, 0, 1), Duration::from_millis(300));
         assert!(e.is_err(), "{e:?}");
+    }
+
+    #[test]
+    fn resolvers_from_resolv_conf() {
+        let text = "# generated\nnameserver 127.0.0.53\noptions edns0 trust-ad\nsearch lan\nnameserver fe80::1%eth0\nnameserver  192.168.1.2  # pi-hole\nnameserver 127.0.0.53\nnameserver 0.0.0.0\nnameserver ::1\nnameserver 9.9.9.9\n";
+        let got: Vec<String> = resolv_conf(text).iter().map(|i| i.to_string()).collect();
+        assert_eq!(got, ["127.0.0.53", "192.168.1.2", "::1"]);
+        assert!(resolv_conf("search lan\n#nameserver 1.1.1.1\n").is_empty());
+        let mut cfg = Config::default();
+        cfg.net.dns = config::Dns::Resolvers;
+        let up: Vec<String> = dns_upstreams(&cfg)
+            .unwrap()
+            .iter()
+            .map(|i| i.to_string())
+            .collect();
+        assert_eq!(up, ["9.9.9.9", "1.1.1.1"]);
+        assert_eq!(dns_source(&cfg), "resolvers");
     }
 
     #[test]
