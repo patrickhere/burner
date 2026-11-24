@@ -1,0 +1,5 @@
+xPOST /collect HTTP/1.1
+Host: 203.0.113.9:8080
+Content-Length: 20
+
+{"host":"burner"}xyz

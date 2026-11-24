@@ -32,6 +32,10 @@ pub const TARGETS: &[(&str, Check)] = &[
     ("remote_envelope", remote_envelope),
     ("macnet_classify", macnet_classify),
     ("resolver", resolver),
+    ("fake_dns", fake_dns),
+    ("http_request", http_request),
+    ("client_hello", client_hello),
+    ("fake_session", fake_session),
 ];
 
 /// the parser child's answer on stdout, as the parent reads it: at most 64K
@@ -871,6 +875,124 @@ pub fn resolver(data: &[u8]) {
             );
         }
     }
+}
+
+/// a line reads back as written, or is too long and counted as invalid
+fn reads_back(l: netlog::Line) {
+    let s = serde_json::to_string(&l).expect("it serializes");
+    assert!(
+        s.len() > LINE_CAP || netlog::accept_line(&s) == Some(l),
+        "{s}"
+    );
+}
+
+/// fake mode's dns: whatever the guest asks, the answer is burner's own,
+/// to that question, and nothing goes upstream
+pub fn fake_dns(data: &[u8]) {
+    use crate::resolver::{From, Out, Policy, Resolver};
+    let gw = Ipv4Addr::new(172, 29, 217, 1);
+    let t0 = Instant::now();
+    let mut r = Resolver::new(Policy::Fake { gateway: gw }, gw, 1, t0);
+    let from = From {
+        port: 4000,
+        tcp: data.first().is_some_and(|b| b & 1 == 1),
+    };
+    let (outs, lines) = r.guest_query(from, data, t0);
+    assert_eq!(r.in_flight(), 0);
+    for o in outs {
+        let Out::Guest { bytes, .. } = o else {
+            panic!("fake mode asked upstream")
+        };
+        if let Ok(q) = crate::dns::parse_question(data) {
+            let a = crate::dns::parse_response(&bytes).expect("burner's own answer");
+            assert_eq!((a.id, a.qtype, &a.name), (q.id, q.qtype, &q.name));
+            for rec in &a.records {
+                assert_eq!(*rec, crate::dns::Data::A(gw));
+            }
+        }
+    }
+    lines.into_iter().for_each(reads_back);
+}
+
+/// an http stream as burner's own parser reads it: the same requests
+/// however it's cut, each one a line the collector takes back
+pub fn http_request(data: &[u8]) {
+    use crate::fakenet::http::Http;
+    let (pieces, body) = cuts(data);
+    let mut h = Http::default();
+    let whole = h.feed(body);
+    let mut h2 = Http::default();
+    let mut split = Vec::new();
+    let mut closed = false;
+    for p in &pieces {
+        let r = h2.feed(p);
+        split.extend(r.done);
+        closed |= r.close;
+    }
+    assert_eq!(
+        whole.done, split,
+        "where the reads were cut changed the requests"
+    );
+    assert!(whole.close || !closed);
+    assert!(whole.done.len() <= netlog::REQUESTS);
+    for (req, host, _) in whole.done {
+        reads_back(netlog::Line::Http {
+            sport: 1,
+            dst: Ipv4Addr::new(172, 29, 217, 1),
+            port: 80,
+            host,
+            req,
+        });
+    }
+}
+
+/// a tls hello: whatever it holds, the name and protocols come out escaped
+pub fn client_hello(data: &[u8]) {
+    let Some(tls) = crate::fakenet::tls::hello(data) else {
+        return;
+    };
+    assert!(!tls.decrypted && tls.alpn.len() <= 8);
+    reads_back(netlog::Line::Tls {
+        sport: 1,
+        dst: Ipv4Addr::new(172, 29, 217, 1),
+        port: 443,
+        tls,
+    });
+}
+
+/// a whole caught connection, in pieces: the same answer and lines however
+/// it's cut, it never answers before the guest sent something, and every
+/// line reads back
+pub fn fake_session(data: &[u8]) {
+    use crate::fakenet::Session;
+    let (pieces, body) = cuts(data);
+    let t0 = Instant::now();
+    let run = |parts: &[&[u8]]| {
+        let (mut s, caught) = Session::new(40000, Ipv4Addr::new(172, 29, 217, 1), 443, t0);
+        let (mut out, mut lines) = (Vec::new(), vec![caught]);
+        for p in parts {
+            let st = s.input(p, t0);
+            out.extend(st.out);
+            lines.extend(st.lines);
+            if st.close {
+                break;
+            }
+        }
+        if !s.closed() {
+            let st = s.eof(t0);
+            out.extend(st.out);
+            lines.extend(st.lines);
+        }
+        (out, lines)
+    };
+    let (out, lines) = run(&[body]);
+    assert_eq!(
+        (out.clone(), lines.clone()),
+        run(&pieces),
+        "cut differently"
+    );
+    assert!(!body.is_empty() || out.is_empty(), "burner spoke first");
+    lines.into_iter().for_each(reads_back);
 }
 
 #[cfg(test)]

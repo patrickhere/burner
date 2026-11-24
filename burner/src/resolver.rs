@@ -27,12 +27,16 @@ const RATE: f64 = 20.0;
 const BURST: f64 = 50.0;
 /// at most this many upstreams
 pub const UPSTREAMS: usize = 3;
+/// what a faked A answer lives for
+const FAKE_TTL: u32 = 5;
 
 /// what the resolver does with a question
 #[derive(Clone, Debug, PartialEq)]
 pub enum Policy {
     /// ask the upstreams, in order, `n` of them
     Forward { upstreams: usize },
+    /// --net fake: answer every name with the VM's gateway, ask nobody
+    Fake { gateway: Ipv4Addr },
 }
 
 /// where a guest's query came from: its port, and whether over tcp (a
@@ -163,7 +167,17 @@ impl Resolver {
             ..DnsInfo::default()
         };
         let max = if from.tcp { 65535 } else { q.udp_max };
-        let Policy::Forward { upstreams } = self.policy;
+        let upstreams = match self.policy {
+            Policy::Forward { upstreams } => upstreams,
+            Policy::Fake { gateway } => {
+                let bytes = fake_answer(&q, rd, gateway);
+                let lines = vec![
+                    self.line(from, Verdict::Faked, None, info),
+                    self.answer_line(from, &bytes),
+                ];
+                return (vec![Out::Guest { to: from, bytes }], lines);
+            }
+        };
         // class IN only, the only one anybody's resolver answers usefully
         if q.qclass != 1 || upstreams == 0 {
             let bytes = dns::build_answer(&q, rd, if q.qclass != 1 { 4 } else { 2 }, &[], 0);
@@ -229,7 +243,9 @@ impl Resolver {
     /// queries whose upstream took too long: the next one is asked, and
     /// after the last the guest gets SERVFAIL
     pub fn tick(&mut self, now: Instant) -> (Vec<Out>, Vec<Line>) {
-        let Policy::Forward { upstreams } = self.policy;
+        let Policy::Forward { upstreams } = self.policy else {
+            return (Vec::new(), Vec::new());
+        };
         let late: Vec<u16> = self
             .pending
             .iter()
@@ -268,6 +284,18 @@ impl Resolver {
     /// a guest's tcp stream closed: what it still waits for is dropped
     pub fn closed(&mut self, from: From) {
         self.pending.retain(|_, p| p.from != from);
+    }
+}
+
+/// fake mode's answer to any question: A gets the gateway, PTR NXDOMAIN, ANY
+/// NOTIMP, everything else NOERROR with nothing in it. built from the parsed
+/// question, never from the guest's bytes
+pub fn fake_answer(q: &Question, rd: bool, gateway: Ipv4Addr) -> Vec<u8> {
+    match (q.qclass, q.qtype) {
+        (1, 1) => dns::build_answer(q, rd, 0, &[gateway], FAKE_TTL),
+        (1, 12) => dns::build_answer(q, rd, 3, &[], 0),
+        (c, t) if c != 1 || t == 255 => dns::build_answer(q, rd, 4, &[], 0),
+        _ => dns::build_answer(q, rd, 0, &[], 0),
     }
 }
 
@@ -495,5 +523,33 @@ mod tests {
         assert_eq!(out.len(), 1);
         r.closed(tcp);
         assert_eq!(r.in_flight(), 0);
+    }
+
+    #[test]
+    fn fake_answers_every_name() {
+        let mut r = Resolver::new(Policy::Fake { gateway: GW }, GW, 1, Instant::now());
+        let t0 = Instant::now();
+        let ask = |r: &mut Resolver, t: u16| {
+            let (out, lines) = r.guest_query(U, &query(7, "anything.example", t), t0);
+            assert!(matches!(
+                &lines[0],
+                Line::Dns {
+                    verdict: Verdict::Faked,
+                    ..
+                }
+            ));
+            match &out[..] {
+                [Out::Guest { bytes, .. }] => dns::parse_response(bytes).unwrap(),
+                o => panic!("{o:?}"),
+            }
+        };
+        let a = ask(&mut r, 1);
+        assert_eq!((a.rcode, a.records.clone()), (0, vec![dns::Data::A(GW)]));
+        for (t, rcode) in [(28, 0), (65, 0), (15, 0), (16, 0), (12, 3), (255, 4)] {
+            let a = ask(&mut r, t);
+            assert_eq!((a.rcode, a.records.len()), (rcode, 0), "type {t}");
+        }
+        assert_eq!(r.in_flight(), 0);
+        assert!(r.tick(t0 + Duration::from_secs(60)).0.is_empty());
     }
 }
