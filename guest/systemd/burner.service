@@ -1,0 +1,30 @@
+# the job or the shell on an image with systemd as pid 1 (images/NAME/pid1),
+# once the boot is through. guest/init's unit mode does what its stage 2
+# does on the other images, and halts the VM itself
+[Unit]
+Description=burner's guest init: the job or the shell, then the result
+# a boot that never gets here ends the VM instead of waiting out the ttl
+JobTimeoutSec=60
+JobTimeoutAction=reboot-immediate
+
+[Service]
+# exec, not oneshot: a oneshot stays activating for the whole job, and a
+# unit the job starts After=multi-user.target would wait for it to end
+Type=exec
+ExecStart=/usr/sbin/burner-init unit
+StandardInput=null
+StandardOutput=null
+StandardError=null
+# a stop sends TERM to init alone, which ends the job and sends the result
+# before anything else is killed
+KillMode=mixed
+TimeoutStopSec=10
+# pid 1 can't be OOM killed on the other images, neither can this. the job
+# sets its own back to 0
+OOMScoreAdjust=-1000
+# init halts the VM itself. these only catch an init that died
+SuccessAction=reboot-immediate
+FailureAction=reboot-immediate
+
+[Install]
+WantedBy=multi-user.target

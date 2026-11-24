@@ -123,16 +123,33 @@ jobs:
         with:
           persist-credentials: false
       - run: shellcheck install.sh get.sh guest/init tools/build-image tools/check-lock tools/formula-shas tools/pins burner/src/remote/wrap.sh
-      # keys.asc is all apt trusts when the debian image is built, so it has to
-      # hold exactly the keys images/debian/keys.fingerprints pins
+      # keys.asc is all apt trusts when a debian image is built, so each one
+      # has to hold exactly the keys its keys.fingerprints pins
       - name: debian keys match the pinned fingerprints
         run: |
           export GNUPGHOME="$RUNNER_TEMP/gnupg"
           mkdir -m 0700 "$GNUPGHOME"
-          gpg --show-keys --with-colons images/debian/keys.asc | awk -F: '$1 == "fpr" { print $10 }' | sort > "$RUNNER_TEMP/have"
-          grep -v '^#' images/debian/keys.fingerprints | awk 'NF { print $1 }' | sort > "$RUNNER_TEMP/want"
-          [ -s "$RUNNER_TEMP/want" ]
-          diff "$RUNNER_TEMP/want" "$RUNNER_TEMP/have" || { echo "keys.asc and keys.fingerprints differ" >&2; exit 1; }
+          for d in images/*/; do
+            [ -e "$d/base" ] || continue
+            gpg --show-keys --with-colons "$d/keys.asc" | awk -F: '$1 == "fpr" { print $10 }' | sort > "$RUNNER_TEMP/have"
+            grep -v '^#' "$d/keys.fingerprints" | awk 'NF { print $1 }' | sort > "$RUNNER_TEMP/want"
+            [ -s "$RUNNER_TEMP/want" ]
+            diff "$RUNNER_TEMP/want" "$RUNNER_TEMP/have" || { echo "$d: keys.asc and keys.fingerprints differ" >&2; exit 1; }
+          done
+      # debian-systemd is debian plus systemd: the same snapshot, the same
+      # keys and every package debian has
+      - name: debian-systemd follows debian
+        run: |
+          cmp images/debian/base images/debian-systemd/base
+          cmp images/debian/keys.asc images/debian-systemd/keys.asc
+          cmp images/debian/keys.fingerprints images/debian-systemd/keys.fingerprints
+          cmp images/debian/defaults.toml images/debian-systemd/defaults.toml
+          strip() { sed 's/#.*//' "$1" | tr -s '[:blank:]' '\n' | sed '/^$/d' | sort -u; }
+          strip images/debian/packages > "$RUNNER_TEMP/debian"
+          strip images/debian-systemd/packages > "$RUNNER_TEMP/systemd"
+          missing=$(comm -23 "$RUNNER_TEMP/debian" "$RUNNER_TEMP/systemd")
+          [ -z "$missing" ] || { echo "debian-systemd/packages lacks: $missing" >&2; exit 1; }
+          [ "$(cat images/debian-systemd/pid1)" = systemd ]
       # the suites run as a user with sudo and redirect on purpose
       - run: shellcheck -S warning -e SC2024 tests/*.sh tests/install/*
 

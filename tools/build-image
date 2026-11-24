@@ -42,6 +42,15 @@ elif [ -f "$img/Dockerfile" ]; then
 else
     echo "no packages file for $name" >&2; exit 2
 fi
+# what pid 1 is once guest init's stage 1 is done: guest init itself, or
+# with images/NAME/pid1 saying systemd, systemd, on a debian base only
+pid1=""
+[ ! -f "$img/pid1" ] || pid1=$(grep -v '^#' "$img/pid1" | tr -d '[:space:]')
+case "$pid1" in
+    "") ;;
+    systemd) [ "$mode" = debian ] || { echo "$img/pid1: systemd needs a debian base" >&2; exit 2; } ;;
+    *) echo "$img/pid1: the only pid 1 build-image knows is systemd" >&2; exit 2 ;;
+esac
 
 work=$(mktemp -d /tmp/burner-build-XXXX)
 cleanup() {
@@ -53,6 +62,47 @@ cleanup() {
 trap cleanup EXIT
 r="$work/root"
 mkdir "$r"
+
+# systemd as pid 1: burner.service runs guest init's unit mode once the
+# boot is through, and nothing of systemd's may write to the console, start
+# a getty or a timer of its own, or leave files in the overlay at boot.
+# systemd-sysv's poweroff and the rest go through systemctl, so no busybox
+# links: busybox's would send systemd a signal it reads as a state dump
+systemd_image() {
+    [ -x "$r/usr/lib/systemd/systemd" ] || { echo "$name: pid1 says systemd and there's no /usr/lib/systemd/systemd" >&2; exit 1; }
+    local g="$src/guest/systemd" u
+    sudo install -d -m 0755 "$r/usr/lib/burner" "$r/usr/lib/systemd/system.conf.d" "$r/usr/lib/systemd/journald.conf.d"
+    echo systemd | sudo tee "$r/usr/lib/burner/pid1" >/dev/null
+    sudo install -m 0644 "$g/burner.service" "$r/usr/lib/systemd/system/burner.service"
+    sudo install -m 0644 "$g/system.conf" "$r/usr/lib/systemd/system.conf.d/burner.conf"
+    sudo install -m 0644 "$g/journald.conf" "$r/usr/lib/systemd/journald.conf.d/burner.conf"
+    # a getty on the console= device would come from here
+    sudo install -d -m 0755 "$r/etc/systemd/system-generators"
+    sudo ln -sfn /dev/null "$r/etc/systemd/system-generators/systemd-getty-generator"
+    local masks=()
+    while read -r u; do
+        u=${u%%#*}
+        [ -n "$u" ] || continue
+        [[ "$u" =~ ^[a-zA-Z0-9@._-]+$ ]] || { echo "bad unit name in guest/systemd/masked: $u" >&2; exit 2; }
+        masks+=("$u")
+    done < "$g/masked"
+    # offline in the chroot: enable and mask only write links. its own
+    # namespaces, so the /proc tmpfiles wants goes away with it
+    # shellcheck disable=SC2016
+    sudo unshare --mount --pid --fork --propagation private sh -ec '
+        r=$1; shift
+        mount -t proc proc "$r/proc"
+        chroot "$r" systemctl --quiet enable burner.service
+        chroot "$r" systemctl --quiet mask "$@"
+        # what tmpfiles makes at every boot made now, so a boot that does
+        # nothing writes nothing to the overlay
+        chroot "$r" systemd-tmpfiles --create --boot -E
+    ' sh "$r" "${masks[@]}"
+    # empty, not missing: a transient id each boot, and no first boot
+    sudo rm -f "$r/etc/machine-id"
+    sudo touch "$r/etc/machine-id"
+    sudo chmod 0444 "$r/etc/machine-id"
+}
 
 pkgs=()
 if [ "$mode" != docker ]; then
@@ -172,10 +222,12 @@ if [ "$mode" = debian ]; then
     # shellcheck disable=SC2016
     sudo sh -c 'cd "$1" && find var/log -type f -delete && rm -f etc/machine-id var/lib/dbus/machine-id \
         var/cache/ldconfig/aux-cache var/cache/apt/*.bin var/lib/dpkg/*-old var/cache/debconf/*-old' sh "$r"
+    if [ "$pid1" = systemd ]; then
+        systemd_image
     # without systemd debian has no poweroff, halt or reboot. busybox's
     # signal pid 1 the way alpine's do, and only these three, so busybox
     # doesn't stand in for real tools someone installs later
-    if [ -x "$r/usr/bin/busybox" ]; then
+    elif [ -x "$r/usr/bin/busybox" ]; then
         sudo install -d -m 0755 "$r/usr/local/sbin"
         for a in poweroff halt reboot; do sudo ln -sfn /usr/bin/busybox "$r/usr/local/sbin/$a"; done
     fi
@@ -241,7 +293,9 @@ elif [ -f "$r/lib/apk/db/installed" ]; then
 fi
 mb=$(sudo du -sm "$r" | cut -f1)
 truncate -s $(( mb * 13 / 10 + 64 ))M "$work/rootfs.ext4"
-sudo mkfs.ext4 -q -F -L "burner-$name" -d "$r" "$work/rootfs.ext4"
+# ext4 labels are 16 bytes at most, nothing reads them
+label="burner-$name"
+sudo mkfs.ext4 -q -F -L "${label:0:16}" -d "$r" "$work/rootfs.ext4"
 
 dest="$root/images/$name"
 sudo install -d -m 0755 "$dest"

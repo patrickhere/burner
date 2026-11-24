@@ -1,0 +1,29 @@
+# units masked on an image with systemd as pid 1, one per line. the console
+# is burner's: no getty, no emergency or rescue shell on it
+getty@.service
+serial-getty@.service
+console-getty.service
+emergency.service
+rescue.service
+systemd-firstboot.service
+# devtmpfs has every device already and nothing here hotplugs
+systemd-udevd.service
+systemd-udevd-control.socket
+systemd-udevd-kernel.socket
+systemd-udev-trigger.service
+systemd-udev-settle.service
+systemd-hwdb-update.service
+# they'd leave files in the overlay, which --report lists as the job's
+systemd-random-seed.service
+systemd-machine-id-commit.service
+systemd-update-done.service
+ldconfig.service
+systemd-journal-catalog-update.service
+systemd-journal-flush.service
+# the image's own timers, so the connection log has only what the job did
+apt-daily.timer
+apt-daily-upgrade.timer
+dpkg-db-backup.timer
+e2scrub_all.timer
+fstrim.timer
+systemd-tmpfiles-clean.timer

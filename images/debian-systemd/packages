@@ -1,0 +1,19 @@
+# one debian package per line, on top of debian's Essential set and apt, and systemd as pid 1
+mount               # not Essential, guest init needs mount and umount
+mawk                # awk, Required but not Essential
+busybox             # guest init halts with busybox reboot -f, no links on this image
+netbase             # /etc/services, /etc/protocols
+procps              # ps, top, kill, free
+less
+ca-certificates
+curl
+iproute2            # ip
+iputils-ping        # ping
+xz-utils
+debian-archive-keyring  # what apt in a VM checks debian's mirrors against
+sudo                # install scripts call it even as root
+gpg                 # install scripts that add an apt key (gpg --dearmor)
+python3
+systemd             # pid 1 on this image, guest/init hands over to it
+systemd-sysv        # poweroff, reboot and halt through systemctl
+dbus                # hostnamectl, timedatectl, loginctl, installers that ask dbus
