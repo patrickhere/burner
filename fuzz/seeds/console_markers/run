@@ -1,0 +1,7 @@
+x[    0.1] boot
+log line
+BURNER-0123456789abcdef-BEGIN
+hello
+world
+BURNER-0123456789abcdef-END
+[    1.0] reboot: Power down

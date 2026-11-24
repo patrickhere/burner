@@ -8,6 +8,7 @@ use std::time::Instant;
 use super::Check;
 use crate::output::{Screen, TermFilter, TtyEscape, escape_controls, escape_for};
 use crate::result::{self, Layout, Meta, accept_meta};
+use crate::run::console::{HaltLine, Markers, Splitter};
 
 pub const TARGETS: &[(&str, Check)] = &[
     ("meta_json", meta_json),
@@ -15,6 +16,8 @@ pub const TARGETS: &[(&str, Check)] = &[
     ("result_clean", result_clean),
     ("term_filter", term_filter),
     ("tty_escape", tty_escape),
+    ("console_markers", console_markers),
+    ("halt_line", halt_line),
 ];
 
 /// the parser child's answer on stdout, as the parent reads it: at most 64K
@@ -372,6 +375,76 @@ pub fn tty_escape(data: &[u8]) {
     let mut split: Vec<u8> = pieces.iter().flat_map(|p| t.feed(p)).collect();
     split.extend(t.finish());
     assert_eq!(split, escape_controls(body), "flags {flags}");
+}
+
+/// a and b in order, b's bytes all in a: what a filter that only takes
+/// things out can give
+fn subsequence(of: &[u8], b: &[u8]) -> bool {
+    let mut it = of.iter();
+    b.iter().all(|c| it.any(|x| x == c))
+}
+
+/// the token the console markers carry in the seeds
+const TOKEN: &str = "0123456789abcdef";
+
+/// a run's console through the splitter and a shell's through the markers:
+/// the same however the reads cut it, only ever taking bytes out, BEGIN
+/// found once at most, and nothing after the end
+pub fn console_markers(data: &[u8]) {
+    let (pieces, body) = cuts(data);
+    let run = |parts: &[&[u8]]| -> (Vec<u8>, usize) {
+        let mut sp = Splitter::new(TOKEN);
+        let (mut out, mut began) = (Vec::new(), 0);
+        for p in parts {
+            began += usize::from(sp.feed(p, &mut |b: &[u8]| out.extend_from_slice(b)));
+        }
+        sp.finish(&mut |b: &[u8]| out.extend_from_slice(b));
+        (out, began)
+    };
+    let (whole, began) = run(&[body]);
+    assert_eq!((whole.clone(), began), run(&pieces), "the run console, cut");
+    assert!(began <= 1);
+    assert!(subsequence(body, &whole), "the splitter made bytes up");
+    // after the end, nothing more comes out
+    let mut sp = Splitter::new(TOKEN);
+    let mut out = Vec::new();
+    sp.feed(body, &mut |b: &[u8]| out.extend_from_slice(b));
+    sp.feed(
+        format!("\nBURNER-{TOKEN}-END\n").as_bytes(),
+        &mut |_: &[u8]| {},
+    );
+    sp.feed(b"after the end\n", &mut |b: &[u8]| {
+        panic!("{:?} after the end", String::from_utf8_lossy(b))
+    });
+    sp.finish(&mut |b: &[u8]| assert!(b.is_empty(), "{b:?} after the end"));
+
+    let mut m = Markers::new(TOKEN);
+    let whole = m.feed(body);
+    let mut m = Markers::new(TOKEN);
+    let split: Vec<u8> = pieces.iter().flat_map(|p| m.feed(p)).collect();
+    assert_eq!(whole, split, "the shell's console, cut");
+    assert!(subsequence(body, &whole), "the markers made bytes up");
+    // a whole end record ends it, whatever came before
+    let mut m = Markers::new(TOKEN);
+    m.feed(body);
+    m.feed(format!("\nBURNER-{TOKEN}-END0;").as_bytes());
+    assert_eq!(m.feed(b"after the end"), b"", "output after the end record");
+    // what's held is only ever the start of a record: bytes that can't be
+    // in one let all of it out, unless it ended
+    let mut m = Markers::new(TOKEN);
+    m.feed(body);
+    let after = m.feed(&[0; 32]);
+    assert!(after.is_empty() || after.ends_with(&[0; 32]), "{after:?}");
+}
+
+/// the halt line only ever holds guest text back: what it lets out and then
+/// releases is what came in, byte for byte
+pub fn halt_line(data: &[u8]) {
+    let (pieces, body) = cuts(data);
+    let mut h = HaltLine::default();
+    let mut out: Vec<u8> = pieces.iter().flat_map(|p| h.feed(p)).collect();
+    out.extend(h.release());
+    assert_eq!(out, body);
 }
 
 #[cfg(test)]

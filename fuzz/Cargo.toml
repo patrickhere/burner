@@ -55,6 +55,20 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "console_markers"
+path = "fuzz_targets/console_markers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "halt_line"
+path = "fuzz_targets/halt_line.rs"
+test = false
+doc = false
+bench = false
+
 # the guest side's and the report's go under this one, each calling
 # burnervm::fuzzcheck::guest
 
