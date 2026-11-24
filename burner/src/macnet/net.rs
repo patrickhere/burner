@@ -1049,17 +1049,9 @@ impl Gw<'_> {
                     lines = st.lines;
                 }
                 LocalKind::Dns(inb) => {
-                    inb.extend_from_slice(&got);
-                    if inb.len() > 2 + 65535 {
-                        l.closing = true;
-                        inb.clear();
-                    }
-                    while inb.len() >= 2 {
-                        let want = usize::from(u16::from_be_bytes([inb[0], inb[1]]));
-                        if inb.len() < 2 + want {
-                            break;
-                        }
-                        let msg: Vec<u8> = inb.drain(..2 + want).skip(2).collect();
+                    // whole messages out first: what's left is at most one
+                    // message short of its end, which always fits
+                    for msg in dns_messages(inb, &got) {
                         let from = From {
                             port: key.0,
                             tcp: true,
@@ -1475,6 +1467,22 @@ fn to_stream(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
+/// a tcp dns stream's whole messages, after `got` is added to what was
+/// held; what's held after is the start of the next, never more than one
+/// message
+fn dns_messages(inb: &mut Vec<u8>, got: &[u8]) -> Vec<Vec<u8>> {
+    inb.extend_from_slice(got);
+    let mut out = Vec::new();
+    while inb.len() >= 2 {
+        let want = usize::from(u16::from_be_bytes([inb[0], inb[1]]));
+        if inb.len() < 2 + want {
+            break;
+        }
+        out.push(inb.drain(..2 + want).skip(2).collect());
+    }
+    out
+}
+
 fn guest_closed(st: tcp::State) -> bool {
     use tcp::State::*;
     matches!(st, CloseWait | LastAck | Closing | TimeWait | Closed)
@@ -1631,6 +1639,22 @@ fn seed() -> u64 {
 mod tests {
     use super::*;
     use crate::dns;
+
+    /// a largest message missing its last byte, then that byte with the
+    /// start of the next: the first is whole, nothing's thrown away
+    #[test]
+    fn tcp_dns_messages_at_the_size_limit() {
+        let mut big = vec![0xff, 0xff];
+        big.extend(vec![7u8; 65535]);
+        let mut inb = Vec::new();
+        assert!(dns_messages(&mut inb, &big[..big.len() - 1]).is_empty());
+        let mut rest = vec![*big.last().unwrap()];
+        rest.extend([0, 3, 1, 2]);
+        let m = dns_messages(&mut inb, &rest);
+        assert_eq!((m.len(), m[0].len()), (1, 65535));
+        assert_eq!(inb, [0, 3, 1, 2]);
+        assert_eq!(dns_messages(&mut inb, &[3]), vec![vec![1, 2, 3]]);
+    }
 
     /// an upstream's answer longer than what burner offered it is read
     /// whole, and goes to the guest cut on purpose with TC set, so the
