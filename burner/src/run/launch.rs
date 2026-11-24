@@ -444,7 +444,7 @@ fn run_vm(
     // a shell has no job: its job disk carries the caller's terminal size
     let size = sys::term_size(1).unwrap_or((24, 80));
     // --net fake: the run's own CA, its cert for the job (X 6.7)
-    let ca_pem = super::netwire::make_ca(id, p.net, p.shell, p.ttl)?;
+    let ca_pem = super::netwire::make_ca(id, p)?;
     if p.shell {
         tty_disk(&job, size)?;
     } else {

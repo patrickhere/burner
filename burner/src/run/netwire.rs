@@ -95,19 +95,17 @@ static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 /// `--net fake` for a run: the run's own CA (stream-x.md 2.7), held here
 /// for the process that answers the guest's tls, and its cert for the job.
 /// a shell has no job to install it from yet, so a shell's https shows the
-/// name only, as with fake=sni. None for anything else
-pub(super) fn make_ca(
-    id: &str,
-    mode: Mode,
-    shell: bool,
-    ttl: u32,
-) -> anyhow::Result<Option<String>> {
-    if mode != Mode::Fake || shell {
+/// name only, as with fake=sni. None for anything else. it's made before
+/// the run queues for a slot, so it's good for the longest wait as well as
+/// the run's time limit
+pub(super) fn make_ca(id: &str, p: &super::plan::Plan) -> anyhow::Result<Option<String>> {
+    if p.net != Mode::Fake || p.shell {
         return Ok(None);
     }
+    let good_for = p.ttl.saturating_add(p.wait_secs);
     let m = crate::fakenet::ca::no_dumps()
         .map_err(anyhow::Error::from)
-        .and_then(|()| crate::fakenet::ca::make(id, ttl))
+        .and_then(|()| crate::fakenet::ca::make(id, good_for))
         .map_err(|e| {
             super::exit(
                 crate::exit::EXIT_SANDBOX,
