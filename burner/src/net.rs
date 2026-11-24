@@ -552,8 +552,10 @@ table inet {TABLE} {{
         # serves, and what the filter decides keeps its message
         iifname "{t}*" iifname . ip daddr @tap_gw tcp dport {{ 53, {FAKE_PORT} }} ct state established accept
         iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_fake {{ iifname limit rate 20/second burst 50 packets }} accept
-        # --net fake: every tcp connection from a fake tap was redirected here
-        iifname @mode_fake iifname . ip daddr @tap_gw tcp dport {FAKE_PORT} accept
+        # --net fake: every tcp connection from a fake tap was redirected
+        # here. only a redirected one: past the redirect's rate limit, a
+        # connection straight to this port is logged and dropped like the rest
+        iifname @mode_fake iifname . ip daddr @tap_gw tcp dport {FAKE_PORT} ct status dnat accept
         iifname @mode_web iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_web {{ iifname limit rate 20/second burst 50 packets }} accept
         iifname @mode_open iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_open {{ iifname limit rate 20/second burst 50 packets }} accept
         iifname "{t}*" ct state new iifname vmap @log_try
@@ -2221,7 +2223,7 @@ pub(crate) mod tests {
             [
                 "iifname \"bn*\" iifname . ip daddr @tap_gw tcp dport { 53, 29217 } ct state established accept",
                 "iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_fake { iifname limit rate 20/second burst 50 packets } accept",
-                "iifname @mode_fake iifname . ip daddr @tap_gw tcp dport 29217 accept",
+                "iifname @mode_fake iifname . ip daddr @tap_gw tcp dport 29217 ct status dnat accept",
                 "iifname @mode_web iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_web { iifname limit rate 20/second burst 50 packets } accept",
                 "iifname @mode_open iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_open { iifname limit rate 20/second burst 50 packets } accept",
                 "iifname \"bn*\" ct state new iifname vmap @log_try",

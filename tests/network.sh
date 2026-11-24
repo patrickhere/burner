@@ -763,7 +763,8 @@ nft_wit
 lan=${gw:-192.168.1.1}
 sudo burner run --img "$IMG" --net fake --json-fd 3 -- "$PRE"'for t in "198.51.100.7 4444" "'"$lan"' 22" "1.1.1.1 443"; do set -- $t; timeout 6 tcp $1 $2 && echo "OPEN $1:$2" || echo "BLOCKED $1:$2"; done
 a=$(nslookup anything.example 2>/dev/null | sed -n "s/^Address[ 0-9]*: //p" | tail -n 1); echo "DNS $a"
-echo "GW $(sed -n s/^nameserver.//p /etc/resolv.conf | head -n 1)"
+g=$(sed -n s/^nameserver.//p /etc/resolv.conf | head -n 1); echo "GW $g"
+timeout 6 tcp $g 29217 && echo "DIRECT open" || echo "DIRECT blocked"
 echo "HTTP $(curl -s -m 8 -o /dev/null -w "%{http_code}" -d @/etc/os-release http://203.0.113.9:8080/collect)"
 curl -s -m 8 -o /dev/null https://github.com; echo "HTTPS $?"
 ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 && echo "PING open" || echo "PING blocked"
@@ -778,7 +779,7 @@ out = open(sys.argv[2]).read().split("\n")
 gw = [l.split()[1] for l in out if l.startswith("GW ")][0]
 ev = n["events"]
 fail = []
-for want in ["OPEN 198.51.100.7:4444", "OPEN 1.1.1.1:443", "DNS " + gw, "HTTP 200", "PING blocked"]:
+for want in ["OPEN 198.51.100.7:4444", "OPEN 1.1.1.1:443", "DNS " + gw, "HTTP 200", "PING blocked", "DIRECT blocked"]:
     if want not in out: fail.append(want)
 if not any(l.startswith("OPEN ") and l.endswith(":22") for l in out): fail.append("lan 22 caught")
 if [l for l in out if l.startswith("HTTPS ")] == ["HTTPS 0"]: fail.append("https should fail without the CA")
@@ -799,7 +800,7 @@ PY
 r=$?
 [ "$frc" = 0 ] && [ "$r" = 0 ] && [ "${wit:-x}" = 0 ] && grep -q '^burner: net fake: nothing left this machine' "$T/fake.err" \
   && grep -q '^burner:   caught: ' "$T/fake.err"
-check $? "fake: every name and tcp connection answered by burner, http and tls logged, ping and udp blocked, nothing left (witness ${wit:-unread})" "rc=$frc witness=$wit $(tr '\n' ' ' < "$T/fake.txt" | head -c 300) $(grep '^burner: ' "$T/fake.err" | tr '\n' ' ' | head -c 300)"
+check $? "fake: every name and tcp connection answered by burner, http and tls logged, ping, udp and the gateway's own fake port blocked, nothing left (witness ${wit:-unread})" "rc=$frc witness=$wit $(tr '\n' ' ' < "$T/fake.txt" | head -c 300) $(grep '^burner: ' "$T/fake.err" | tr '\n' ' ' | head -c 300)"
 # fake=sni says so in the log
 sudo burner run --img "$IMG" --net fake=sni --json-fd 3 -- 'curl -s -m 8 -o /dev/null https://example.com; echo "HTTPS $?"' </dev/null > "$T/sni.txt" 2>/dev/null 3> "$T/sni.json"
 python3 -I - "$T/sni.json" <<'PY'
