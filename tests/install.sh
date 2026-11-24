@@ -279,23 +279,26 @@ check "  and said nothing went wrong" sh -c "! grep -q 'putting' /tmp/inst.log"
 # 5.11 an old burner run that started before the swap and hasn't opened the
 # ledger yet runs the binary the swap replaces and doesn't know install.lock:
 # the upgrade goes back. a real binary stands in for it here (a script's exe
-# is its shell), replaced the way the swap replaces burner. an old command
-# that isn't run or shell doesn't count
+# is its shell), replaced the way the swap replaces burner. it's in this
+# script's process group, as one started in the background next to
+# install.sh would be. an old ls, or a run with -H (its VM is elsewhere),
+# doesn't count
 cp /usr/local/bin/burner /tmp/burner-script
 cp "$(command -v tail)" /usr/local/bin/burner
-setsid /usr/local/bin/burner -f /dev/null run 2>/dev/null & w=$!
-setsid /usr/local/bin/burner -f /dev/null ls 2>/dev/null & w2=$!
+/usr/local/bin/burner -f /dev/null run 2>/dev/null & w=$!
+/usr/local/bin/burner -f /dev/null ls 2>/dev/null & w2=$!
+/usr/local/bin/burner -f /dev/null -H box run 2>/dev/null & w3=$!
 cp /tmp/burner-script /usr/local/bin/burner.new && mv -f /usr/local/bin/burner.new /usr/local/bin/burner
 sleep 1
-check "  the stand-in runs the replaced binary" sh -c "readlink /proc/$w/exe | grep -qx '/usr/local/bin/burner (deleted)'"
+check "  the stand-ins run the replaced binary" sh -c "for p in $w $w2 $w3; do readlink /proc/\$p/exe | grep -qx '/usr/local/bin/burner (deleted)' || exit 1; done"
 fails "0.4.1 with an old burner run on its way to the ledger" inst "$i041"
-check "  names it" grep -q "a burner run or shell started during the upgrade (pid $w)" /tmp/inst.log
+check "  names it, and only it" grep -q "a burner run or shell started during the upgrade (pid $w)" /tmp/inst.log
 check "  and puts the release back" grep -q 'putting 0.4.1 back' /tmp/inst.log
 check "  is back as it was" grep -q 'is back as it was' /tmp/inst.log
 kill "$w"; wait "$w" 2>/dev/null
-check "0.4.1 again with only an old ls running" inst "$i041"
+check "0.4.1 again with only an old ls and an old -H run" inst "$i041"
 check "  and said nothing went wrong" sh -c "! grep -q 'putting' /tmp/inst.log"
-kill "$w2"; wait "$w2" 2>/dev/null
+kill "$w2" "$w3"; wait "$w2" "$w3" 2>/dev/null
 rm -f /tmp/burner-script
 
 # 5.5 a fresh install that fails after the swap stays, and says how to take

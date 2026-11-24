@@ -148,20 +148,29 @@ waiters() {
     find /proc/[0-9]*/fd -lname "$state/ledger.lock" 2>/dev/null | cut -d/ -f3 | sort -u | while read -r p; do
         [ "$(pgid "$p")" != "$me" ] && echo "$p"
     done
+    # and a run or shell of the burner there now that hasn't got to the
+    # ledger yet: it goes first too, and then it's a VM like any other
+    old_runs "$BIN" || echo unknown
 }
-# a burner run or shell that started before the swap but hadn't opened the
-# ledger yet: it runs the binary the swap replaced and doesn't know
-# install.lock. the VMs already running (--force) are the ledger's owners
-# and don't count, nor do other commands, which never start a VM
-old_runs() {
-    me=$(pgid $$)
-    # set -e: no VMs, and grep finding nothing, isn't the end of this
+# the burner run and shell commands whose binary /proc shows as $1: the
+# words before -- name run or shell, with no -H (that VM isn't this box's).
+# the VMs the ledger already has (--force) don't count. one that started
+# before the swap but hasn't opened the ledger yet doesn't know install.lock.
+# fails when a process can't be looked at, so that's never taken for none
+old_runs() { # exe
     owners=$(cat "$state"/vms/* 2>/dev/null | grep -o '"pid": *[0-9]*' | grep -o '[0-9]*$') || owners=""
-    for e in /proc/[0-9]*/exe; do
-        [ "$(readlink "$e" 2>/dev/null)" = "$BIN (deleted)" ] || continue
-        p=${e#/proc/}; p=${p%/exe}
-        [ "$(pgid "$p")" != "$me" ] || continue
-        tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null | grep -qxE 'run|shell' || continue
+    for d in /proc/[0-9]*; do
+        p=${d#/proc/}
+        if ! x=$(readlink "$d/exe" 2>/dev/null); then
+            # gone by now, a zombie or a kernel thread: no exe and no argv
+            [ -e "$d" ] || continue
+            [ "$(wc -c 2>/dev/null < "$d/cmdline" || echo 0)" -gt 0 ] || continue
+            return 1
+        fi
+        [ "$x" = "$1" ] || continue
+        a=$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null | sed '/^--$/,$d') || continue
+        printf '%s\n' "$a" | grep -qE -e '^-H' -e '^--host' && continue
+        printf '%s\n' "$a" | grep -qxE 'run|shell' || continue
         printf '%s\n' "$owners" | grep -qx "$p" && continue
         echo "$p"
     done
@@ -617,8 +626,8 @@ fi
 # one of those would start its VM the moment the ledger is let go, on what
 # this release is about to check. it goes back to the release it came from
 if [ -n "$undo" ]; then
-    stale=$(old_runs 9>&- | tr '\n' ' ')
-    [ -z "$stale" ] || die "a burner run or shell started during the upgrade (pid ${stale% }), run this again once it's done"
+    stale=$(old_runs "$BIN (deleted)" 9>&-) || die "couldn't look at every process for a burner run of the old release"
+    [ -z "$stale" ] || die "a burner run or shell started during the upgrade (pid $(printf '%s' "$stale" | tr '\n' ' ')), run this again once it's done"
 fi
 unlock_vms
 systemctl daemon-reload
