@@ -1,0 +1,34 @@
+#!/bin/sh
+# stands in for systemctl in the install tests. each call goes in
+# /tmp/fake-systemctl.calls with the burner version installed at the time,
+# units are enabled and active by a file each in /tmp/units, and a reload of
+# burner-net runs burner net up as the real unit does
+burner_v() { /usr/local/bin/burner --version 2>/dev/null | awk '{print $2}'; }
+echo "$* @$(burner_v)" >> /tmp/fake-systemctl.calls
+U=/tmp/units
+mkdir -p "$U"
+cmd=$1
+shift
+now=""
+[ "${1:-}" = --now ] && { now=1; shift; }
+for u in "$@"; do
+    case "$u" in -*) continue ;; esac
+    case "$cmd" in
+        is-enabled) if [ -e "$U/$u.enabled" ]; then echo enabled; else echo disabled; exit 1; fi ;;
+        is-active) if [ -e "$U/$u.active" ]; then echo active; else echo inactive; exit 3; fi ;;
+        enable)
+            touch "$U/$u.enabled"
+            [ -z "$now" ] || touch "$U/$u.active" ;;
+        disable)
+            rm -f "$U/$u.enabled"
+            [ -z "$now" ] || rm -f "$U/$u.active" ;;
+        start) touch "$U/$u.active" ;;
+        stop) rm -f "$U/$u.active" ;;
+        reload-or-restart | restart | reload)
+            if [ "$u" = burner-net.service ]; then
+                /usr/local/bin/burner net up || { rm -f "$U/$u.active"; exit 1; }
+            fi
+            touch "$U/$u.active" ;;
+    esac
+done
+exit 0

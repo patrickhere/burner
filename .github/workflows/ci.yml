@@ -134,4 +134,17 @@ jobs:
           [ -s "$RUNNER_TEMP/want" ]
           diff "$RUNNER_TEMP/want" "$RUNNER_TEMP/have" || { echo "keys.asc and keys.fingerprints differ" >&2; exit 1; }
       # the suites run as a user with sudo and redirect on purpose
-      - run: shellcheck -S warning -e SC2024 tests/*.sh
+      - run: shellcheck -S warning -e SC2024 tests/*.sh tests/install/*
+
+  # install.sh and get.sh in a throwaway debian container, with a stand-in
+  # burner and systemctl and fake releases: upgrades, --allow, uninstall.
+  # privileged only so a test can make a dir read-only halfway through
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: install tests
+        run: docker run --rm --privileged -v "$PWD:/src:ro" debian:trixie bash /src/tests/install.sh /src

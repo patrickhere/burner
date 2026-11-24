@@ -1,0 +1,41 @@
+#!/bin/sh
+# stands in for burner in the install tests: only what install.sh and get.sh
+# call. make-releases.sh fills in the version. a flag file in /tmp makes a
+# call fail for one version: bad-config-V, fail-net-V, fail-reap-V,
+# slow-reap-V, fail-doctor-V
+V=@VERSION@
+R=/var/lib/burner
+echo "$*" >> /tmp/fake-burner.calls
+case "$1" in
+    --version) echo "burnervm $V" ;;
+    config)
+        if [ -e "/tmp/bad-config-$V" ]; then echo "fake config error" >&2; exit 1; fi ;;
+    net)
+        if [ -e "/tmp/fail-net-$V" ]; then echo "fake net up failed" >&2; exit 1; fi ;;
+    reap)
+        if [ -e "/tmp/slow-reap-$V" ]; then touch /tmp/in-reap; sleep 30; fi
+        if [ -e "/tmp/fail-reap-$V" ]; then echo "fake reap failed" >&2; exit 1; fi ;;
+    doctor)
+        echo "ok    kvm  fake"
+        if [ -e "/tmp/fail-doctor-$V" ]; then echo "FAIL  fake  a check that fails"; exit 1; fi ;;
+    ls)
+        if [ -e /tmp/fake-vm ]; then
+            [ "${2:-}" = --json ] && echo '{"result":{"vms":[{"id":"burner-000000000001"}]}}' || echo "burner-000000000001  -  alpine"
+        else
+            [ "${2:-}" = --json ] && echo '{"result":{"vms":[]}}' || echo "no VMs running"
+        fi ;;
+    images) ls "$R/images" 2>/dev/null ;;
+    setup)
+        [ "${2:-}" = --help ] && exit 0
+        [ -e /tmp/fail-setup ] && { echo "fake setup failed" >&2; exit 1; }
+        [ -f "$R/SHA256SUMS" ] && grep -q "burner-v$V-" "$R/SHA256SUMS" && kept=kept || kept=release
+        mkdir -p "$R/images/$2" && echo "$kept" > "$R/images/$2/rootfs.ext4" && cp /src-init "$R/images/$2/init"
+        echo "image   $R/images/$2/rootfs.ext4" ;;
+    completions)
+        case "$2" in bash|zsh|fish) echo "# $2 completions for burner $V" ;; *) exit 2 ;; esac ;;
+    __man)
+        mkdir -p "$2" && echo ".TH burner 1" > "$2/burner.1" && echo ".TH burner-run 1" > "$2/burner-run.1"
+        # a command this version has and the one before didn't
+        [ "$V" != 0.4.1 ] || echo ".TH burner-new 1" > "$2/burner-new.1" ;;
+    *) echo "fake burner: $*" >&2; exit 2 ;;
+esac
