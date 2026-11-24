@@ -1,9 +1,10 @@
 # a v* tag builds static binaries for x86_64 and arm, packs each with install.sh
 # and what it needs, and publishes them with SHA256SUMS and build provenance as a
-# github release. the release also carries the alpine and debian images for both
-# arches, what burner setup fetches, and for burner on apple silicon a mac build
-# for the homebrew formula and the arm guest kernel. each image comes with the
-# list of packages in it
+# github release. the release also carries the alpine, debian and debian-systemd
+# images for both arches, what burner setup fetches, guest init on its own, and
+# for burner on apple silicon a mac build for the homebrew formula and the arm
+# guest kernel. each image comes with the list of packages in it. the tools the
+# images and the mac build are made with are the ones tools/pins names
 name: release
 
 on:
@@ -42,10 +43,10 @@ jobs:
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - name: static binary
         run: |
-          for b in burner burner-tui; do
+          for b in burner burner-tui burner-guest; do
             f=target/${{ matrix.target }}/release/$b
             file "$f" | tee /dev/stderr | grep -qE 'statically linked|static-pie linked'
-            "$f" --version
+            [ "$b" = burner-guest ] || "$f" --version
           done
       # what install.sh and the formula install: completions for each shell
       # and a man page per command, none of them for a hidden one
@@ -80,10 +81,12 @@ jobs:
         run: |
           name="burner-$TAG-$ARCH-linux"
           d="pkg/$name"
-          mkdir -p "$d/guest"
-          install -m 0755 "target/$TARGET/release/burner" "target/$TARGET/release/burner-tui" "$d/"
-          cp guest/init "$d/guest/"
-          cp -R install.sh dist images tools README.md LICENSE-MIT LICENSE-APACHE SECURITY.md "$d/"
+          mkdir -p "$d"
+          # burner-guest next to tools/, so an image built from the tarball
+          # gets the same helper the release's images have
+          install -m 0755 "target/$TARGET/release/burner" "target/$TARGET/release/burner-tui" \
+            "target/$TARGET/release/burner-guest" "$d/"
+          cp -R install.sh dist guest images tools README.md LICENSE-MIT LICENSE-APACHE SECURITY.md "$d/"
           chmod -R u=rwX,go=rX "$d"
           tar -C pkg --sort=name --owner=0 --group=0 --numeric-owner \
             --mtime="@$(git log -1 --format=%ct)" -cf - "$name" | gzip -9n > "$name.tar.gz"
@@ -93,32 +96,50 @@ jobs:
           name: burner-${{ matrix.arch }}
           path: burner-*.tar.gz
           if-no-files-found: error
+      # for the image jobs, not published on its own
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guest-helper-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/burner-guest
+          if-no-files-found: error
 
-  # the images, built with tools/build-image on each arch: alpine and debian,
+  # the images, one job per image and arch, built with tools/build-image:
   # what burner setup fetches on linux and on a mac, and for the mac the
-  # kernel install.sh pins
+  # kernel install.sh pins (with alpine on arm). each has the guest helper
+  # the build job made for its arch
   images:
+    needs: build
     strategy:
       fail-fast: true
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: x86_64
-          - runner: ubuntu-24.04-arm
-            arch: aarch64
-    runs-on: ${{ matrix.runner }}
+        arch: [x86_64, aarch64]
+        img: [alpine, debian, debian-systemd]
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     env:
       ARCH: ${{ matrix.arch }}
+      IMG: ${{ matrix.img }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # debian images are built with the mmdebstrap tools/pins names, the
-      # same build on every runner and the ci box
-      - name: mmdebstrap
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: guest-helper-${{ matrix.arch }}
+          path: ${{ runner.temp }}/guest
+      - name: build host
         run: |
           [ "$(uname -m)" = "$ARCH" ]
+          mkdir -p out
+          chmod 0755 "$RUNNER_TEMP/guest/burner-guest"
+          # the runner context isn't allowed in a job's env, so it's set here
+          echo "BURNER_ROOT=$RUNNER_TEMP/burner" >> "$GITHUB_ENV"
+          echo "BURNER_GUEST=$RUNNER_TEMP/guest/burner-guest" >> "$GITHUB_ENV"
+      # the mmdebstrap tools/pins names, debian's own package, checked by
+      # sha256 before apt sees it. ubuntu's is an older release
+      - name: mmdebstrap
+        if: matrix.img != 'alpine'
+        run: |
           . tools/pins
           curl -fsSL --proto =https --retry 3 -o "$RUNNER_TEMP/mmdebstrap.deb" "$MMDEBSTRAP_URL"
           echo "$MMDEBSTRAP_SHA256  $RUNNER_TEMP/mmdebstrap.deb" | sha256sum -c -
@@ -127,11 +148,8 @@ jobs:
           have=$(dpkg-query -W -f '${Version}' mmdebstrap)
           [ "$have" = "$MMDEBSTRAP_VERSION" ] || { echo "mmdebstrap $have, tools/pins says $MMDEBSTRAP_VERSION" >&2; exit 1; }
           mmdebstrap --version
-          mkdir -p out
-          # the runner context isn't allowed in a job's env, so it's set here
-          echo "BURNER_ROOT=$RUNNER_TEMP/burner" >> "$GITHUB_ENV"
       - name: guest kernel
-        if: matrix.arch == 'aarch64'
+        if: matrix.arch == 'aarch64' && matrix.img == 'alpine'
         run: |
           build=$(sed -n 's/^KERNEL_BUILD=//p' install.sh)
           ver=$(sed -n 's/^KERNEL_VERSION=//p' install.sh)
@@ -140,29 +158,28 @@ jobs:
           curl -fsSL --proto =https --retry 3 -o out/vmlinux-aarch64 \
             "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/$build/aarch64/vmlinux-$ver"
           echo "$sha  out/vmlinux-aarch64" | sha256sum -c -
-      - name: alpine image
+      - name: image
         run: |
-          tools/build-image alpine
-          gzip -9n -c "$BURNER_ROOT/images/alpine/rootfs.ext4" > "out/alpine-$ARCH.ext4.gz"
-          # apk installs whatever the mirror has today, so this is the record of
-          # what went into the image: every package and its version, which
-          # build-image writes next to it
-          cp "$BURNER_ROOT/images/alpine/packages" "out/alpine-$ARCH.packages"
-          for p in apk-tools bash; do
-            grep -q "^$p " "out/alpine-$ARCH.packages" || { echo "no $p in the image's package list" >&2; exit 1; }
-          done
-          cat "out/alpine-$ARCH.packages"
-      - name: debian image
-        run: |
-          # fails unless the packages match images/debian/lock-$ARCH
-          tools/build-image debian
-          gzip -9n -c "$BURNER_ROOT/images/debian/rootfs.ext4" > "out/debian-$ARCH.ext4.gz"
-          cp "$BURNER_ROOT/images/debian/packages" "out/debian-$ARCH.packages"
-          cmp "out/debian-$ARCH.packages" "images/debian/lock-$ARCH"
+          # a debian image fails unless every package, version and .deb
+          # sha256 matches images/$IMG/lock-$ARCH
+          tools/build-image "$IMG"
+          gzip -9n -c "$BURNER_ROOT/images/$IMG/rootfs.ext4" > "out/$IMG-$ARCH.ext4.gz"
+          # every package and its version, which build-image writes next to
+          # the image. apk installs whatever the mirror has today, so for
+          # alpine this is the only record of what went in
+          cp "$BURNER_ROOT/images/$IMG/packages" "out/$IMG-$ARCH.packages"
+          if [ "$IMG" = alpine ]; then
+            for p in apk-tools bash; do
+              grep -q "^$p " "out/$IMG-$ARCH.packages" || { echo "no $p in the image's package list" >&2; exit 1; }
+            done
+          else
+            cmp "out/$IMG-$ARCH.packages" "images/$IMG/lock-$ARCH"
+          fi
+          cat "out/$IMG-$ARCH.packages"
           ls -l out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: burner-images-${{ matrix.arch }}
+          name: burner-images-${{ matrix.img }}-${{ matrix.arch }}
           path: out/*
           if-no-files-found: error
 
@@ -185,11 +202,12 @@ jobs:
           # runners ship with brew's auto update off and an older formula list
           brew update --quiet
           brew install libkrun
-          # built against the libkrun the mac kit ran on, or not at all
+          # the libkrun the mac kit was run against. homebrew only has its
+          # newest, so a bump there stops the release until tools/pins follows
           . tools/pins
           have=$(brew list --versions libkrun)
           [ "$have" = "libkrun $LIBKRUN_VERSION" ] || { echo "homebrew has $have, tools/pins says $LIBKRUN_VERSION" >&2; exit 1; }
-          shasum -a 256 "$(brew --prefix)/opt/libkrun/lib/libkrun.dylib"
+          shasum -a 256 "$(brew --prefix)/opt/libkrun/lib/libkrun.1.dylib"
       - run: cargo build --locked --release
       - name: package
         env:
@@ -263,18 +281,29 @@ jobs:
           [ "${#tarballs[@]}" = 3 ] || { echo "expected 3 tarballs, got: ${tarballs[*]}" >&2; exit 1; }
           [ -f "burner-$TAG-aarch64-macos.tar.gz" ] || { echo "no mac build" >&2; exit 1; }
           # a missing image fails the release instead of shipping without it
-          for f in vmlinux-aarch64 {alpine,debian}-{x86_64,aarch64}.{ext4.gz,packages}; do
+          for f in vmlinux-aarch64 {alpine,debian,debian-systemd}-{x86_64,aarch64}.{ext4.gz,packages}; do
             [ -f "$f" ] || { echo "no $f" >&2; exit 1; }
           done
           images=(*.ext4.gz)
-          [ "${#images[@]}" = 4 ] || { echo "expected 4 images, got: ${images[*]}" >&2; exit 1; }
-          sha256sum -- burner-*.tar.gz vmlinux-aarch64 *.ext4.gz *.packages > SHA256SUMS
+          [ "${#images[@]}" = 6 ] || { echo "expected 6 images, got: ${images[*]}" >&2; exit 1; }
+          # systemd and dbus on top of debian, a few M packed. far more is a
+          # package list that pulled in something it shouldn't have
+          for a in x86_64 aarch64; do
+            d=$(stat -c %s "debian-$a.ext4.gz") y=$(stat -c %s "debian-systemd-$a.ext4.gz")
+            echo "$a: debian $d, debian-systemd $y bytes"
+            [ "$y" -le $((d + (16 << 20))) ] || { echo "debian-systemd-$a is over 16M bigger than debian" >&2; exit 1; }
+          done
+          # the guest init the images were built with, which burner setup
+          # --from fetches for an image's protocol
+          cp ../guest/init guest-init
+          sha256sum -- burner-*.tar.gz vmlinux-aarch64 guest-init *.ext4.gz *.packages > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             out/burner-*.tar.gz
             out/vmlinux-aarch64
+            out/guest-init
             out/*.ext4.gz
             out/*.packages
       - name: publish
@@ -285,7 +314,7 @@ jobs:
         run: |
           # the CHANGELOG.md section for this version, empty if there is none
           awk -v h="## ${TAG#v}" '$0 == h { f = 1; next } /^## / { f = 0 } f' CHANGELOG.md > notes.md 2>/dev/null || true
-          gh release create "$TAG" out/burner-*.tar.gz out/vmlinux-aarch64 out/*.ext4.gz \
+          gh release create "$TAG" out/burner-*.tar.gz out/vmlinux-aarch64 out/guest-init out/*.ext4.gz \
             out/*.packages out/SHA256SUMS \
             --verify-tag --title "$TAG" --notes-file notes.md
 
@@ -315,7 +344,7 @@ jobs:
       - name: the crate carries install.sh and the image defaults
         run: |
           cargo package --locked --list -p burnervm > "$RUNNER_TEMP/files"
-          for f in install.sh alpine-defaults.toml debian-defaults.toml; do
+          for f in install.sh alpine-defaults.toml debian-defaults.toml debian-systemd-defaults.toml; do
             grep -qx "$f" "$RUNNER_TEMP/files" || { echo "$f isn't in the burnervm crate" >&2; exit 1; }
           done
           grep -q '^    aarch64)' burner/install.sh

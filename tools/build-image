@@ -288,8 +288,12 @@ echo burner | sudo tee "$r/etc/hostname" >/dev/null
 # what guest/image-setup adds to every image, when this tree has one. it
 # gets the tree it changes, the image's name, what its images/ dir says pid 1
 # is, and BURNER_GUEST from the caller
+# a release tarball has the helper next to tools/, a checkout gets it with
+# BURNER_GUEST=path
+guest=${BURNER_GUEST:-}
+[ -n "$guest" ] || [ ! -f "$src/burner-guest" ] || guest=$src/burner-guest
 if [ -f "$src/guest/image-setup" ]; then
-    sudo env IMG="$name" PID1="$(cat "$img/pid1" 2>/dev/null || :)" BURNER_GUEST="${BURNER_GUEST:-}" \
+    sudo env IMG="$name" PID1="$(cat "$img/pid1" 2>/dev/null || :)" BURNER_GUEST="$guest" \
         sh "$src/guest/image-setup" "$r" || { echo "$name: guest/image-setup failed" >&2; exit 1; }
 fi
 # an image that would boot and then fail in guest init fails here instead
