@@ -1,0 +1,62 @@
+#!/bin/sh
+# what every burner image gets on top of its packages. tools/build-image runs
+# it as root on the build host, never in a VM, with the image's tree as $1,
+# IMG (its name), PID1 (what its images/ dir says pid 1 is, empty for guest
+# init) and BURNER_GUEST (a burner-guest binary for the image's arch, or
+# empty): the burner user and its sudo rule, the helper, and the systemctl
+# stand-in unless pid 1 is systemd
+set -eu
+r=${1:?usage: image-setup ROOTFS}
+img=${IMG:-image}
+here=$(cd "$(dirname "$0")" && pwd)
+die() { echo "image-setup: $img: $*" >&2; exit 1; }
+if [ ! -f "$r/etc/passwd" ] || [ ! -f "$r/etc/group" ]; then
+    die "$r has no /etc/passwd or /etc/group"
+fi
+
+# the burner user for --user, uid and gid 1000, home /home/burner, bash when
+# there is one. its password is locked: sudo needs none (below)
+has() { grep -q "^burner:" "$1"; }
+taken() { awk -F: -v id=1000 '$1 != "burner" && $3 == id { found = 1 } END { exit !found }' "$1"; }
+taken "$r/etc/passwd" && die "uid 1000 is someone else's"
+taken "$r/etc/group" && die "gid 1000 is someone else's"
+sh=/bin/sh
+[ -x "$r/bin/bash" ] && sh=/bin/bash
+has "$r/etc/passwd" || echo "burner:x:1000:1000:burner:/home/burner:$sh" >> "$r/etc/passwd"
+has "$r/etc/group" || echo "burner:x:1000:" >> "$r/etc/group"
+if [ -f "$r/etc/shadow" ] && ! has "$r/etc/shadow"; then
+    echo "burner:!:20000:0:99999:7:::" >> "$r/etc/shadow"
+fi
+install -d -m 0755 -o 1000 -g 1000 "$r/home/burner"
+# passwordless sudo: --user is for installers that won't run as root, not a
+# sandbox inside the sandbox
+install -d -m 0750 "$r/etc/sudoers.d"
+printf 'burner ALL=(ALL) NOPASSWD: ALL\n' > "$r/etc/sudoers.d/burner"
+chmod 0440 "$r/etc/sudoers.d/burner"
+if [ ! -f "$r/etc/sudoers" ]; then
+    echo "image-setup: $img has no sudo, so --user runs can't sudo" >&2
+elif ! grep -Eq '^[@#]includedir /etc/sudoers.d' "$r/etc/sudoers"; then
+    die "its /etc/sudoers doesn't read /etc/sudoers.d"
+fi
+
+# the helper: exec events and the file walk for --report, and --user
+if [ -n "${BURNER_GUEST:-}" ]; then
+    [ -f "$BURNER_GUEST" ] || die "BURNER_GUEST=$BURNER_GUEST isn't a file"
+    install -d -m 0755 "$r/usr/libexec/burner"
+    install -m 0755 "$BURNER_GUEST" "$r/usr/libexec/burner/guest"
+    # a binary for another arch, or one that wants libraries the image
+    # doesn't have, fails here and not in every run
+    chroot "$r" /usr/libexec/burner/guest check >/dev/null \
+        || die "BURNER_GUEST doesn't run in this image (a static build for its arch?)"
+else
+    rm -f "$r/usr/libexec/burner/guest"
+    echo "image-setup: $img is built without the burner-guest helper (BURNER_GUEST=path), so --report can't list its files or processes" >&2
+fi
+
+# the systemctl stand-in, never on an image whose pid 1 is systemd
+if [ -f "$here/stand-in" ] && [ "${PID1:-}" != systemd ]; then
+    install -d -m 0755 "$r/usr/lib/burner" "$r/usr/local/bin" "$r/usr/local/sbin"
+    install -m 0755 "$here/stand-in" "$r/usr/lib/burner/stand-in"
+    ln -sf /usr/lib/burner/stand-in "$r/usr/local/bin/systemctl"
+    ln -sf /usr/lib/burner/stand-in "$r/usr/local/sbin/service"
+fi

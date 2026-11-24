@@ -1,0 +1,15 @@
+[package]
+name = "burner-guest"
+version = "0.3.1"
+description = "burner's helper inside the VM: exec events, the file walk for --report, --user"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# one static binary for the images, libc only. built for x86_64 and aarch64
+# linux (musl, or gnu with crt-static); on other systems it only builds and
+# says so, so the workspace still builds and tests there
+[dependencies]
+libc = "0.2.191"
