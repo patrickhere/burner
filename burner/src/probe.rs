@@ -1050,20 +1050,40 @@ mod linux {
     }
 
     /// w_in counts what reaches the host from any tap but burner's own dns
-    /// and fake mode's port at a gateway address, which burner's input chain
-    /// lets in only at a VM's own gateway and drops everywhere else in the
-    /// subnet before this sees it
-    pub fn table_text(name: &str, subnet: &str, uplink: &str, ts: &[Target]) -> String {
+    /// and fake mode's port at that tap's own gateway (`gws`: each slot's
+    /// tap and gateway), which burner's input chain lets in. the same ports
+    /// at another tap's gateway still count
+    pub fn table_text(
+        name: &str,
+        subnet: &str,
+        uplink: &str,
+        ts: &[Target],
+        gws: &[(String, Ipv4Addr)],
+    ) -> String {
         let fake = crate::net::FAKE_PORT;
+        let (own, skip) = if gws.is_empty() {
+            (String::new(), String::new())
+        } else {
+            let el: Vec<String> = gws.iter().map(|(t, g)| format!("\"{t}\" . {g}")).collect();
+            (
+                format!(
+                    "    set w_gw {{\n        type ifname . ipv4_addr;\n        elements = {{ {} }}\n    }}\n",
+                    el.join(", ")
+                ),
+                format!(
+                    "        iifname . ip daddr @w_gw meta l4proto {{ tcp, udp }} th dport {{ 53, {fake} }} return\n"
+                ),
+            )
+        };
         let mut fwd = String::new();
         for (i, t) in ts.iter().enumerate() {
             let Some(rule) = rule(t) else { continue };
             fwd += &format!("        ip saddr {subnet} {rule} counter comment \"w{i}\"\n");
         }
         format!(
-            "table inet {name} {{\n\
+            "table inet {name} {{\n{own}\
              \x20   chain w_fwd {{\n        type filter hook forward priority filter - 5; policy accept;\n{fwd}    }}\n\
-             \x20   chain w_in {{\n        type filter hook input priority filter + 50; policy accept;\n        iifname \"bn*\" ip daddr {subnet} meta l4proto {{ tcp, udp }} th dport {{ 53, {fake} }} return\n        iifname \"bn*\" counter comment \"in\"\n    }}\n\
+             \x20   chain w_in {{\n        type filter hook input priority filter + 50; policy accept;\n{skip}        iifname \"bn*\" counter comment \"in\"\n    }}\n\
              \x20   chain w_post {{\n        type filter hook postrouting priority filter; policy accept;\n        ip saddr {subnet} oifname != \"{uplink}\" oifname != \"bn*\" counter comment \"post\"\n    }}\n\
              \x20   chain w_v6sent {{\n        type filter hook prerouting priority -451; policy accept;\n        iifname \"bn*\" meta nfproto ipv6 counter comment \"v6sent\"\n    }}\n\
              \x20   chain w_v6past {{\n        type filter hook prerouting priority -449; policy accept;\n        iifname \"bn*\" meta nfproto ipv6 counter comment \"v6past\"\n    }}\n\
@@ -1075,7 +1095,12 @@ mod linux {
         pub fn up(cfg: &Config, ts: &[Target]) -> Result<Witness, String> {
             let name = format!("{PROBE_TABLE}{}", std::process::id());
             let uplink = cfg.uplink().map_err(|e| format!("{e:#}"))?;
-            let text = table_text(&name, &cfg.net.subnet, &uplink, ts);
+            let mut gws = Vec::new();
+            for i in 0..cfg.net_slots().map_err(|e| format!("{e:#}"))? {
+                let s = crate::net::slot(cfg, i).map_err(|e| format!("{e:#}"))?;
+                gws.push((s.tap, s.host));
+            }
+            let text = table_text(&name, &cfg.net.subnet, &uplink, ts, &gws);
             let out = nft(&["-f", "-"], Some(text.as_bytes())).map_err(|e| e.to_string())?;
             if !out.status.success() {
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
@@ -1567,7 +1592,11 @@ mod tests {
     fn witness_table() {
         let (m, cfg) = model(Mode::Web);
         let ts = targets(&m, &cfg, Some(Ipv4Addr::new(192, 168, 1, 1)), &args()).unwrap();
-        let t = linux::table_text("burner_probe_1", "172.29.217.0/24", "eth0", &ts);
+        let gws = [
+            ("bn0".to_string(), Ipv4Addr::new(172, 29, 217, 1)),
+            ("bn1".to_string(), Ipv4Addr::new(172, 29, 217, 5)),
+        ];
+        let t = linux::table_text("burner_probe_1", "172.29.217.0/24", "eth0", &ts, &gws);
         assert!(t.contains("policy accept;"));
         for v in [" drop", " reject", " queue", " jump", " goto", " accept\n"] {
             assert!(!t.contains(v), "{v} in {t}");
@@ -1577,7 +1606,9 @@ mod tests {
         ));
         assert!(!t.contains("198.51"), "names aren't witnessed");
         // burner's own dns and fake port at a gateway aren't a way in
-        assert!(t.contains("iifname \"bn*\" ip daddr 172.29.217.0/24 meta l4proto { tcp, udp } th dport { 53, 29217 } return\n        iifname \"bn*\" counter comment \"in\""));
+        // only at a tap's own gateway: bn0 to bn1's gateway still counts
+        assert!(t.contains("elements = { \"bn0\" . 172.29.217.1, \"bn1\" . 172.29.217.5 }"));
+        assert!(t.contains("iifname . ip daddr @w_gw meta l4proto { tcp, udp } th dport { 53, 29217 } return\n        iifname \"bn*\" counter comment \"in\""));
         let mut c = std::collections::HashMap::new();
         assert_eq!(linux::v6_saw(None), "inconclusive");
         c.insert("v6sent".to_string(), 4u64);
