@@ -21,6 +21,8 @@ pub const RESULT_SIZE: u64 = 256 << 20;
 /// the most a clean tar can be: what the parser writes, headers included
 pub const CLEAN_SIZE: u64 = RESULT_SIZE + (4 << 20);
 pub const LOG_CAP: u64 = 16 << 20;
+/// the most a guest's skipped counts are taken at: 1 TiB
+const SKIPPED_MAX: u64 = 1 << 40;
 /// protocol 2's err.txt: the 64K head and the newest 4 1M chunks
 pub const ERR_CAP: u64 = (4 << 20) + (64 << 10);
 const MEMBERS: u32 = 20_000;
@@ -295,6 +297,10 @@ pub fn accept_meta(out: &str) -> io::Result<Meta> {
     meta.fail = meta.fail.map(word);
     meta.ended = meta.ended.map(word);
     meta.ctl = meta.ctl.map(word);
+    // the guest's counts of what it didn't keep: never more than a VM can
+    // write in its time, so no sum with them can overflow
+    meta.skipped = meta.skipped.min(SKIPPED_MAX);
+    meta.err_skipped = meta.err_skipped.min(SKIPPED_MAX);
     if meta.rc.is_none() && !meta.fatal {
         meta.fatal = true;
         meta.problem
@@ -903,6 +909,8 @@ mod tests {
         let m = accept_meta(r#"{"rc":3,"problem":null,"skipped":0,"fatal":true}"#).unwrap();
         assert_eq!(m.rc, None);
         assert!(accept_meta("not json").is_err());
+        let m = accept_meta(r#"{"rc":0,"problem":null,"skipped":18446744073709551615,"fatal":false,"err_skipped":18446744073709551615}"#).unwrap();
+        assert_eq!((m.skipped, m.err_skipped), (SKIPPED_MAX, SKIPPED_MAX));
     }
 
     fn walk_bytes(bytes: &[u8]) -> io::Result<Meta> {

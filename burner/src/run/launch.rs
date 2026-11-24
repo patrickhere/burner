@@ -896,11 +896,15 @@ fn run_vm(
                 print_rest_err(&meta, &err_log, from, e, &diag, until);
             }
             if !meta.fatal {
-                bytes = Some(fs::metadata(&log).map_or(0, |m| m.len()) + meta.skipped);
+                bytes = Some(
+                    fs::metadata(&log)
+                        .map_or(0, |m| m.len())
+                        .saturating_add(meta.skipped),
+                );
                 skipped = meta.skipped;
                 if err_live.is_some() {
                     let n = fs::metadata(&err_log).map_or(0, |m| m.len());
-                    err_bytes = Some(n + meta.err_skipped);
+                    err_bytes = Some(n.saturating_add(meta.err_skipped));
                     err_skipped = meta.err_skipped;
                 }
             }
@@ -1054,9 +1058,9 @@ fn run_vm(
     let split = err_live.is_some();
     record::set_output(OutputInfo {
         // the totals, both streams
-        bytes: bytes.map(|b| b + err_bytes.unwrap_or(0)),
+        bytes: bytes.map(|b| b.saturating_add(err_bytes.unwrap_or(0))),
         live_bytes: live_bytes + err_live_bytes,
-        skipped_bytes: skipped + err_skipped,
+        skipped_bytes: skipped.saturating_add(err_skipped),
         dropped,
         streams: Some(if split {
             Streams::Split

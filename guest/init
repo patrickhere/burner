@@ -407,7 +407,7 @@ start_result() {
         # without it the stand-in's log would sit on the scratch disk, out of
         # its cap: the run fails instead
         mount -t tmpfs -o size=1m,mode=1777 tmpfs /run/burner 2>/dev/null \
-            || echo "the systemctl stand-in's tmpfs didn't mount" > /result/error
+            || setup_failed="the systemctl stand-in's tmpfs didn't mount"
         # root's calls and the burner user's (--user) go in the one log
         : > /run/burner/services
         chmod 0666 /run/burner/services
@@ -595,6 +595,8 @@ jobend() {
 run_job() {
     if [ -z "$proto" ]; then
         fail proto "this image's guest init speaks protocols $PROTO_MIN to $PROTO and burner wants ${want:-none}, rebuild the image with tools/build-image"
+    elif [ -n "${setup_failed:-}" ]; then
+        fail job "$setup_failed"
     elif ! tar -x -C /job -f /dev/vdc 2>/dev/null || [ ! -f /job/run.sh ]; then
         fail job "job disk unreadable"
     elif [ -f /job/input.tar ] && ! tar -x -C /work -f /job/input.tar 2>/result/untar.err; then

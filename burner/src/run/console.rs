@@ -1391,7 +1391,7 @@ fn rest_of(
         s => {
             let msg = format!(
                 "{what} was {} bytes; the {} bytes after the first 64K are not kept, showing the last {last}",
-                s + size,
+                s.saturating_add(size),
                 s.saturating_sub(LIVE_BYTES)
             );
             json::note_warning(Kind::Output, &msg, false);
