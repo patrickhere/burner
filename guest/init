@@ -83,6 +83,8 @@ run_as() {
 run_shell() {
     trap 'echo p > "$2/how"' USR1 USR2
     trap 'echo r > "$2/how"' TERM
+    # unit mode: systemd stops burner.service for a poweroff or a reboot
+    if [ -n "${UNIT:-}" ]; then trap 'unit_ending > "$2/how"' TERM; fi
     # setsid twice: the second one forks, so the wrapper gets a session of its
     # own with the console as its tty, and this one stays free to take those
     # signals. a shell started with & would ignore ctrl-c for good
@@ -158,9 +160,13 @@ if [ "${1:-}" = runas ]; then
     exit $?
 fi
 
-if [ "${1:-}" != stage2 ]; then
+if [ "${1:-}" != stage2 ] && [ "${1:-}" != unit ]; then
     mount -t proc proc /proc
     mount -t devtmpfs dev /dev 2>/dev/null
+    # what pid 1 is on this image, from the read-only base before the
+    # overlay is up, so nothing a job writes can change it
+    pid1=""
+    [ -f /usr/lib/burner/pid1 ] && read -r pid1 < /usr/lib/burner/pid1
     if ! mount -t ext4 -o noatime /dev/vdb /overlay; then
         echo "burner-init: scratch mount failed" > /dev/console; halt
     fi
@@ -170,6 +176,20 @@ if [ "${1:-}" != stage2 ]; then
     mkdir -p /mnt/rom
     cd /mnt || halt
     pivot_root . rom || { echo "burner-init: pivot failed" > /dev/console; halt; }
+    # systemd mounts and reaps from here on, and starts burner.service,
+    # which runs this as burner-init unit once the boot is through
+    if [ "$pid1" = systemd ] && [ -x /usr/lib/systemd/systemd ]; then
+        # -n: nothing in /run/mount on the overlay
+        mount -n -t proc proc /proc && umount -n -l /rom
+        # a machine id of this boot's own over the image's empty one, from a
+        # tmpfs at /run (systemd keeps it), so systemd doesn't write one
+        # into the overlay
+        mount -n -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run \
+            && tr -d '-' < /proc/sys/kernel/random/uuid > /run/machine-id \
+            && mount -n --bind /run/machine-id /etc/machine-id
+        umount -n /proc
+        exec /usr/lib/systemd/systemd
+    fi
     exec /sbin/burner-init stage2
 fi
 
@@ -250,7 +270,7 @@ shell_mode() {
     sh=/bin/sh; [ -x /bin/bash ] && sh=/bin/bash
     # shellcheck disable=SC1091
     name=$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-linux}")
-    printf '\nburner: fresh %s VM. nothing is kept when you exit.\n\n' "$name"
+    printf '\nburner: fresh %s VM%s. nothing is kept when you exit.\n\n' "$name" "${UNIT:+ with systemd}"
     token=$(sed -n 's/.*burner\.token=\([A-Za-z0-9]*\).*/\1/p' /proc/cmdline)
     # which records follow, so burner reads the end one right
     [ -n "$token" ] && printf 'BURNER-%s-SHELL2;' "$token"
@@ -268,7 +288,7 @@ shell_mode() {
         else
             echo "$sh does not run" > "$st/fail"
         fi
-    elif unshare -m -p -f --mount-proc true 2>/dev/null; then
+    elif [ -z "${UNIT:-}" ] && unshare -m -p -f --mount-proc true 2>/dev/null; then
         unshare -m -p -f --mount-proc /bin/sh /sbin/burner-init shellns "$sh" "$st" "$token" "$user"
         case $? in 129) echo r > "$st/how" ;; 130) echo p > "$st/how" ;; esac
     else
@@ -391,6 +411,7 @@ sid() {
 # rounds, since a stray can fork while this looks, and none after a round
 # that found nothing
 strays() {
+    if [ -n "${UNIT:-}" ]; then unit_strays; return; fi
     sid 1; me=$s
     for _ in 1 2 3; do
         found=""
@@ -460,9 +481,12 @@ run_job() {
         # the job gets a pid namespace of its own where it can, so poweroff -f in
         # it doesn't stop the kernel under burner. / is shared first, so what the
         # job mounts (on /out, say) is still there for init to send back
-        jobns=""
+        # in unit mode a mount namespace only: the job keeps systemd as pid 1
+        jobns="" pidns="-p -f --mount-proc"
+        [ -z "${UNIT:-}" ] || pidns=""
+        # shellcheck disable=SC2086
         if mount --make-rshared / 2>/dev/null \
-            && unshare -m -p -f --propagation shared --mount-proc true 2>/dev/null; then
+            && unshare -m $pidns --propagation shared true 2>/dev/null; then
             jobns=1
         fi
         # protocol 2: only /out is shared with the job's namespace, the one
@@ -486,7 +510,7 @@ run_job() {
                 : > /result/timed_out
                 pg=$(cat /result/jobpid 2>/dev/null)
                 [ -n "$pg" ] || exit 0
-                if [ -n "$jobns" ]; then
+                if [ -n "$jobns" ] && [ -n "$pidns" ]; then
                     jobkill TERM "$pg"; sleep 3; jobkill KILL "$pg"; sleep 1
                 else
                     kill -TERM -"$pg" 2>/dev/null; sleep 3
@@ -502,10 +526,10 @@ run_job() {
             if [ "$proto" = 2 ]; then
                 # fd 4 is init's jobrc, the one way the exit code gets out
                 # shellcheck disable=SC2016
-                { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m -p -f --propagation shared --mount-proc /bin/sh /sbin/burner-init jobns 2 "$1"' sh "$user" < "$stdin" 3>&2 4>/result/jobrc 2>/dev/null; jobend $?; strays; } 2>&1 | capture
+                { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns 2 "$1"' sh "$user" < "$stdin" 3>&2 4>/result/jobrc 2>/dev/null; jobend $?; strays; } 2>&1 | capture
             else
                 # shellcheck disable=SC2016
-                { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m -p -f --propagation shared --mount-proc /bin/sh /sbin/burner-init jobns' < "$stdin" 3>&2 2>/dev/null; jobend $?; strays; } 2>&1 | capture
+                { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns' < "$stdin" 3>&2 2>/dev/null; jobend $?; strays; } 2>&1 | capture
             fi
         else
             # shellcheck disable=SC2016
@@ -520,7 +544,7 @@ run_job() {
 # capture kept, and rc
 end_job() {
     live=$(wc -c < /result/head 2>/dev/null || echo 0)
-    read -r total n < /result/total 2>/dev/null || { total=$live; n=0; }
+    { read -r total n < /result/total; } 2>/dev/null || { total=$live; n=0; }
     last=""
     [ "$live" -gt 0 ] && last=$(tail -c 1 /result/head | od -An -tx1 | tr -d ' \n')
     if [ "$live" -gt 0 ] && [ "$last" != 0a ]; then
@@ -555,6 +579,113 @@ send_result() {
         tar -c -f /dev/vdd result 2>/dev/null || echo "burner-init: result disk write failed" > /dev/console
     fi
 }
+
+# unit mode, on an image whose pid 1 is systemd (images/NAME/pid1): what
+# stage 2 does after its mounts, run from burner.service. the job and the
+# shell keep systemd as pid 1, so they see what a debian box shows. systemd
+# stops this unit for a poweroff or a reboot: TERM, which ends the job and
+# sends back what it has
+
+# what TERM means here: poweroff or reboot, queued (poweroff, systemctl
+# reboot) or forced (-f: systemd-shutdown is pid 1 by now), as p or r for a
+# shell. nothing when it's neither (the job stopped burner.service itself)
+unit_ending() {
+    cmd=$(tr '\0' ' ' < /proc/1/cmdline 2>/dev/null)
+    case $cmd in
+        *systemd-shutdown\ poweroff* | *systemd-shutdown\ halt*) e=poweroff ;;
+        *systemd-shutdown\ reboot* | *systemd-shutdown\ kexec*) e=reboot ;;
+        *)
+            jobs=" $(systemctl list-jobs --no-legend --plain 2>/dev/null | awk '{ printf "%s ", $2 }')"
+            case $jobs in
+                *" poweroff.target "* | *" halt.target "*) e=poweroff ;;
+                *" reboot.target "* | *" kexec.target "*) e=reboot ;;
+                *) e="" ;;
+            esac ;;
+    esac
+    case $e in poweroff) echo p ;; reboot) echo r ;; *) echo l ;; esac
+}
+
+# the strays of unit mode: everything else in burner.service's cgroup
+# outside this init's session, and anything anywhere (moved out of the
+# cgroup, say) that holds the job's output for writing. services the job
+# started are units of their own and keep running until the halt
+unit_strays() {
+    sid $$; me=$s
+    # the job's output is this function's stdout. in a $( ) that's the
+    # substitution's own, so through a copy on fd 9
+    exec 9>&1
+    out=$(readlink /proc/self/fd/9 2>/dev/null)
+    exec 9>&-
+    cg=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+    for _ in 1 2 3; do
+        found=""
+        find "$cg" -name cgroup.procs -exec cat {} + > /run/burner-procs 2>/dev/null
+        while read -r p; do
+            sid "$p" || continue
+            [ "$s" = "$me" ] || { kill -KILL "$p" 2>/dev/null; found=1; }
+        done < /run/burner-procs
+        case $out in pipe:*) ;; *) out="" ;; esac
+        for f in ${out:+/proc/[0-9]*/fd/*}; do
+            [ "$(readlink "$f" 2>/dev/null)" = "$out" ] || continue
+            p=${f#/proc/}; p=${p%%/*}
+            sid "$p" || continue
+            [ "$s" != "$me" ] || continue
+            # the write end: O_WRONLY or O_RDWR, the flags' last octal digit
+            fl=$(sed -n 's/^flags:[[:space:]]*//p' "/proc/$p/fdinfo/${f##*/}" 2>/dev/null)
+            case $fl in *[12]) kill -KILL "$p" 2>/dev/null; found=1 ;; esac
+        done
+        [ -n "$found" ] || break
+    done
+}
+
+# TERM from systemd: the job's whole group goes, and the strays with it, so
+# capture sees the end of its output. the run ends with poweroff or reboot,
+# or with no result when it's neither
+unit_stop() {
+    ending=$(unit_ending)
+    pg=$(cat /result/jobpid 2>/dev/null)
+    [ -n "$pg" ] && kill -KILL -"$pg" 2>/dev/null
+    strays
+}
+
+unit_mode() {
+    exec < /dev/console > /dev/console 2>&1
+    # systemd resets the console when it starts, with no newline after
+    printf '\n'
+    UNIT=1
+    # not pid 1 here: a hangup of the console the shell had would end this
+    # init, as it doesn't pid 1. caught, not ignored, so the shell and the job
+    # get the default back
+    trap : HUP
+    set_dns
+    if grep -q 'burner\.shell=1' /proc/cmdline; then
+        shell_mode
+        return
+    fi
+    start_result
+    ending=""
+    trap unit_stop TERM
+    # the job is OOM-killable as on the other images, this init isn't
+    rm -f /run/burner-ran
+    { echo 0 > /proc/self/oom_score_adj; run_job; : > /run/burner-ran; } &
+    rj=$!
+    # a trap ends wait early: wait again until the run's gone
+    while ! wait "$rj" && kill -0 "$rj" 2>/dev/null; do :; done
+    case $ending in
+        l) halt ;;
+        p | r)
+            # systemd-shutdown (-f) killed capture too: what it kept is the log
+            [ -e /run/burner-ran ] || end_job
+            if [ "$ending" = p ]; then echo poweroff > /result/ended; else echo reboot > /result/ended; fi
+            echo 125 > /result/rc ;;
+    esac
+    send_result
+}
+
+if [ "${1:-}" = unit ]; then
+    unit_mode
+    halt
+fi
 
 mount_stage2
 set_dns

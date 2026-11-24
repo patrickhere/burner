@@ -15,6 +15,9 @@ ExecStart=/usr/sbin/burner-init unit
 StandardInput=null
 StandardOutput=null
 StandardError=null
+# a mount namespace of its own: /result and what guest init mounts for the
+# job stay out of the services' view, and its propagation changes stay here
+PrivateMounts=yes
 # a stop sends TERM to init alone, which ends the job and sends the result
 # before anything else is killed
 KillMode=mixed
