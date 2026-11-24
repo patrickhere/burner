@@ -638,7 +638,7 @@ left=$(sudo sh -c 'ls -d /sys/fs/cgroup/burner/*-i /var/lib/burner/jail/firecrac
 
 # 38 processes from the guest's exec listener: what ran, what was left
 # running and stopped, an argv with a newline escaped
-sudo burner run --img "$IMG" --report --json-fd 2 -- 'ls / > /dev/null; true; sleep 300 & printf "a\nb" | xargs -0 echo > /dev/null' \
+sudo burner run --img "$IMG" --report --json-fd 2 -- 'ls -R /etc /usr > /dev/null; true; sleep 300 & printf "a\nb" | xargs -0 echo > /dev/null' \
   </dev/null > /dev/null 2> "$T/p.err"; rp=$?
 pl=$(tail -n 1 "$T/p.err" | python3 -I -c '
 import json, sys
