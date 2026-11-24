@@ -328,7 +328,7 @@ pub(super) fn exit_of(st: &ExitStatus) -> Option<i32> {
 /// patched as text: a far end that sends a key twice can't have readers that
 /// take the first one see something else than burner did. None when it
 /// isn't a json object
-pub(super) fn forward_json(reply: &str, host: &str) -> Option<String> {
+pub(crate) fn forward_json(reply: &str, host: &str) -> Option<String> {
     let clean: String = reply
         .trim()
         .chars()

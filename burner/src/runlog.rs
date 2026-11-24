@@ -810,7 +810,7 @@ fn read(path: &Path, s: &Source) -> Option<Kept> {
 
 /// a -H copy's head: written by a burner on this machine, maybe a newer
 /// one, so the fields this one knows, cleaned and cut
-fn lenient_head(mut v: Value) -> Option<Head> {
+pub(crate) fn lenient_head(mut v: Value) -> Option<Head> {
     clean(&mut v);
     let o = v.as_object_mut()?;
     let known = [

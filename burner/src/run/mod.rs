@@ -16,7 +16,8 @@ use crate::json::Kind;
 use crate::sys;
 
 mod admin;
-mod console;
+// crate-visible for the fuzz targets: the splitter, markers and halt line
+pub(crate) mod console;
 mod launch;
 mod log;
 mod netwire;

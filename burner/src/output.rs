@@ -245,7 +245,7 @@ pub fn escape_controls(b: &[u8]) -> Vec<u8> {
     escape_for(b, *ASCII.get_or_init(|| !term_utf8()))
 }
 
-fn escape_for(b: &[u8], ascii: bool) -> Vec<u8> {
+pub(crate) fn escape_for(b: &[u8], ascii: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let esc = |out: &mut Vec<u8>, c: u8| out.extend_from_slice(format!("\\x{c:02x}").as_bytes());
     for chunk in b.utf8_chunks() {
@@ -543,7 +543,7 @@ impl TermFilter {
         self.feed_at(input, Instant::now())
     }
 
-    fn feed_at(&mut self, input: &[u8], now: Instant) -> Vec<u8> {
+    pub(crate) fn feed_at(&mut self, input: &[u8], now: Instant) -> Vec<u8> {
         let open = matches!(self.st, FState::Str | FState::StrEsc);
         if open
             && self

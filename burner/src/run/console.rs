@@ -609,7 +609,7 @@ const HALT_HOLD: Duration = Duration::from_millis(30);
 /// anything on a line (a full-screen app's last draw). it goes out as soon as
 /// more comes after it, or by release
 #[derive(Default)]
-struct HaltLine {
+pub(crate) struct HaltLine {
     /// from the line's [ on
     held: Vec<u8>,
     /// what went out last was an ESC, so a [ now starts a CSI
@@ -620,14 +620,14 @@ struct HaltLine {
 }
 
 #[derive(PartialEq, Debug)]
-enum Halt {
+pub(crate) enum Halt {
     No,
     Start,
     Whole,
 }
 
 /// what bytes from a [ on, \r\n included, are of a halt line
-fn halt_match(l: &[u8]) -> Halt {
+pub(crate) fn halt_match(l: &[u8]) -> Halt {
     let Some(rest) = l.strip_prefix(b"[") else {
         return Halt::No;
     };
@@ -658,7 +658,7 @@ fn halt_match(l: &[u8]) -> Halt {
 
 impl HaltLine {
     /// what can go to the screen now
-    fn feed(&mut self, b: &[u8]) -> Vec<u8> {
+    pub(crate) fn feed(&mut self, b: &[u8]) -> Vec<u8> {
         if b.is_empty() {
             return Vec::new();
         }
@@ -700,7 +700,7 @@ impl HaltLine {
     }
 
     /// what's held goes out after all
-    fn release(&mut self) -> Vec<u8> {
+    pub(crate) fn release(&mut self) -> Vec<u8> {
         (self.since, self.whole_since) = (None, None);
         let held = std::mem::take(&mut self.held);
         if !held.is_empty() {
@@ -767,7 +767,7 @@ fn sched_runs(line: &str) -> Option<u64> {
 /// (only the guest knows the token, so it can only hide its own output). a
 /// shorter start goes out after a moment, but is still matched: a record that
 /// comes in with a gap inside it still counts
-struct Markers {
+pub(crate) struct Markers {
     prefix: Vec<u8>,
     held: Vec<u8>,
     /// how many of the held bytes went out already
@@ -866,7 +866,7 @@ fn end_record(proto: Option<u32>, p: &[u8]) -> Record<Ended> {
 }
 
 impl Markers {
-    fn new(token: &str) -> Markers {
+    pub(crate) fn new(token: &str) -> Markers {
         Markers {
             prefix: format!("BURNER-{token}-").into_bytes(),
             held: Vec::new(),
@@ -878,7 +878,7 @@ impl Markers {
     }
 
     /// what can go to the screen now
-    fn feed(&mut self, b: &[u8]) -> Vec<u8> {
+    pub(crate) fn feed(&mut self, b: &[u8]) -> Vec<u8> {
         if self.ended.is_some() {
             return Vec::new();
         }
@@ -957,7 +957,7 @@ impl Markers {
 
     /// how long held bytes wait for the rest of a marker. a short start ("B",
     /// "BURNER-") goes out after 30ms, so typing never lags
-    fn hold(&self) -> Duration {
+    pub(crate) fn hold(&self) -> Duration {
         if self.held.len() >= self.prefix.len() {
             Duration::MAX
         } else {
@@ -1007,7 +1007,7 @@ impl Escape {
         self.feed_at(input, out, Instant::now())
     }
 
-    fn feed_at(&mut self, input: &[u8], out: &mut Vec<u8>, now: Instant) -> bool {
+    pub(crate) fn feed_at(&mut self, input: &[u8], out: &mut Vec<u8>, now: Instant) -> bool {
         if self.paste
             && self
                 .last
