@@ -18,7 +18,7 @@ use serde_json::json;
 use super::admin::VM_DIRS;
 use super::admin::{caller_uid, log_line, remove_tree, teardown};
 use super::console::{Ended, ShellIo, deliver, print_rest, relay, stream, supervise};
-use super::plan::{Input, Plan, RunArgs, image_fix, plan};
+use super::plan::{Input, Plan, RunArgs, flag_checks, image_fix, plan};
 use super::record::{self, Mark, OutputInfo, RunOutcome, ShellEnd, TarInfo, VmInfo};
 use super::{
     Deadline, EXIT_INTERRUPTED, EXIT_SANDBOX, EXIT_TIMEOUT, EXIT_USAGE, Exit, Outcome, exit,
@@ -321,6 +321,8 @@ fn run(cfg: &Config, a: &RunArgs) -> Result<u8> {
     // looks up the public address for net.block_public_ip before plan wants it
     #[cfg(target_os = "macos")]
     let _ = super::admin::reap(cfg);
+    flag_checks(a)?;
+    record::set_planned();
     let p = plan(cfg, a)?;
     record::set_vm(VmInfo {
         img: p.img.clone(),

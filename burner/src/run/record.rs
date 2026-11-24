@@ -362,6 +362,9 @@ struct Rec {
     output: Option<OutputInfo>,
     result_tar: Option<TarInfo>,
     network: Option<crate::netlog::NetLog>,
+    /// past the flag checks: a run that ends without a result from here on
+    /// was refused, and the run log keeps a record of it
+    planned: bool,
 }
 
 static REC: Mutex<Option<Rec>> = Mutex::new(None);
@@ -381,6 +384,11 @@ pub(super) fn set_outcome(o: RunOutcome, rc: Option<i32>, why: Option<(Kind, Str
         }
         r.reason = why.map(|(kind, message)| Problem { kind, message });
     })
+}
+
+/// the flags were fine: what fails from here is the run's own refusal
+pub(super) fn set_planned() {
+    with(|r| r.planned = true)
 }
 
 pub(super) fn set_id(id: &str) {
@@ -447,6 +455,9 @@ pub struct Finished {
     pub result: Option<RunResult>,
     /// why it ended the way it did, errors[0] in the json
     pub reason: Option<Problem>,
+    /// it got past its flags and ended without a result: the image, the
+    /// limits or its input said no. the run log keeps these too
+    pub refused: bool,
 }
 
 /// `start` is when burner started on the run, `failed` the error it ended
@@ -529,6 +540,7 @@ impl Rec {
             rc,
             id: r.id.clone(),
             secs: now.saturating_duration_since(start).as_secs_f64(),
+            refused: r.planned && result.is_none(),
             result,
             reason,
         }

@@ -199,6 +199,11 @@ impl RunArgs {
         self.result.is_some()
     }
 
+    /// --report: what the run did, after it
+    pub fn report(&self) -> bool {
+        self.report
+    }
+
     pub fn status_fd(&self) -> Option<i32> {
         self.status_fd
     }
@@ -749,6 +754,40 @@ fn image_fix_linux(img: &str, installed: bool) -> String {
     } else {
         format!("rebuild it: {build}")
     }
+}
+
+/// what plan checks that needs no config, the image or the limits: a run
+/// that fails these got its flags wrong, and isn't kept in the run log
+pub(super) fn flag_checks(a: &RunArgs) -> Result<()> {
+    if let Some(t) = &a.ttl {
+        parse_ttl(t, u32::MAX)?;
+    }
+    if let Some(w) = &a.wait {
+        parse_wait(w)?;
+    }
+    if let Some(t) = &a.tag
+        && !valid_name(t)
+    {
+        return Err(usage(
+            "--tag must be lowercase letters, digits and dashes, max 32",
+        ));
+    }
+    let cmd = command_string(&a.cmd);
+    if cmd.trim().is_empty() {
+        return Err(usage("no command given (burner run [opts] -- COMMAND)"));
+    }
+    if cmd.len() > CMD_CAP || cmd.contains('\0') {
+        return Err(usage("command too long or contains NUL"));
+    }
+    if a.input != Input::None && sys::is_tty(0) {
+        return Err(usage("--in stdin and --in tar need piped input"));
+    }
+    if a.result.is_some() && sys::is_tty(1) {
+        return Err(usage(
+            "--result tar writes a tar to stdout, redirect it to a file",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn plan(cfg: &Config, a: &RunArgs) -> Result<Plan> {

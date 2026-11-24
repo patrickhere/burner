@@ -152,9 +152,13 @@ on linux the verdict is the kernel's and the reason is burner's explanation of i
 | `img`, `net`, `tag` | from `result.vm`, or as asked when the run never got that far |
 | `owner` | the uid that ran it, the sudo caller on linux |
 | `started_unix`, `secs` | when it started and how long it took, this machine's clock |
-| `exit`, `outcome`, `rc` | what burner exited with, `result.outcome`, and the command's exit code when it exited |
+| `exit`, `outcome`, `rc` | what burner exited with, `result.outcome`, and the command's exit code when it exited. `refused` for a run that was refused, see below |
 | `allowed`, `blocked` | the log's `summary.allowed` and `summary.blocked`, null without a log |
-| `result` | the run's `result` as its `--json` had it, without `network` (that's the top level here). null when a `-H` client decided how it ended. for a `-H` copy it's the far end's word, DEL and C1 controls made `?` |
+| `reason` | only on a refused run: `{"kind","message"}`, its `errors[0]` |
+| `report` | only when true: the run asked for `--report` |
+| `result` | the run's `result` as its `--json` had it, without `network` (that's the top level here). null when a `-H` client decided how it ended, and for a refused run. for a `-H` copy it's the far end's word, DEL and C1 controls made `?` |
+
+a refused run is one that got past its flags and was turned down before it had a result: an unknown image, a size or `--net` past `[limits]`, `--user` on an image from before 0.4, `net.block_public_ip` with no address yet, a `--in` spool that went idle or past 10 min or 512M. its record has outcome `refused`, its `reason` and a null `result`. one refused before it had an id gets an id for the record only, which never named a VM; the run's own `--json` is as it always was, with a null `result`. bad flags, the fd checks, not root, a config that didn't load and a shell without a terminal never got that far, and aren't kept.
 
 `burner log --list --json`, newest first, `--limit` of them (50 by default):
 
