@@ -506,9 +506,12 @@ pub(super) fn image_proto(cfg: &Config, img: &str) -> u32 {
     if crate::config::trusted_file(&path).is_err() {
         return GUEST_PROTO_MIN;
     }
-    // nonblocking, so a fifo there can't hold the run up, and then only a
-    // regular file counts
+    // only a regular file is opened at all, nonblocking, and checked again
+    // on the open fd: nothing put there in between can hold the run up
     use std::os::unix::fs::OpenOptionsExt;
+    if !fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+        return GUEST_PROTO_MIN;
+    }
     let Ok(f) = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
