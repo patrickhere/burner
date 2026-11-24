@@ -36,6 +36,7 @@ pub const TARGETS: &[(&str, Check)] = &[
     ("http_request", http_request),
     ("client_hello", client_hello),
     ("fake_session", fake_session),
+    ("fake_tls", fake_tls),
 ];
 
 /// the parser child's answer on stdout, as the parent reads it: at most 64K
@@ -1006,6 +1007,120 @@ pub fn client_hello(data: &[u8]) {
         port: 443,
         tls,
     });
+}
+
+/// a guest's tls client and a session with the run's CA, the handshake
+/// done between them in memory
+fn shaken() -> (rustls::ClientConnection, crate::fakenet::Session) {
+    use std::sync::Arc;
+    let ca = fuzz_ca();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca.cert().clone()).expect("the CA's cert");
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let name = "h.example".try_into().expect("a name");
+    let mut c = rustls::ClientConnection::new(Arc::new(cfg), name).expect("a client");
+    let t0 = Instant::now();
+    let (mut s, _) =
+        crate::fakenet::Session::with_ca(1, Ipv4Addr::new(203, 0, 113, 9), 443, t0, Some(ca));
+    while c.is_handshaking() {
+        let mut up = Vec::new();
+        while c.wants_write() {
+            c.write_tls(&mut up).expect("client records");
+        }
+        let st = s.input(&up, t0);
+        let mut rd = &st.out[..];
+        while !rd.is_empty() && c.read_tls(&mut rd).is_ok_and(|n| n > 0) {}
+        c.process_new_packets().expect("the handshake");
+    }
+    (c, s)
+}
+
+/// http inside tls ended with the run's CA, after a real handshake: the
+/// records cut anywhere, the same requests and raw bytes as the plain
+/// reader gets from the same bytes. the first byte, if odd, also flips a
+/// byte of the records somewhere (where, its other bits say): then
+/// whatever comes out still reads back, and it's never more than the
+/// clean records give
+pub fn fake_tls(data: &[u8]) {
+    use std::io::Write;
+    let Some((&flip, data)) = data.split_first() else {
+        return;
+    };
+    let (pieces, body) = cuts(data);
+    // what the plain reader makes of the same bytes, the guest then closing
+    let mut h = crate::fakenet::http::Http::default();
+    let mut want = h.feed(body);
+    let end = h.end();
+    want.done.extend(end.done);
+    want.raw.extend(end.raw);
+    let (mut c, mut s) = shaken();
+    c.writer().write_all(body).expect("plaintext in");
+    let mut ct = Vec::new();
+    while c.wants_write() {
+        c.write_tls(&mut ct).expect("records");
+    }
+    if flip & 1 == 1 && !ct.is_empty() {
+        let at = (usize::from(flip >> 1) * ct.len() / 128).min(ct.len() - 1);
+        ct[at] ^= 0x40;
+    }
+    // the records cut at the same fractions as the plaintext's pieces
+    let mut cut_at: Vec<usize> = Vec::new();
+    let mut n = 0;
+    for p in &pieces {
+        n += p.len();
+        cut_at.push(n * ct.len() / body.len().max(1));
+    }
+    let t0 = Instant::now();
+    let mut lines = Vec::new();
+    let mut from = 0;
+    for &to in &cut_at {
+        let to = to.clamp(from, ct.len());
+        let st = s.input(&ct[from..to], t0);
+        lines.extend(st.lines);
+        from = to;
+        if s.closed() {
+            break;
+        }
+    }
+    if !s.closed() && from < ct.len() {
+        lines.extend(s.input(&ct[from..], t0).lines);
+    }
+    lines.extend(s.done(t0));
+    let reqs: Vec<netlog::Request> = lines
+        .iter()
+        .filter_map(|l| match l {
+            netlog::Line::Http { req, .. } => Some(req.clone()),
+            _ => None,
+        })
+        .collect();
+    let firsts: Vec<String> = lines
+        .iter()
+        .filter_map(|l| match l {
+            netlog::Line::First { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .collect();
+    let want_reqs: Vec<netlog::Request> = want.done.into_iter().map(|d| d.0).collect();
+    if flip & 1 == 0 {
+        assert_eq!(reqs, want_reqs, "the requests inside tls");
+        let want_raw: Vec<String> = (!want.raw.is_empty())
+            .then(|| crate::guesttext::escape(&want.raw[..want.raw.len().min(512)]))
+            .into_iter()
+            .collect();
+        assert_eq!(firsts, want_raw, "the raw bytes inside tls");
+    } else {
+        assert!(
+            reqs.len() <= want_reqs.len().max(1),
+            "more requests than were sent"
+        );
+    }
+    lines.into_iter().for_each(fits_and_reads_back);
 }
 
 /// one CA for every fake_session input: making one is the slow part

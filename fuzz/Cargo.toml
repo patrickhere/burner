@@ -146,6 +146,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "fake_tls"
+path = "fuzz_targets/fake_tls.rs"
+test = false
+doc = false
+bench = false
+
 # the guest side's and the report's go under this one, each calling
 # burnervm::fuzzcheck::guest
 
