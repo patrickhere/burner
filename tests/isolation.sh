@@ -576,6 +576,18 @@ else
     echo "SKIP  an image from before 0.4  (no $OLD on this box)"
 fi
 
+# 34 the systemctl stand-in: it says yes and keeps a pretend state, so the
+# check after enable --now agrees, and a run it answered says so at the end
+# with a services warning, without --report too
+sudo burner run --img "$IMG" --json-fd 2 -- 'systemctl enable --now foo && systemctl is-active foo; systemctl is-enabled bar; echo "rc=$?"; [ -d /run/systemd/system ] && echo sd' \
+  </dev/null > "$T/st.out" 2> "$T/st.err"; rs=$?
+w=$(tail -n 1 "$T/st.err" | python3 -I -c 'import json, sys; print(" ".join(x["message"] for x in json.load(sys.stdin)["warnings"] if x["kind"] == "services"))' 2>/dev/null)
+[ "$rs" = 0 ] && [ "$(tr '\n' ' ' < "$T/st.out")" = "active disabled rc=1 sd " ] \
+  && grep -qx 'burner: the systemctl stand-in got 3 calls and started nothing: enable --now foo, is-active foo, +1 more (--report lists them)' "$T/st.err" \
+  && [ "$w" = "the systemctl stand-in got 3 calls and started nothing" ] \
+  && ok "the systemctl stand-in: enable --now, is-active says active, the end line and the warning" \
+  || bad "the systemctl stand-in" "rc=$rs out=$(tr '\n' ' ' < "$T/st.out") w=$w err=$(grep stand-in "$T/st.err")"
+
 # 35 --user: the job runs as the image's burner user, with passwordless sudo,
 # its home as HOME, and /work and /out its own before it starts
 sudo burner run --img "$IMG" --user --result tar --json-fd 2 -- \

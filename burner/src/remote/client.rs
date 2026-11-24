@@ -1087,11 +1087,13 @@ impl Spool {
         // the far end's err.txt is never in a clean tar asked for with
         // remote protocol 1, so its stderr log only ever stays empty here
         let err = self.dir.join("err.bin");
+        let report = self.dir.join("report.bin");
         let sinks = crate::result::Sinks {
             log,
             err: &err,
             tar: Some(clean),
             tar_err: false,
+            report: &report,
         };
         let meta = crate::result::recheck(f, &sinks, &self.dir, false);
         if meta.fatal {

@@ -67,6 +67,17 @@ fn dns_word(cfg: &Config) -> String {
     format!(" burner.dns={}", dns.join(","))
 }
 
+/// the guest's records the parser left on fd 6, read back as hostile. None
+/// when they don't read: not seen, never an empty list
+fn read_report(path: &Path) -> Option<super::report::GuestReport> {
+    let f = File::open(path).ok()?;
+    let mut b = Vec::new();
+    f.take(super::report::REPORT_CAP + 1)
+        .read_to_end(&mut b)
+        .ok()?;
+    super::report::reread(&b)
+}
+
 /// err.txt goes in the clean tar: always here, and over -H only for a
 /// client that speaks remote protocol 2 (an older one's check refuses it)
 fn tar_err_ok(a: &RunArgs) -> bool {
@@ -701,14 +712,17 @@ fn run_vm(
             super::netwire::stop();
             let log = run_dir.join("log.bin");
             let err_log = run_dir.join("err.bin");
+            let rep_path = run_dir.join("report.bin");
             let tar_path = run_dir.join("result.tar");
             let sinks = result::Sinks {
                 log: &log,
                 err: &err_log,
                 tar: a.result.map(|_| tar_path.as_path()),
                 tar_err: p.split() && tar_err_ok(a),
+                report: &rep_path,
             };
             let meta = result::parse(raw_fd, &sinks, &cfg.paths.state);
+            let guest = (!meta.fatal).then(|| read_report(&rep_path)).flatten();
             let fc_tail = if meta.rc.is_none() {
                 tail_of(&vmm_log, 1500)
             } else {
@@ -742,6 +756,12 @@ fn run_vm(
             }
             if let Some(pr) = &meta.problem {
                 diag.put(format!("burner: {pr}\n").as_bytes(), None);
+            }
+            // a stand-in that said yes is never silent about it
+            if let Some((line, warning)) = guest.as_ref().and_then(super::report::stand_in_line) {
+                json::note_warning(Kind::Services, warning, false);
+                let line = escape_controls(format!("burner: {line}\n").as_bytes());
+                diag.put(&line, None);
             }
             if !fc_tail.iter().all(u8::is_ascii_whitespace) {
                 diag.put(format!("burner: {VMM}: ").as_bytes(), None);

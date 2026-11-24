@@ -52,6 +52,10 @@ pub enum Kind {
     Shell,
     Unverified,
     NoNet,
+    /// the systemctl stand-in was called: it said yes and started nothing
+    Services,
+    /// --report couldn't see something it was asked for
+    Report,
     // reserved for -H, not written yet
     Unreachable,
     RemoteError,

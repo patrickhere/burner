@@ -322,6 +322,14 @@ start_result() {
     mount -t tmpfs -o "size=$rsize,mode=0700" tmpfs /result || { echo "burner-init: /result tmpfs failed" > /dev/console; halt; }
     C=/result/chunks; mkdir -p "$C"
     echo "${proto:-$PROTO}" > /result/proto
+    if [ "$proto" = 2 ]; then
+        # the systemctl stand-in's state and its log of every call, in 1M of
+        # ram that's not on the scratch disk. /run/systemd/system says
+        # systemd runs, so debian's package scripts call systemctl (the
+        # stand-in) instead of skipping the start
+        mkdir -p /run/burner /run/systemd/system
+        mount -t tmpfs -o size=1m,mode=1777 tmpfs /run/burner 2>/dev/null
+    fi
 
     # raw console: no \n -> \r\n, so the live bytes match the log exactly
     stty -opost 2>/dev/null
@@ -534,6 +542,8 @@ run_job() {
                 && mount --bind /out /out 2>/dev/null && mount --make-shared /out 2>/dev/null; } \
                 || echo shared > /result/ctl
         fi
+        # when the job starts, by the clock the stand-in's lines use
+        [ "$proto" = 2 ] && cut -d ' ' -f 1 /proc/uptime > /result/t0 2>/dev/null
         echo "BURNER-$token-BEGIN"
         # the serial console is slow (nested virt), so only the first 64K goes out live.
         # the log goes back on the result disk and the host prints the rest
@@ -584,6 +594,11 @@ run_job() {
             { setsid /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; exec /bin/sh /job/run.sh' sh "$user" < "$stdin"; echo $? > /result/rc; strays; } 2>&1 | capture
         fi
         [ -n "${watchdog:-}" ] && kill "$watchdog" 2>/dev/null
+        # what the job asked the stand-in for, the first 256K of it
+        if [ "$proto" = 2 ] && [ -s /run/burner/services ]; then
+            head -c 262144 /run/burner/services > /result/services
+            [ "$(wc -c < /run/burner/services)" -gt 262144 ] && : > /result/services_cut
+        fi
         # every stderr frame is out before the end marker
         [ -n "${err_pid:-}" ] && wait "$err_pid"
         live=$(wc -c < /result/head 2>/dev/null || echo 0)

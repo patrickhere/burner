@@ -68,4 +68,14 @@ if [ -f "$here/stand-in" ] && [ "${PID1:-}" != systemd ]; then
     install -m 0755 "$here/stand-in" "$r/usr/lib/burner/stand-in"
     ln -sf /usr/lib/burner/stand-in "$r/usr/local/bin/systemctl"
     ln -sf /usr/lib/burner/stand-in "$r/usr/local/sbin/service"
+    # apt runs package scripts with PATH /usr/sbin:/usr/bin:/sbin:/bin, so on
+    # debian the stand-in is /usr/bin/systemctl too, under a dpkg diversion:
+    # a package that ships the real one (systemd, pulled in by cron and
+    # others) puts it at systemctl.real and leaves the stand-in
+    if [ -x "$r/usr/bin/dpkg-divert" ]; then
+        chroot "$r" dpkg-divert --quiet --local --rename \
+            --divert /usr/bin/systemctl.real --add /usr/bin/systemctl \
+            || die "dpkg-divert /usr/bin/systemctl failed"
+        ln -sf /usr/lib/burner/stand-in "$r/usr/bin/systemctl"
+    fi
 fi

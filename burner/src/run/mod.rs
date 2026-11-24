@@ -23,6 +23,7 @@ mod log;
 mod netwire;
 mod plan;
 pub mod record;
+pub(crate) mod report;
 
 #[cfg(target_os = "linux")]
 pub use admin::reaper_age;

@@ -111,6 +111,8 @@ pub struct Sinks<'a> {
     pub err: &'a Path,
     pub tar: Option<&'a Path>,
     pub tar_err: bool,
+    /// the guest's records for the report (run/report.rs), one json line
+    pub report: &'a Path,
 }
 
 /// parent side: parse the already-open result disk in a limited child, write the
@@ -170,6 +172,7 @@ fn parse_inner(raw: File, sinks: &Sinks, state: &Path, layout: Layout) -> io::Re
     };
     let logf = new().open(log)?;
     let errf = new().open(sinks.err)?;
+    let repf = new().open(sinks.report)?;
     let tarf = match tar_out {
         Some(p) => new().open(p)?,
         None => OpenOptions::new().write(true).open("/dev/null")?,
@@ -178,7 +181,9 @@ fn parse_inner(raw: File, sinks: &Sinks, state: &Path, layout: Layout) -> io::Re
     let log_fd = sys::dup_above(logf.as_raw_fd(), 10)?;
     let tar_fd = sys::dup_above(tarf.as_raw_fd(), 10)?;
     let err_fd = sys::dup_above(errf.as_raw_fd(), 10)?;
+    let rep_fd = sys::dup_above(repf.as_raw_fd(), 10)?;
     let (l, t, e) = (log_fd.as_raw_fd(), tar_fd.as_raw_fd(), err_fd.as_raw_fd());
+    let r = rep_fd.as_raw_fd();
     // the running binary itself, not its path: an upgrade while VMs run replaces
     // the file, and the old path would then point at nothing
     let mut cmd = Command::new(sys::self_exe());
@@ -210,8 +215,9 @@ fn parse_inner(raw: File, sinks: &Sinks, state: &Path, layout: Layout) -> io::Re
             sys::dup_to(l, 3)?;
             sys::dup_to(t, 4)?;
             sys::dup_to(e, 5)?;
+            sys::dup_to(r, 6)?;
             #[cfg(target_os = "macos")]
-            sys::close_strays(&fds, &[3, 4, 5]);
+            sys::close_strays(&fds, &[3, 4, 5, 6]);
             sys::limit_child(MEM_LIMIT)?;
             sys::limit_child(&[
                 (libc::RLIMIT_CPU, 30),
@@ -223,7 +229,7 @@ fn parse_inner(raw: File, sinks: &Sinks, state: &Path, layout: Layout) -> io::Re
         });
     }
     let mut child = cmd.spawn()?;
-    drop((logf, tarf, errf, log_fd, tar_fd, err_fd));
+    drop((logf, tarf, errf, repf, log_fd, tar_fd, err_fd, rep_fd));
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
@@ -278,7 +284,7 @@ pub fn accept_meta(out: &str) -> io::Result<Meta> {
 }
 
 /// child side: fd 0 the raw tar, fd 3 the log, fd 4 the clean tar, fd 5
-/// stderr's log. refuses to run as root or with anything else wired to those
+/// stderr's log, fd 6 the report's records. refuses to run as root or with anything else wired to those
 /// fds. `mode` is 0 (no tar out), 1 (a guest's disk), 1e (and err.txt in the
 /// tar), 2 (a clean tar from burner -H's far end) or 2e (one that may have
 /// err.txt)
@@ -307,11 +313,12 @@ pub fn child_main(mode: &str) -> ExitCode {
         (k == libc::S_IFREG || k == libc::S_IFCHR).then_some((k, st.st_size as u64))
     };
     let (src_kind, tar_kind) = (kind(0), kind(4));
-    let src_len = match (src_kind, kind(3), tar_kind, kind(5)) {
+    let src_len = match (src_kind, kind(3), tar_kind, kind(5), kind(6)) {
         (
             Some((libc::S_IFREG, len)),
             Some((libc::S_IFREG, _)),
             Some(_),
+            Some((libc::S_IFREG, _)),
             Some((libc::S_IFREG, _)),
         ) => len,
         _ => {
@@ -331,12 +338,13 @@ pub fn child_main(mode: &str) -> ExitCode {
         return ExitCode::from(2);
     }
     // SAFETY: checked above that these are open files we were handed
-    let (src, logf, tarf, errf) = unsafe {
+    let (src, logf, tarf, errf, repf) = unsafe {
         (
             File::from_raw_fd(0),
             File::from_raw_fd(3),
             OwnedFd::from_raw_fd(4),
             File::from_raw_fd(5),
+            File::from_raw_fd(6),
         )
     };
     let tarf = File::from(tarf);
@@ -354,11 +362,17 @@ pub fn child_main(mode: &str) -> ExitCode {
         err: errf,
         tar_err,
     };
+    let mut guest = Guest::default();
     if let Err(e) = prescan(&mut src, src_len)
-        .and_then(|()| walk_layout(src, logs, out.as_mut(), &mut meta, layout))
+        .and_then(|()| walk_guest(src, logs, out.as_mut(), &mut meta, layout, &mut guest))
     {
         meta.problem = Some(e.to_string());
         meta.fatal = true;
+    }
+    let report = guest.report();
+    if !report.is_empty() {
+        let mut repf = repf;
+        let _ = serde_json::to_writer(&mut repf, &report);
     }
     if let Some(b) = out
         && b.into_inner().is_err()
@@ -489,12 +503,44 @@ fn from_clean(name: &str, dir: bool, v2: bool) -> Option<String> {
     }
 }
 
+/// what the walk keeps of guest init's records for the report
+#[derive(Default)]
+struct Guest {
+    services: Option<Vec<u8>>,
+    services_cut: bool,
+    t0: Option<f64>,
+}
+
+impl Guest {
+    fn report(&self) -> crate::run::report::GuestReport {
+        use crate::run::report;
+        match &self.services {
+            Some(s) => report::services(s, self.t0, self.services_cut),
+            None => report::GuestReport {
+                services_cut: self.services_cut,
+                ..Default::default()
+            },
+        }
+    }
+}
+
 pub fn walk_layout<W: Write>(
+    src: impl Read,
+    logs: Logs<impl Write, impl Write>,
+    out: Option<&mut tar::Builder<W>>,
+    meta: &mut Meta,
+    layout: Layout,
+) -> io::Result<()> {
+    walk_guest(src, logs, out, meta, layout, &mut Guest::default())
+}
+
+fn walk_guest<W: Write>(
     src: impl Read,
     logs: Logs<impl Write, impl Write>,
     mut out: Option<&mut tar::Builder<W>>,
     meta: &mut Meta,
     layout: Layout,
+    guest: &mut Guest,
 ) -> io::Result<()> {
     let Logs {
         log: mut logf,
@@ -574,6 +620,23 @@ pub fn walk_layout<W: Write>(
             }
             "result/err_skipped" if size <= 20 => {
                 meta.err_skipped = read_small(&mut e)?.trim().parse().unwrap_or(0)
+            }
+            // the report's records: only a guest's disk has them
+            "result/t0" if size <= 32 && layout == Layout::Guest => {
+                guest.t0 = crate::run::report::t0_of(&read_small(&mut e)?)
+            }
+            "result/services_cut" if layout == Layout::Guest => guest.services_cut = true,
+            "result/services" if layout == Layout::Guest => {
+                let cap = crate::run::report::SERVICES_CAP;
+                let mut buf = Vec::new();
+                Exact {
+                    inner: &mut e,
+                    left: size,
+                }
+                .take(cap)
+                .read_to_end(&mut buf)?;
+                guest.services_cut |= size > cap;
+                guest.services = Some(buf);
             }
             "result/err.txt" => {
                 erred = erred

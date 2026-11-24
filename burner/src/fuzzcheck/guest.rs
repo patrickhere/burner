@@ -8,6 +8,7 @@ use crate::run::console::Splitter;
 pub const TARGETS: &[(&str, Check)] = &[
     ("guest_text", guest_text),
     ("console_frames", console_frames),
+    ("guest_report", guest_report),
 ];
 
 /// guest bytes as burner shows them: whatever comes in, what goes out passes
@@ -44,4 +45,15 @@ pub fn console_frames(data: &[u8]) {
     let whole = run(console.len());
     assert_eq!(run(usize::from(cut) + 1), whole);
     assert!(whole.0.len() + whole.1.len() <= console.len());
+}
+
+/// guest init's records for the report (the stand-in's calls): whatever comes
+/// in, what the child writes the parent takes back, and every string in it is
+/// escaped and within its cap
+pub fn guest_report(data: &[u8]) {
+    use crate::run::report;
+    let r = report::services(data, Some(1.0), false);
+    let b = serde_json::to_vec(&r).unwrap();
+    assert_eq!(report::reread(&b).as_ref(), Some(&r));
+    assert!(r.services.len() <= report::SERVICE_ROWS);
 }
