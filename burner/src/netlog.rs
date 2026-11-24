@@ -326,6 +326,9 @@ pub enum Line {
     /// macOS, when macnet exits: blocked attempts it decided, and those past
     /// its itemization limit
     Counts { blocked: u64, not_itemized: u64 },
+    /// linux: the gateway's last line, after everything still queued at the
+    /// end was read and said. a log without it isn't whole
+    End,
     /// --net fake: burner took a connection to dst:port (its destination
     /// before the redirect)
     Caught {
@@ -496,6 +499,8 @@ pub struct Collector {
     /// apart from lost, which the reader's watchdog reads: nothing the
     /// gateway writes may move that
     pub gateway_lost: u64,
+    /// the gateway's end line came: it said everything it had
+    pub gateway_end: bool,
     /// --net fake: caught connections, and the row each landed in
     caught: HashMap<(u16, Ipv4Addr, u16), Option<usize>>,
     seq: Option<u32>,
@@ -532,6 +537,7 @@ impl Collector {
             saw_counts: false,
             caught: HashMap::new(),
             gateway_lost: 0,
+            gateway_end: false,
             seq: None,
             summary: Summary::default(),
         }
@@ -562,6 +568,7 @@ impl Collector {
             _ => false,
         };
         match accept_line(raw) {
+            Some(Line::End) => self.gateway_end = true,
             Some(l) if ok(self, &l) => self.line(l, now),
             // nothing else counts what the gateway served: a line of it
             // that can't be taken is a record lost
@@ -730,6 +737,8 @@ impl Collector {
                     self.rows[i].first_bytes.get_or_insert(bytes);
                 }
             }
+            // only the gateway's own end counts (take_gateway)
+            Line::End => {}
             Line::Counts { not_itemized, .. } => {
                 self.saw_counts = true;
                 self.unlisted(not_itemized)

@@ -268,19 +268,21 @@ fn last_words(
     // what's queued on each stream and each caught connection
     for s in streams.iter_mut() {
         while more(&mut reads) {
-            let Got::Bytes(len) = recv(s.fd, buf, None) else {
+            // no more than fits, each whole message taken out as it comes
+            let room = STREAM_BUF.saturating_sub(s.inb.len()).min(buf.len());
+            let Got::Bytes(len) = recv(s.fd, &mut buf[..room.max(1)], None) else {
                 break;
             };
             reads += 1;
             s.inb.extend_from_slice(&buf[..len]);
-        }
-        while s.inb.len() >= 2 {
-            let want = usize::from(u16::from_be_bytes([s.inb[0], s.inb[1]]));
-            if s.inb.len() < 2 + want {
-                break;
+            while s.inb.len() >= 2 {
+                let want = usize::from(u16::from_be_bytes([s.inb[0], s.inb[1]]));
+                if s.inb.len() < 2 + want {
+                    break;
+                }
+                let msg: Vec<u8> = s.inb.drain(..2 + want).skip(2).collect();
+                lines.extend(r.guest_query(s.from, &msg, now).1);
             }
-            let msg: Vec<u8> = s.inb.drain(..2 + want).skip(2).collect();
-            lines.extend(r.guest_query(s.from, &msg, now).1);
         }
     }
     for c in caught.iter_mut() {
@@ -298,6 +300,9 @@ fn last_words(
     }
     if reads >= LAST_READS {
         lines.push(Line::Lost { n: 1 });
+    } else {
+        // all of it: the log can be whole
+        lines.push(Line::End);
     }
     lines
 }
@@ -685,16 +690,18 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
                 continue;
             }
             if !s.eof && rev & (libc::POLLIN | libc::POLLHUP) != 0 {
-                match recv(s.fd, &mut buf, None) {
-                    Got::Bytes(len) if s.inb.len() + len <= STREAM_BUF => {
-                        s.inb.extend_from_slice(&buf[..len]);
-                        s.last = now;
-                    }
-                    Got::Again => {}
-                    Got::End => s.eof = true,
-                    Got::Bytes(_) => {
-                        gone.push(j);
-                        continue;
+                // never more than fits: a whole message always does, and
+                // what's read is taken apart below, so the rest comes next
+                // round
+                let room = STREAM_BUF.saturating_sub(s.inb.len()).min(buf.len());
+                if room > 0 {
+                    match recv(s.fd, &mut buf[..room], None) {
+                        Got::Bytes(len) => {
+                            s.inb.extend_from_slice(&buf[..len]);
+                            s.last = now;
+                        }
+                        Got::Again => {}
+                        Got::End => s.eof = true,
                     }
                 }
             }
@@ -959,7 +966,10 @@ mod tests {
                         |l| matches!(l, Line::Http { req, .. } if req.path == "/queued" && req.cut),
                     );
                     let dns = lines.iter().any(|l| matches!(l, Line::Dns { dns, .. } if dns.name.as_deref() == Some("queued.example")));
-                    let bytes = matches!(lines.last(), Some(Line::Bytes { .. }));
+                    let bytes = matches!(
+                        &lines[lines.len().saturating_sub(2)..],
+                        [Line::Bytes { .. }, Line::End]
+                    );
                     Some(http && dns && bytes)
                 })();
                 libc::_exit(if ok == Some(true) { 0 } else { 5 });

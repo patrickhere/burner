@@ -1288,6 +1288,10 @@ pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
         Platform::Linux => "linux",
         Platform::Mac => "macos",
     };
+    // linux: the gateway's end line says it read and said everything
+    // still queued when the run ended. without it (killed, or past its
+    // second) some of that may never have come
+    let gw_unsaid = l.gw.is_some() && !c.gateway_end;
     let mut log = c.finish(
         &l.id,
         l.mode.name(),
@@ -1297,6 +1301,9 @@ pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
         Instant::now(),
         check,
     );
+    if gw_unsaid {
+        log.complete = false;
+    }
     log.dns = l.dns_use.take();
     log.fake = l.fake_use.take();
     Some(log)
