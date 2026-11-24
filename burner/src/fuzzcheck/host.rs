@@ -1008,13 +1008,56 @@ pub fn client_hello(data: &[u8]) {
     });
 }
 
-/// a whole caught connection, in pieces: the same answer and lines however
-/// it's cut, it never answers before the guest sent something, and every
-/// line reads back
+/// one CA for every fake_session input: making one is the slow part
+fn fuzz_ca() -> std::sync::Arc<crate::fakenet::ca::Ca> {
+    static CA: std::sync::OnceLock<std::sync::Arc<crate::fakenet::ca::Ca>> =
+        std::sync::OnceLock::new();
+    CA.get_or_init(|| {
+        let m = crate::fakenet::ca::make("burner-0123456789ab", 600).expect("a CA");
+        std::sync::Arc::new(crate::fakenet::ca::Ca::from_secret(&m.secret).expect("its secret"))
+    })
+    .clone()
+}
+
+/// a whole caught connection, in pieces, with fake=sni and with the run's
+/// CA: the same lines however it's cut (and with sni, the same answer: the
+/// CA's handshake has randomness of its own), it never answers before the
+/// guest sent something, and every line reads back
 pub fn fake_session(data: &[u8]) {
     use crate::fakenet::Session;
     let (pieces, body) = cuts(data);
     let t0 = Instant::now();
+    let with_ca = |parts: &[&[u8]]| {
+        let (mut s, caught) = Session::with_ca(
+            40000,
+            Ipv4Addr::new(172, 29, 217, 1),
+            443,
+            t0,
+            Some(fuzz_ca()),
+        );
+        let (mut out, mut lines) = (Vec::new(), vec![caught]);
+        for p in parts {
+            let st = s.input(p, t0);
+            out.extend(st.out);
+            lines.extend(st.lines);
+            if st.close {
+                break;
+            }
+        }
+        lines.extend(
+            s.done(t0)
+                .into_iter()
+                .filter(|l| !matches!(l, netlog::Line::Bytes { .. })),
+        );
+        (out, lines)
+    };
+    let (out, lines) = with_ca(&[body]);
+    assert_eq!(lines, with_ca(&pieces).1, "cut differently, with the CA");
+    assert!(
+        !body.is_empty() || out.is_empty(),
+        "burner spoke first, with the CA"
+    );
+    lines.into_iter().for_each(fits_and_reads_back);
     let run = |parts: &[&[u8]]| {
         let (mut s, caught) = Session::new(40000, Ipv4Addr::new(172, 29, 217, 1), 443, t0);
         let (mut out, mut lines) = (Vec::new(), vec![caught]);

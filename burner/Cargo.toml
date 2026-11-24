@@ -31,6 +31,15 @@ signal-hook = "0.4.6"
 tar = "0.4.46"
 toml = "1.2.1"
 
+# --net fake's per-run CA (stream-x.md 2.7): the CA and each name's leaf made
+# with rcgen, the guest's tls ended by rustls, both on ring. no aws-lc-rs, no
+# x509-parser, no rustls defaults. the floors keep a lock regen off versions
+# with advisories (rustls < 0.23.46, ring < 0.17.12)
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }
+ring = "0.17.12"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+zeroize = "1.9.2"
+
 # the per-VM network process on macOS (burner macnet): a tcp/ip stack for the
 # guest's side, and nonblocking connects for the host's. smoltcp 0.13 and up need
 # rust 1.91, 0.12 is the newest that builds on rust-version
