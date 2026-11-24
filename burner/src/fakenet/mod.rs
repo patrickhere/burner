@@ -216,6 +216,30 @@ impl Session {
         st
     }
 
+    /// one turn of a driver's loop: what was read this turn (maybe
+    /// nothing), whether the guest has closed its side with all of it read,
+    /// then the clock. what came is always taken before a deadline is
+    /// looked at, so bytes that arrive as one runs out still count
+    pub fn turn(&mut self, got: &[u8], ended: bool, now: Instant) -> Step {
+        let mut st = Step::default();
+        let add = |st: &mut Step, more: Step| {
+            st.out.extend(more.out);
+            st.lines.extend(more.lines);
+            st.close |= more.close;
+        };
+        if !got.is_empty() {
+            add(&mut st, self.input(got, now));
+        }
+        if ended {
+            if !self.closed() {
+                add(&mut st, self.eof(now));
+            }
+            st.close = true;
+        }
+        add(&mut st, self.tick(now));
+        st
+    }
+
     /// time passing: a raw connection is logged after RAW_WAIT, an idle one
     /// closed
     pub fn tick(&mut self, now: Instant) -> Step {
@@ -376,6 +400,31 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn bytes_that_come_as_time_runs_out_count() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        // the rest of a request in the same turn the idle time runs out:
+        // a whole request, answered
+        let (mut s, _) = Session::new(1, gw, 80, t0);
+        s.input(b"GET /late HTTP/1.1\r\n", t0);
+        let st = s.turn(b"Host: h\r\n\r\n", false, t0 + IDLE);
+        assert!(st.out.starts_with(b"HTTP/1.1 200 OK"));
+        assert!(matches!(&st.lines[0], Line::Http { req, .. } if req.path == "/late" && !req.cut));
+        // a raw connection's last bytes in the turn its wait ends: in the
+        // line
+        let (mut s, _) = Session::new(2, gw, 4444, t0);
+        s.input(b"\x00\x01", t0);
+        let st = s.turn(b"tail", false, t0 + RAW_WAIT);
+        assert!(st.close);
+        assert!(matches!(&st.lines[0], Line::First { bytes, .. } if bytes == "\\x00\\x01tail"));
+        // bytes and the guest's close in one turn: read, then the eof
+        let (mut s, _) = Session::new(3, gw, 80, t0);
+        let st = s.turn(b"GET /x HTTP/1.1\r\nHost: h", true, t0);
+        assert!(st.close && st.out.is_empty());
+        assert!(matches!(&st.lines[0], Line::Http { req, .. } if req.cut && req.path == "/x"));
     }
 
     #[test]

@@ -972,19 +972,7 @@ impl Gw<'_> {
             let mut lines = Vec::new();
             match &mut l.kind {
                 LocalKind::Fake(sess) => {
-                    let mut st = sess.tick(now);
-                    if !got.is_empty() {
-                        let more = sess.input(&got, now);
-                        st.out.extend(more.out);
-                        st.lines.extend(more.lines);
-                        st.close |= more.close;
-                    }
-                    if ended && !sess.closed() {
-                        let more = sess.eof(now);
-                        st.out.extend(more.out);
-                        st.lines.extend(more.lines);
-                        st.close = true;
-                    }
+                    let st = sess.turn(&got, ended, now);
                     l.out.extend(st.out);
                     l.closing |= st.close;
                     lines = st.lines;

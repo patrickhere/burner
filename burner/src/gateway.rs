@@ -548,7 +548,6 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
                 } else {
                     0
                 };
-                let mut step = c.s.tick(now);
                 if rev & libc::POLLOUT != 0 && !c.out.is_empty() {
                     let n = send(c.fd, &c.out);
                     if n > 0 {
@@ -558,23 +557,17 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
                         c.out.clear();
                     }
                 }
+                // what came this turn, then the clock: bytes that arrive as
+                // a deadline runs out still count
+                let (mut got, mut ended) = (0, false);
                 if !c.closing && rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                     match recv(c.fd, &mut buf, None) {
-                        Got::Bytes(len) => {
-                            let st = c.s.input(&buf[..len], now);
-                            step.out.extend(st.out);
-                            step.lines.extend(st.lines);
-                            step.close |= st.close;
-                        }
+                        Got::Bytes(len) => got = len,
                         Got::Again => {}
-                        Got::End => {
-                            let st = c.s.eof(now);
-                            step.out.extend(st.out);
-                            step.lines.extend(st.lines);
-                            step.close = true;
-                        }
+                        Got::End => ended = true,
                     }
                 }
+                let step = c.s.turn(&buf[..got], ended, now);
                 if !log(&step.lines) {
                     return ExitCode::SUCCESS;
                 }
