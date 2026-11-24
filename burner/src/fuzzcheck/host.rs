@@ -31,6 +31,7 @@ pub const TARGETS: &[(&str, Check)] = &[
     ("remote_frames", remote_frames),
     ("remote_envelope", remote_envelope),
     ("macnet_classify", macnet_classify),
+    ("resolver", resolver),
 ];
 
 /// the parser child's answer on stdout, as the parent reads it: at most 64K
@@ -796,6 +797,80 @@ pub fn macnet_classify(data: &[u8]) {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = data;
+}
+
+/// burner's resolver driven by a guest and an upstream at once: each step
+/// is an op byte, a big-endian u16 length and that many bytes. op 0 a guest query
+/// (udp or tcp, from a port), 1 an upstream's message, 2 an answer made from
+/// the last query burner sent with these bytes after it, 3 time passing.
+/// what goes upstream is always a query burner built, what goes to the
+/// guest fits its transport, nothing runs past the in-flight cap, and every
+/// log line reads back
+pub fn resolver(data: &[u8]) {
+    use crate::resolver::{From, IN_FLIGHT, Out, Policy, Resolver};
+    let gw = Ipv4Addr::new(172, 29, 217, 1);
+    let t0 = Instant::now();
+    let mut now = t0;
+    let mut r = Resolver::new(Policy::Forward { upstreams: 3 }, gw, 0x1234, t0);
+    let mut last: Option<(usize, Vec<u8>)> = None;
+    let mut at = 0;
+    while at + 3 <= data.len() {
+        let (op, len) = (
+            data[at],
+            usize::from(u16::from_be_bytes([data[at + 1], data[at + 2]])),
+        );
+        let body = &data[at + 3..(at + 3 + len).min(data.len())];
+        at += 3 + len;
+        let (outs, lines) = match op % 4 {
+            0 => r.guest_query(
+                From {
+                    port: u16::from(op >> 3),
+                    tcp: op & 4 != 0,
+                },
+                body,
+                now,
+            ),
+            1 => r
+                .upstream_answer(usize::from(op >> 2) % 3, body, now)
+                .map_or((Vec::new(), Vec::new()), |(o, l)| (vec![o], vec![l])),
+            2 => {
+                let Some((up, q)) = &last else { continue };
+                let mut a = q.clone();
+                a[2] |= 0x80;
+                a[3] = (a[3] & 0xf0) | (op >> 4);
+                a.extend_from_slice(body);
+                r.upstream_answer(*up, &a, now)
+                    .map_or((Vec::new(), Vec::new()), |(o, l)| (vec![o], vec![l]))
+            }
+            _ => {
+                now += Duration::from_millis(u64::from(op) * 40);
+                r.tick(now)
+            }
+        };
+        assert!(r.in_flight() <= IN_FLIGHT);
+        for o in outs {
+            match o {
+                Out::Upstream { upstream, bytes } => {
+                    assert!(upstream < 3);
+                    let q = crate::dns::parse_question(&bytes).expect("burner's own query");
+                    assert_eq!(bytes, crate::dns::build_query(q.id, &q.labels, q.qtype));
+                    last = Some((upstream, bytes));
+                }
+                Out::Guest { to, bytes } => {
+                    let max = if to.tcp { 65535 } else { crate::dns::UDP_MAX };
+                    assert!(bytes.len() <= max, "{} to {to:?}", bytes.len());
+                    assert!(bytes.len() >= 12 && bytes[2] & 0x80 != 0, "not an answer");
+                }
+            }
+        }
+        for l in lines {
+            let s = serde_json::to_string(&l).expect("it serializes");
+            assert!(
+                s.len() > LINE_CAP || netlog::accept_line(&s) == Some(l),
+                "{s}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -47,6 +47,8 @@ pub mod probe;
 #[doc(hidden)]
 pub mod remote;
 #[doc(hidden)]
+pub mod resolver;
+#[doc(hidden)]
 pub mod result;
 #[doc(hidden)]
 pub mod run;
