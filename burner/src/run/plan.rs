@@ -204,6 +204,11 @@ impl RunArgs {
         self.report
     }
 
+    /// the remote protocol the -H client asked for, on the far end
+    pub fn remote_proto(&self) -> Option<u32> {
+        self.remote.as_ref().map(|_| REMOTE_PROTO)
+    }
+
     pub fn status_fd(&self) -> Option<i32> {
         self.status_fd
     }
@@ -244,13 +249,7 @@ impl RunArgs {
 
     /// what guest protocol 2 and the report bring
     fn unbuilt_guest(&self) -> Option<&'static str> {
-        if self.report {
-            Some("--report")
-        } else if self.merge_output {
-            Some("--merge-output")
-        } else {
-            None
-        }
+        self.report.then_some("--report")
     }
 
     /// what burner answers itself, instead of the internet
@@ -356,6 +355,14 @@ impl RunArgs {
         v.push("--".into());
         v.extend(self.cmd.iter().cloned());
         v
+    }
+}
+
+impl Plan {
+    /// stdout and stderr come back apart: protocol 2, not --merge-output,
+    /// and not a shell (which has the terminal)
+    pub(super) fn split(&self) -> bool {
+        self.proto >= 2 && !self.merge && !self.shell
     }
 }
 
@@ -704,6 +711,8 @@ pub(super) struct Plan {
     pub(super) legacy: bool,
     /// --user: the job or the shell runs as the image's burner user
     pub(super) user: bool,
+    /// --merge-output: stdout and stderr as one, as before 0.4
+    pub(super) merge: bool,
     pub(super) vcpus: u32,
     pub(super) mem_mib: u32,
     pub(super) disk_gib: u32,
@@ -922,6 +931,7 @@ pub(super) fn plan(cfg: &Config, a: &RunArgs) -> Result<Plan> {
     }
     Ok(Plan {
         user: a.user,
+        merge: a.merge_output,
         proto: init.proto,
         legacy: !init.ours,
         img: a.img.clone(),
@@ -1158,15 +1168,11 @@ mod tests {
     #[test]
     fn not_yet_guest() {
         assert_eq!(parse(&["--", "x"]).unbuilt(), None);
-        for (args, flag) in [
-            (&["--report", "--", "x"][..], "--report"),
-            (&["--merge-output", "--", "x"], "--merge-output"),
-        ] {
-            assert_eq!(parse(args).unbuilt(), Some(flag), "{args:?}");
-        }
+        assert_eq!(parse(&["--report", "--", "x"]).unbuilt(), Some("--report"));
         assert_eq!(shell_unbuilt(&["debian"]), None);
         assert_eq!(shell_unbuilt(&["--user", "debian"]), None);
         assert_eq!(parse(&["--user", "--", "x"]).unbuilt(), None);
+        assert_eq!(parse(&["--merge-output", "--", "x"]).unbuilt(), None);
         assert!(
             <Sh as clap::Parser>::try_parse_from(["shell", "--report"]).is_err(),
             "a shell's report is 0.4.1's"

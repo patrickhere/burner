@@ -17,9 +17,11 @@ use serde_json::json;
 #[cfg(target_os = "macos")]
 use super::admin::VM_DIRS;
 use super::admin::{caller_uid, log_line, remove_tree, teardown};
-use super::console::{Ended, ShellIo, deliver, print_rest, relay, stream, supervise};
+use super::console::{
+    Ended, ShellIo, deliver, print_rest, print_rest_err, relay, stream, supervise,
+};
 use super::plan::{Input, Plan, RunArgs, flag_checks, image_fix, plan};
-use super::record::{self, Mark, OutputInfo, RunOutcome, ShellEnd, TarInfo, VmInfo};
+use super::record::{self, Mark, OutputInfo, RunOutcome, ShellEnd, Streams, TarInfo, VmInfo};
 use super::{
     Deadline, EXIT_INTERRUPTED, EXIT_SANDBOX, EXIT_TIMEOUT, EXIT_USAGE, Exit, Outcome, exit,
     interrupted, is_interrupted, signals, usage,
@@ -52,6 +54,10 @@ fn guest_words(p: &Plan) -> String {
     if p.user && p.proto >= 2 {
         w += " burner.user=1";
     }
+    // protocol 1 is merged anyway
+    if p.merge && p.proto >= 2 {
+        w += " burner.merge=1";
+    }
     w
 }
 
@@ -59,6 +65,12 @@ fn guest_words(p: &Plan) -> String {
 fn dns_word(cfg: &Config) -> String {
     let dns: Vec<String> = cfg.net.resolvers.iter().map(|r| r.to_string()).collect();
     format!(" burner.dns={}", dns.join(","))
+}
+
+/// err.txt goes in the clean tar: always here, and over -H only for a
+/// client that speaks remote protocol 2 (an older one's check refuses it)
+fn tar_err_ok(a: &RunArgs) -> bool {
+    a.remote_proto().is_none_or(|p| p >= 2)
 }
 
 /// how long the guest lets the job run: a little under the VM's limit, so a job
@@ -426,6 +438,9 @@ fn run_vm(
         Dest::Stdout
     });
     let tar_out = a.result.map(|_| Out::new(Dest::Stdout));
+    // protocol 2 without --merge-output: the command's stderr on stderr,
+    // live like stdout, and from err.txt after
+    let err_live = p.split().then(|| Out::new(Dest::Stderr));
     let diag = Out::new(if quiet() { Dest::Null } else { Dest::Stderr });
     let t0 = Instant::now();
 
@@ -625,23 +640,28 @@ fn run_vm(
     }
     let mut stdout = child.stdout.take().context("no console pipe")?;
 
-    let mut outcome = stream(
+    let shown = stream(
         &mut stdout,
         &mut child,
         &token,
         deadline,
         &live,
+        err_live.as_ref(),
         &diag,
         cfg,
         id,
     );
+    let mut outcome = shown.outcome;
     if matches!(outcome, Outcome::Done) {
         outcome = supervise(&mut child, deadline, cfg, id);
     }
     record::mark(Mark::Ended);
     let live_bytes = live.bytes();
-    // what the command wrote in all and what of it wasn't kept, when a result came
+    let err_live_bytes = err_live.as_ref().map_or(0, Out::bytes);
+    // what the command wrote in all and what of it wasn't kept, when a result
+    // came: stdout's, and stderr's when it had its own
     let (mut bytes, mut skipped) = (None, 0);
+    let (mut err_bytes, mut err_skipped) = (None, 0);
     // burner's line on how it ended: what decides it in the json, on stderr as it was
     let ends = |o: RunOutcome, kind: Kind, msg: String| {
         diag.put(format!("burner: {msg}\n").as_bytes(), None);
@@ -680,13 +700,15 @@ fn run_vm(
             // the VM is done sending: the log's reader goes before the result parser comes
             super::netwire::stop();
             let log = run_dir.join("log.bin");
+            let err_log = run_dir.join("err.bin");
             let tar_path = run_dir.join("result.tar");
-            let meta = result::parse(
-                raw_fd,
-                &log,
-                a.result.map(|_| tar_path.as_path()),
-                &cfg.paths.state,
-            );
+            let sinks = result::Sinks {
+                log: &log,
+                err: &err_log,
+                tar: a.result.map(|_| tar_path.as_path()),
+                tar_err: p.split() && tar_err_ok(a),
+            };
+            let meta = result::parse(raw_fd, &sinks, &cfg.paths.state);
             let fc_tail = if meta.rc.is_none() {
                 tail_of(&vmm_log, 1500)
             } else {
@@ -701,9 +723,22 @@ fn run_vm(
             *held = None;
             let until = Instant::now() + DELIVER_TIMEOUT;
             print_rest(&meta, &log, &live, &diag, until);
+            if let Some(e) = &err_live {
+                let from = if shown.capped {
+                    shown.stderr_shown
+                } else {
+                    u64::MAX
+                };
+                print_rest_err(&meta, &err_log, from, e, &diag, until);
+            }
             if !meta.fatal {
                 bytes = Some(fs::metadata(&log).map_or(0, |m| m.len()) + meta.skipped);
                 skipped = meta.skipped;
+                if err_live.is_some() {
+                    let n = fs::metadata(&err_log).map_or(0, |m| m.len());
+                    err_bytes = Some(n + meta.err_skipped);
+                    err_skipped = meta.err_skipped;
+                }
             }
             if let Some(pr) = &meta.problem {
                 diag.put(format!("burner: {pr}\n").as_bytes(), None);
@@ -828,17 +863,30 @@ fn run_vm(
         }
     };
     let until = Instant::now() + Duration::from_secs(30);
-    let dropped = !live.complete(until);
+    // the command's last stderr byte goes out before burner's own lines
+    let err_dropped = err_live.as_ref().is_some_and(|e| !e.complete(until));
+    let dropped = !live.complete(until) || err_dropped;
     if dropped {
         let msg = "some live output was dropped (reader too slow)";
         json::note_warning(Kind::Output, msg, false);
         diag.put(format!("burner: {msg}\n").as_bytes(), None);
     }
+    let split = err_live.is_some();
     record::set_output(OutputInfo {
-        bytes,
-        live_bytes,
-        skipped_bytes: skipped,
+        // the totals, both streams
+        bytes: bytes.map(|b| b + err_bytes.unwrap_or(0)),
+        live_bytes: live_bytes + err_live_bytes,
+        skipped_bytes: skipped + err_skipped,
         dropped,
+        streams: Some(if split {
+            Streams::Split
+        } else {
+            Streams::Merged
+        }),
+        stdout_bytes: bytes.filter(|_| split),
+        stderr_bytes: err_bytes,
+        stderr_live_bytes: split.then_some(err_live_bytes),
+        stderr_skipped_bytes: split.then_some(err_skipped),
     });
     diag.drain(until);
     log_line(&format!(

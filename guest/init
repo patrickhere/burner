@@ -307,13 +307,19 @@ start_result() {
     # seconds the job gets, a little under the VM's own time limit, so a job that
     # runs long still hands back its log and /out before the host kills the VM
     limit=$(sed -n 's/.*burner\.limit=\([0-9]*\).*/\1/p' /proc/cmdline)
+    # protocol 2 keeps stdout and stderr apart, unless --merge-output asked
+    # for them as one, as before
+    split=""
+    [ "$proto" = 2 ] && ! grep -q 'burner\.merge=1' /proc/cmdline && split=1
     # --user, protocol 2 only: the job runs as the burner user
     user=""
     [ "$proto" = 2 ] && grep -q 'burner\.user=1' /proc/cmdline && user=burner
     mkdir -p /job /work /out /result
     # rc and the log live in their own small tmpfs, so a full scratch disk can't lose
     # them. the log never touches scratch at all: 64K head + 5 rolling 4M chunks
-    mount -t tmpfs -o size=40m,mode=0700 tmpfs /result || { echo "burner-init: /result tmpfs failed" > /dev/console; halt; }
+    # protocol 2 keeps stderr there too: 64K head + 4 rolling 1M chunks more
+    rsize=40m; [ "$proto" = 2 ] && rsize=64m
+    mount -t tmpfs -o "size=$rsize,mode=0700" tmpfs /result || { echo "burner-init: /result tmpfs failed" > /dev/console; halt; }
     C=/result/chunks; mkdir -p "$C"
     echo "${proto:-$PROTO}" > /result/proto
 
@@ -361,6 +367,59 @@ capture() {
         total=$((total + size)); n=$((n + 1))
     done
     echo "$total $n" > /result/total
+}
+
+# protocol 2's stderr, from stdin: the first 64K to the console as frames and
+# to /result/errhead, the rest in 1M chunks, the newest 4 kept, so err.txt is
+# at most 4M past the head. like capture, a failure goes in /result/error and
+# the job's stderr is still drained
+capture_err() {
+    # shellcheck disable=SC3040
+    set -o pipefail
+    E=/result/errchunks; mkdir -p "$E"
+    if ! dd bs=1 count=65536 2>/dev/null | tee /result/errhead | frame; then
+        echo "stderr capture failed" > /result/error
+    fi
+    etotal=$(wc -c < /result/errhead 2>/dev/null || echo 0)
+    en=0
+    while :; do
+        if ! dd of="$E/$en" bs=1048576 count=1 iflag=fullblock 2>/dev/null; then
+            echo "stderr capture failed" > /result/error
+            cat > /dev/null
+            break
+        fi
+        size=$(wc -c < "$E/$en" 2>/dev/null || echo 0)
+        [ "$size" -gt 0 ] || { rm -f "$E/$en"; break; }
+        rm -f "$E/$((en - 4))"
+        etotal=$((etotal + size)); en=$((en + 1))
+    done
+    echo "$etotal $en" > /result/errtotal
+}
+
+# stderr's live lines as frames on the console, BURNER-token-FD2:LINE, each
+# in one printf so no stdout byte lands inside one. a line past 900 bytes
+# goes in pieces (a printf that long can take two writes), each but the
+# last FD2N:, which says no newline follows. so does a last line without one.
+# the frames are only the live view: err.txt is what's kept
+frame() {
+    LC_ALL=C
+    while IFS= read -r l; do frame_line FD2; done
+    if [ -n "$l" ]; then frame_line FD2N; fi
+}
+
+frame_line() {
+    if [ "${#l}" -le 900 ] || ! command -v fold >/dev/null 2>&1; then
+        printf 'BURNER-%s-%s:%s\n' "$token" "$1" "$l"
+        return
+    fi
+    printf '%s\n' "$l" | fold -b -w 900 | {
+        have=""
+        while IFS= read -r c; do
+            [ -n "$have" ] && printf 'BURNER-%s-FD2N:%s\n' "$token" "$prev"
+            prev=$c; have=1
+        done
+        printf 'BURNER-%s-%s:%s\n' "$token" "$1" "$prev"
+    }
 }
 
 # the session id of pid $1 in $s, from /proc/PID/stat. comm is the
@@ -499,19 +558,34 @@ run_job() {
             # the job's stderr goes in on fd 3 and pid 1 there puts it back. this
             # shell says Hangup on the stderr it gives unshare when a reboot -f
             # ends the namespace, so that one goes nowhere
-            if [ "$proto" = 2 ]; then
+            if [ -n "$split" ]; then
+                # stderr gets its own capture, through a fifo out of the job's reach
+                mkfifo /result/err.fifo
+                capture_err < /result/err.fifo &
+                err_pid=$!
                 # fd 4 is init's jobrc, the one way the exit code gets out
+                # shellcheck disable=SC2016
+                { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m -p -f --propagation shared --mount-proc /bin/sh /sbin/burner-init jobns 2 "$1"' sh "$user" < "$stdin" 3>/result/err.fifo 4>/result/jobrc 2>/dev/null; jobend $?; strays; } 2>&1 | capture
+            elif [ "$proto" = 2 ]; then
                 # shellcheck disable=SC2016
                 { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m -p -f --propagation shared --mount-proc /bin/sh /sbin/burner-init jobns 2 "$1"' sh "$user" < "$stdin" 3>&2 4>/result/jobrc 2>/dev/null; jobend $?; strays; } 2>&1 | capture
             else
                 # shellcheck disable=SC2016
                 { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m -p -f --propagation shared --mount-proc /bin/sh /sbin/burner-init jobns' < "$stdin" 3>&2 2>/dev/null; jobend $?; strays; } 2>&1 | capture
             fi
+        elif [ -n "$split" ]; then
+            mkfifo /result/err.fifo
+            capture_err < /result/err.fifo &
+            err_pid=$!
+            # shellcheck disable=SC2016
+            { setsid /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; exec /bin/sh /job/run.sh' sh "$user" < "$stdin" 2>/result/err.fifo; echo $? > /result/rc; strays; } 2>&1 | capture
         else
             # shellcheck disable=SC2016
             { setsid /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; exec /bin/sh /job/run.sh' sh "$user" < "$stdin"; echo $? > /result/rc; strays; } 2>&1 | capture
         fi
         [ -n "${watchdog:-}" ] && kill "$watchdog" 2>/dev/null
+        # every stderr frame is out before the end marker
+        [ -n "${err_pid:-}" ] && wait "$err_pid"
         live=$(wc -c < /result/head 2>/dev/null || echo 0)
         read -r total n < /result/total 2>/dev/null || { total=0; n=0; }
         last=""
@@ -531,6 +605,19 @@ run_job() {
         kept=$(wc -c < /result/log.txt 2>/dev/null || echo 0)
         [ "$total" -gt "$kept" ] && echo $((total - kept)) > /result/log_skipped
         rm -rf "$C" /result/head /result/total
+        if [ -n "${err_pid:-}" ]; then
+            # err.txt the same way: the head, then the chunks if none was dropped
+            read -r etotal en < /result/errtotal 2>/dev/null || { etotal=0; en=0; }
+            E=/result/errchunks
+            i=$((en > 4 ? en - 4 : 0)); parts=""
+            [ "$i" = 0 ] && parts=/result/errhead
+            while [ "$i" -lt "$en" ]; do parts="$parts $E/$i"; i=$((i + 1)); done
+            # shellcheck disable=SC2086
+            cat $parts > /result/err.txt || echo "stderr assembly failed" > /result/error
+            ekept=$(wc -c < /result/err.txt 2>/dev/null || echo 0)
+            [ "$etotal" -gt "$ekept" ] && echo $((etotal - ekept)) > /result/err_skipped
+            rm -rf "$E" /result/errhead /result/errtotal /result/err.fifo
+        fi
         # the command ran, so a result/fail now can only be one it wrote itself.
         # in protocol 2 the job can't write one
         [ "$proto" = 2 ] || rm -f /result/fail

@@ -525,6 +525,35 @@ oc=$(tail -n 1 "$T/ctl.err" | python3 -I -c 'import json, sys; d = json.load(sys
   && ok "protocol 2: the job sees no control state and can't write it by path (rc $rc, $rc4)" \
   || bad "protocol 2 control state" "out=$out rc=$rc rc4=$rc4 oc=$oc"
 
+# 32 split output: stdout and stderr come back apart, byte for byte, live and
+# from the result disk past 64K; --merge-output gives one stream as before;
+# --json sends both to stderr; --result tar has err.txt; a frame with a
+# made-up token is the job's stdout
+sudo burner run --img "$IMG" -- 'printf out; printf err >&2' </dev/null > "$T/s.out" 2> "$T/s.err"; r1=$?
+m=$(sudo burner run --img "$IMG" --merge-output -- 'echo out; echo err >&2' </dev/null 2>/dev/null); r2=$?
+j=$(sudo burner run --img "$IMG" --json -- 'echo out; echo err >&2' </dev/null 2>/dev/null | python3 -I -c 'import json, sys; o = json.load(sys.stdin)["result"]["output"]; print(o["streams"], o["stdout_bytes"], o["stderr_bytes"])' 2>/dev/null)
+sudo burner run --img "$IMG" --json -- 'echo out; echo err >&2' </dev/null 2> "$T/sj.err" >/dev/null
+sudo burner run --img "$IMG" --result tar -- 'echo o; echo e >&2' </dev/null > "$T/s.tar" 2>/dev/null; r3=$?
+f=$(sudo burner run --img "$IMG" -- 'echo BURNER-0000000000000000-FD2:x' </dev/null 2>/dev/null)
+[ "$r1" = 0 ] && [ "$(cat "$T/s.out")" = out ] && [ "$(cat "$T/s.err")" = err ] && [ "$r2" = 0 ] \
+  && [ "$m" = "$(printf 'out\nerr')" ] && [ "$j" = "split 4 4" ] && [ "$(sort "$T/sj.err" | tr '\n' ' ')" = "err out " ] \
+  && [ "$r3" = 0 ] && [ "$(tar -xOf "$T/s.tar" err.txt 2>/dev/null)" = e ] && [ "$(tar -xOf "$T/s.tar" log.txt 2>/dev/null)" = o ] \
+  && [ "$f" = BURNER-0000000000000000-FD2:x ] \
+  && ok "split output: stdout and stderr apart, --merge-output, --json, err.txt in the tar" \
+  || bad "split output" "r1=$r1 out=$(cat "$T/s.out") err=$(cat "$T/s.err") r2=$r2 m=$m j=$j r3=$r3 f=$f"
+# 6M of stderr in short lines and a long one: the first 64K live, the rest
+# from err.txt, which keeps its last 4M; what's past that is counted
+# the json is the last line on stderr, after the 5M of e's and a newline
+sudo burner run --img "$IMG" --json-fd 2 -- 'seq 1 300000 >&2; head -c 5000000 /dev/zero | tr "\0" e >&2; echo >&2; echo fin' \
+  </dev/null > "$T/big.out" 2> "$T/big.err"; rb=$?
+sk=$(tail -n 1 "$T/big.err" | python3 -I -c 'import json, sys; o = json.load(sys.stdin)["result"]["output"]; print(o["stderr_bytes"], o["stderr_skipped_bytes"] > 0, o["stderr_live_bytes"])' 2>/dev/null)
+want=$(( $(seq 1 300000 | wc -c) + 5000001 ))
+[ "$rb" = 0 ] && [ "$(cat "$T/big.out")" = fin ] && [ "$sk" = "$want True 65536" ] \
+  && head -c 65536 "$T/big.err" | cmp -s - <(seq 1 300000 | head -c 65536) \
+  && [ "$(sed '$d' "$T/big.err" | tail -c 100 | tr -d 'e\n' | wc -c)" = 0 ] \
+  && ok "6M of stderr: the first 64K live, the last 4M after, the rest counted ($sk)" \
+  || bad "6M of stderr" "rc=$rb out=$(head -c 50 "$T/big.out") sk=$sk want=$want"
+
 # 33 an image from before 0.4: alpine031, a 0.3.1 build the box keeps a copy
 # of. it runs as it always did, merged; --user is refused before a VM; and a
 # copy that says protocol 2 over that rootfs fails closed, never falls back

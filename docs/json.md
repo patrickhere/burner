@@ -41,7 +41,8 @@ a command line burner doesn't take, with `--json` before any `--`, is a document
    "timing_secs":{"queue":0.024,"prepare":0.607,"boot":0.05,"command":0.145,"collect":0.051,"teardown":0.017},
    "vm":{"img":"alpine","backend":"libkrun","vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600,"net":"none","tag":null,
          "guest_proto":2,"user":"root"},
-   "output":{"bytes":7,"live_bytes":7,"skipped_bytes":0,"dropped":false},
+   "output":{"bytes":7,"live_bytes":7,"skipped_bytes":0,"dropped":false,"streams":"split",
+             "stdout_bytes":3,"stderr_bytes":4,"stderr_live_bytes":4,"stderr_skipped_bytes":0},
    "result_tar":null,"network":null,"files":null,"processes":null},
  "errors":[],"warnings":[]}
 ```
@@ -74,7 +75,7 @@ sudo closes fds above 2, so through sudo use `--json-fd 2`. the fd is checked be
 | `secs` | the whole run |
 | `timing_secs` | `queue` (waiting for a slot), `prepare` (input, disks, network), `boot` (to the job starting, for a shell to its prompt), `command`, `collect` (reading the result, delivering output), `teardown`. null for a part the run never got to |
 | `vm` | `img`, `backend` (`firecracker` or `libkrun`), `vcpus`, `mem_mib`, `disk_gib`, `ttl_secs`, `net`, `tag`, `guest_proto` (1 for an image from before 0.4, 2 after), `user` (`root`, or `burner` with `--user`). the last two are null in a record from before 0.4 |
-| `output` | run only. `bytes` the command wrote in all (null when no result came back), `live_bytes` written while it ran, `skipped_bytes` past the log's cap, `dropped` when a slow reader lost some |
+| `output` | run only. `bytes` the command wrote in all (null when no result came back), `live_bytes` written while it ran, `skipped_bytes` past the log's cap, `dropped` when a slow reader lost some, each both streams together. `streams` is `split` when stdout and stderr came back apart (an image from 0.4 on, without `--merge-output`), `merged` when they were one stream; missing (read it as `merged`) from a burner before 0.4. split only: `stdout_bytes`, `stderr_bytes`, `stderr_live_bytes`, `stderr_skipped_bytes` (stderr past its 4M cap), null when merged |
 | `result_tar` | with `--result tar`: `bytes` and `delivered` |
 | `network` | the connection log, below. null for `--net none` |
 | `files`, `processes` | reserved, null |

@@ -3,8 +3,12 @@
 
 use super::Check;
 use crate::guesttext;
+use crate::run::console::Splitter;
 
-pub const TARGETS: &[(&str, Check)] = &[("guest_text", guest_text)];
+pub const TARGETS: &[(&str, Check)] = &[
+    ("guest_text", guest_text),
+    ("console_frames", console_frames),
+];
 
 /// guest bytes as burner shows them: whatever comes in, what goes out passes
 /// is_escaped, and is_escaped takes any string without panicking
@@ -14,4 +18,30 @@ pub fn guest_text(data: &[u8]) {
     if let Ok(s) = std::str::from_utf8(data) {
         let _ = guesttext::is_escaped(s);
     }
+}
+
+/// a protocol 2 console with stderr frames: the first byte picks where the
+/// reads are cut, the rest is the console. the same bytes give the same two
+/// streams however they're cut, nothing comes out that didn't go in, and
+/// the stderr count is what went to stderr
+pub fn console_frames(data: &[u8]) {
+    let Some((&cut, console)) = data.split_first() else {
+        return;
+    };
+    let run = |step: usize| {
+        let mut sp = Splitter::split("t0k");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        for c in console.chunks(step.max(1)) {
+            sp.feed_split(c, &mut |b| out.extend_from_slice(b), &mut |b| {
+                err.extend_from_slice(b)
+            });
+        }
+        sp.quiet(&mut |b| out.extend_from_slice(b));
+        sp.finish(&mut |b| out.extend_from_slice(b));
+        assert_eq!(sp.stderr_shown(), err.len() as u64);
+        (out, err)
+    };
+    let whole = run(console.len());
+    assert_eq!(run(usize::from(cut) + 1), whole);
+    assert!(whole.0.len() + whole.1.len() <= console.len());
 }

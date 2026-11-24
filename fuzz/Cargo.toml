@@ -36,3 +36,10 @@ path = "fuzz_targets/guest_text.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "console_frames"
+path = "fuzz_targets/console_frames.rs"
+test = false
+doc = false
+bench = false

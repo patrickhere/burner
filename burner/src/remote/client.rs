@@ -1084,7 +1084,16 @@ impl Spool {
             };
         }
         let f = std::fs::File::open(&self.path).map_err(|e| e.to_string())?;
-        let meta = crate::result::recheck(f, log, clean, &self.dir);
+        // the far end's err.txt is never in a clean tar asked for with
+        // remote protocol 1, so its stderr log only ever stays empty here
+        let err = self.dir.join("err.bin");
+        let sinks = crate::result::Sinks {
+            log,
+            err: &err,
+            tar: Some(clean),
+            tar_err: false,
+        };
+        let meta = crate::result::recheck(f, &sinks, &self.dir, false);
         if meta.fatal {
             return Err(format!(
                 "the result tar from {host} didn't check out here ({}), nothing written",

@@ -176,6 +176,27 @@ pub struct OutputInfo {
     pub skipped_bytes: u64,
     /// a reader too slow for the live output lost some
     pub dropped: bool,
+    /// split (protocol 2) or merged (protocol 1, --merge-output). null in a
+    /// record from before 0.4, which was merged
+    #[serde(default)]
+    pub streams: Option<Streams>,
+    /// split only: each stream's own counts. bytes, live_bytes and
+    /// skipped_bytes above are both together
+    #[serde(default)]
+    pub stdout_bytes: Option<u64>,
+    #[serde(default)]
+    pub stderr_bytes: Option<u64>,
+    #[serde(default)]
+    pub stderr_live_bytes: Option<u64>,
+    #[serde(default)]
+    pub stderr_skipped_bytes: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Streams {
+    Split,
+    Merged,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -760,12 +781,17 @@ mod tests {
             live_bytes: 1834,
             skipped_bytes: 0,
             dropped: false,
+            streams: Some(Streams::Split),
+            stdout_bytes: Some(1800),
+            stderr_bytes: Some(34),
+            stderr_live_bytes: Some(34),
+            stderr_skipped_bytes: Some(0),
         });
         let f = r.finish(t, ms(3000), 3, None);
         assert!(f.ok() && f.reason.is_none());
         assert_eq!(
             serde_json::to_string(&f.result).unwrap(),
-            r#"{"id":"burner-3f9a1c2b7d10","outcome":"exited","rc":3,"shell_end":null,"guest_error":null,"guest_result":null,"secs":3.0,"timing_secs":{"queue":0.0,"prepare":0.5,"boot":1.6,"command":0.5,"collect":0.1,"teardown":0.3},"vm":{"img":"alpine","backend":"firecracker","vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600,"net":"web","tag":null,"guest_proto":2,"user":"burner"},"output":{"bytes":1834,"live_bytes":1834,"skipped_bytes":0,"dropped":false},"result_tar":null,"network":null,"files":null,"processes":null}"#
+            r#"{"id":"burner-3f9a1c2b7d10","outcome":"exited","rc":3,"shell_end":null,"guest_error":null,"guest_result":null,"secs":3.0,"timing_secs":{"queue":0.0,"prepare":0.5,"boot":1.6,"command":0.5,"collect":0.1,"teardown":0.3},"vm":{"img":"alpine","backend":"firecracker","vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600,"net":"web","tag":null,"guest_proto":2,"user":"burner"},"output":{"bytes":1834,"live_bytes":1834,"skipped_bytes":0,"dropped":false,"streams":"split","stdout_bytes":1800,"stderr_bytes":34,"stderr_live_bytes":34,"stderr_skipped_bytes":0},"result_tar":null,"network":null,"files":null,"processes":null}"#
         );
     }
 
