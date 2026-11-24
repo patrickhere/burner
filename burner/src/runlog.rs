@@ -347,6 +347,12 @@ fn keep_remote(
     if log.is_none() && result.is_object() {
         result["network"] = Value::Null;
     }
+    // the far end's report: kept only as this burner writes one, every guest
+    // string escaped and every list within its cap, else none
+    if result.is_object() {
+        result["files"] = checked_files(result.get("files"));
+        result["processes"] = checked_processes(result.get("processes"));
+    }
     let elapsed = t0.elapsed().as_secs_f64();
     let head = Head {
         record: RECORD,
@@ -377,9 +383,12 @@ fn keep_remote(
         reason,
         report: args.report(),
     };
-    // the far end's line was capped on the way in; this is the cap on disk
-    if serde_json::to_vec(&result)?.len() > RECORD_CAP - HEAD_CAP {
-        result["network"] = Value::Null;
+    // the far end's line was capped on the way in; this is the cap on disk.
+    // the file rows go first, then the processes, then the connection log
+    for part in ["files", "processes", "network"] {
+        if serde_json::to_vec(&result)?.len() > RECORD_CAP - HEAD_CAP {
+            result[part] = Value::Null;
+        }
     }
     let dir = copies_dir().ok_or_else(|| io::Error::other("no home to keep -H runs in"))?;
     make_dirs(&dir)?;
@@ -396,6 +405,24 @@ fn keep_remote(
     Ok(keeps(&cfg.log))
 }
 
+/// a far end's `files`, as it would be kept here: null unless it reads as
+/// this burner's shape and passes the same recheck a local one does
+pub(crate) fn checked_files(v: Option<&Value>) -> Value {
+    v.filter(|v| v.is_object())
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .and_then(crate::run::records::reread_files)
+        .and_then(|f| serde_json::to_value(f).ok())
+        .unwrap_or(Value::Null)
+}
+
+pub(crate) fn checked_processes(v: Option<&Value>) -> Value {
+    v.filter(|v| v.is_object())
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .and_then(crate::run::records::reread_processes)
+        .and_then(|p| serde_json::to_value(p).ok())
+        .unwrap_or(Value::Null)
+}
+
 /// a record goes in whole or not at all: written aside under a name of its
 /// own, then put in place. `replace` or not: a copy never replaces another,
 /// it gets `STEM.XXXXXXXX.json` instead. then the oldest of that owner's go
@@ -408,7 +435,8 @@ fn store(
     replace: bool,
 ) -> io::Result<()> {
     // the log never fills the disk the VMs need: skipped, said in syslog
-    let low = crate::sys::free_bytes(dir).is_ok_and(|f| f < STORE_FREE);
+    // free space that can't be read counts as none
+    let low = crate::sys::free_bytes(dir).map_or(true, |f| f < STORE_FREE);
     if low && keeps(keep) {
         crate::sys::syslog(&format!(
             "{}: not kept in the run log, under 1 GiB free",
@@ -926,8 +954,13 @@ fn read(path: &Path, s: &Source) -> Option<Kept> {
     }
     let mut result: Value = serde_json::from_slice(&b[nl + 1..]).ok()?;
     if copy {
-        // a far end's result, or none when the client decided how it ended
+        // a far end's result, or none when the client decided how it ended.
+        // its report is checked again as it's read: the file is yours to edit
         clean(&mut result);
+        if result.is_object() {
+            result["files"] = checked_files(result.get("files"));
+            result["processes"] = checked_processes(result.get("processes"));
+        }
         let same = result.get("id").and_then(Value::as_str) == Some(id);
         if !(result.is_null() || result.is_object() && same) {
             return None;
@@ -1022,9 +1055,15 @@ pub fn clean(v: &mut Value) {
     }
 }
 
-/// text for a head: control characters escaped, cut to `max` characters
+/// text for a head: control characters escaped, a newline and a tab too
+/// (a far end's host, img or tag must never start a line of its own in
+/// burner log), cut to `max` characters
 fn text(s: &str, max: usize) -> String {
-    let e = crate::output::escape_controls(s.as_bytes());
+    let one = s
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+        .replace('\r', "\\r");
+    let e = crate::output::escape_controls(one.as_bytes());
     String::from_utf8_lossy(&e).chars().take(max).collect()
 }
 
@@ -1187,6 +1226,7 @@ mod tests {
         let long = "é".repeat(400);
         assert_eq!(command_of(&long).chars().count(), COMMAND_CAP);
         assert_eq!(command_of("echo \u{9b}x"), "echo \\u{9b}x");
+        assert_eq!(text("a\nb\tc\rd", 64), "a\\nb\\tc\\rd");
     }
 
     #[test]
@@ -1341,6 +1381,20 @@ mod tests {
         assert!(k.network().is_none());
         // the newest without an id
         assert_eq!(s.find(None).unwrap().head.id, id(2));
+        // a copy's report edited by hand: dropped as it's read, never shown
+        let forged = serde_json::json!({"id": id(4), "outcome": "exited", "rc": 0,
+            "files": {"seen": true, "entries": [{"sha256": "\u{e9}".repeat(20)}]}, "processes": {"seen": 1}});
+        store(
+            &d,
+            &format!("{}@mini", id(4)),
+            &head(&id(4), Some("mini")),
+            &forged,
+            &keep,
+            false,
+        )
+        .unwrap();
+        let k = Store::at(&[(&d, true)]).find(Some(&id(4))).unwrap();
+        assert!(k.result["files"].is_null() && k.result["processes"].is_null());
         fs::remove_dir_all(&d).unwrap();
     }
 

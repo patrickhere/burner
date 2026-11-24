@@ -1,0 +1,10 @@
+{"k": "pkt", "p": "q", "hook": 2, "proto": 17, "src": "172.29.217.2", "dst": "9.9.9.9", "sport": 4096, "dport": 53, "flags": 0, "dns": {"id": 119, "name": "github.com", "qtype": 1, "rcode": null}, "seq": 1}
+{"k": "pkt", "p": "r", "hook": 2, "proto": 17, "src": "9.9.9.9", "dst": "172.29.217.2", "sport": 53, "dport": 4096, "flags": 0, "dns": {"id": 119, "name": "github.com", "qtype": 1, "rcode": 0, "answers": ["140.82.112.3"]}, "seq": 2}
+{"k": "pkt", "p": "t", "hook": 2, "proto": 6, "src": "172.29.217.2", "dst": "140.82.112.3", "sport": 40000, "dport": 443, "flags": 2, "dns": null, "seq": 3}
+{"k": "pkt", "p": "o", "hook": 2, "proto": 6, "src": "172.29.217.2", "dst": "140.82.112.3", "sport": 40000, "dport": 443, "flags": 2, "dns": null, "seq": 4}
+{"k": "pkt", "p": "a", "hook": 2, "proto": 6, "src": "140.82.112.3", "dst": "172.29.217.2", "sport": 443, "dport": 40000, "flags": 18, "dns": null, "seq": 5}
+{"k": "pkt", "p": "t", "hook": 1, "proto": 6, "src": "172.29.217.2", "dst": "172.29.217.1", "sport": 40001, "dport": 22, "flags": 2, "dns": null, "seq": 6}
+{"k": "pkt", "p": "t", "hook": 2, "proto": 6, "src": "172.29.217.2", "dst": "192.168.1.1", "sport": 40002, "dport": 80, "flags": 2, "dns": null, "seq": 9}
+{"k":"lost","n":2}
+not json
+{"k":"nope"}

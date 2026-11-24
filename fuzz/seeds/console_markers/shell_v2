@@ -1,0 +1,4 @@
+xBURNER-0123456789abcdef-SHELL2;BURNER-0123456789abcdef-READY$ ls
+file
+$ exit
+BURNER-0123456789abcdef-END0;[ 2.0] reboot: Power down

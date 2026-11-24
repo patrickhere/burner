@@ -12,7 +12,9 @@ use serde_json::Value;
 
 /// past this a record is broken, and with it the run. a run's status has
 /// its connection log in it, which can be up to netlog::FILE_CAP
-pub const LINE_MAX: usize = crate::netlog::FILE_CAP + (256 << 10);
+/// the far end's json: its connection log, the rest of its result, and
+/// --report's files and processes (512K and 256K at most)
+pub const LINE_MAX: usize = crate::netlog::FILE_CAP + (256 << 10) + (768 << 10);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Record {

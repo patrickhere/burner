@@ -100,6 +100,9 @@ pub struct VmmArgs {
     rootfs: PathBuf,
     #[arg(long)]
     scratch: PathBuf,
+    /// the scratch disk read-only, at the VMM: the inspector VM (--report)
+    #[arg(long)]
+    scratch_ro: bool,
     #[arg(long)]
     job: PathBuf,
     #[arg(long)]
@@ -201,7 +204,7 @@ fn start(a: &VmmArgs) -> io::Result<std::convert::Infallible> {
     let cmdline = CString::new(a.cmdline.as_bytes()).map_err(io::Error::other)?;
     let disks = [
         (c"rootfs", &a.rootfs, true),
-        (c"scratch", &a.scratch, false),
+        (c"scratch", &a.scratch, a.scratch_ro),
         (c"job", &a.job, true),
         (c"result", &a.result, false),
     ];

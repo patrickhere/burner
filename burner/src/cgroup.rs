@@ -22,9 +22,24 @@ pub fn oom_kills(id: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// true unless the cgroup is gone or confirmed empty: a read that fails for any
-/// other reason counts as busy, so its slot stays taken
+/// the inspector VM's cgroup (--report): a run's own, so killing, reaping and
+/// freeing the run covers it too, and a slot is never freed under it
+pub fn inspector(id: &str) -> String {
+    format!("{id}-i")
+}
+
+/// the run's cgroup and its inspector's
+fn both(id: &str) -> [String; 2] {
+    [id.to_string(), inspector(id)]
+}
+
+/// true unless the cgroups are gone or confirmed empty: a read that fails for
+/// any other reason counts as busy, so its slot stays taken
 pub fn populated(id: &str) -> bool {
+    both(id).iter().any(|c| one_populated(c))
+}
+
+fn one_populated(id: &str) -> bool {
     match fs::read_to_string(path(id).join("cgroup.events")) {
         Ok(e) => e.contains("populated 1"),
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
@@ -32,7 +47,9 @@ pub fn populated(id: &str) -> bool {
 }
 
 pub fn kill(id: &str) {
-    let _ = fs::write(path(id).join("cgroup.kill"), "1");
+    for c in both(id) {
+        let _ = fs::write(path(&c).join("cgroup.kill"), "1");
+    }
 }
 
 /// every VM at once, for when there's no telling which ones have a network
@@ -45,12 +62,12 @@ pub fn kill_all() {
     );
 }
 
-/// true when the cgroup no longer exists
+/// true when the cgroups no longer exist
 pub fn remove(id: &str) -> bool {
-    match fs::remove_dir(path(id)) {
+    both(id).iter().all(|c| match fs::remove_dir(path(c)) {
         Ok(()) => true,
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-    }
+    })
 }
 
 /// create the VM's cgroup before anything runs, so the jailer can join it

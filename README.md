@@ -91,6 +91,40 @@ burner:   blocked  tcp 192.168.1.1:80          your lan (192.168.1.0/24 on eth0)
 
 `reached` is where it got a connection to: the names it looked up for each address it connected to, in the order it first did. a `blocked` row is something it tried that burner stopped, like your lan, this host or cloud metadata. `sudo burner log ID` has every connection and dns lookup. whatever it installed is gone with the VM. to look at what it wrote, have it copy that to `/out` and add `--result tar > out.tar`.
 
+### what it did: --report
+
+`--report` adds what the script did inside the VM to that summary: the files it created, changed and deleted, the programs it ran, the services it asked for, and where it connected. it prints after the command's output, before the json, and `--json` has it all under `files` and `processes` ([json.md](docs/json.md#the-report)). `sudo burner log ID --report` shows it again later.
+
+```
+burner: report on burner-3fa1c2b7d10e: debian, sh with your stdin, exit 0 after 48.2s
+burner:   net web: 11 connections out, 2 blocked, 9 dns lookups (burner log burner-3fa1c2b7d10e for all of it)
+burner:     reached: tailscale.com, pkgs.tailscale.com, deb.debian.org
+burner:   files: 214 created, 6 changed, 0 deleted, 61.3M written (an inspector VM looked after the run)
+burner:     created  /usr/sbin/tailscaled  rwxr-xr-x  32.6M  sha256 8d02aa51e6c0...
+burner:     created  /etc/systemd/system/multi-user.target.wants/tailscaled.service -> /usr/lib/systemd/system/tailscaled.service  starts at boot
+burner:     changed  /var/lib/dpkg/status  rw-r--r--  71.8K  content
+burner:     and 207 more: /usr/share/doc 61, /var/lib/dpkg/info 24, /var/lib/apt/lists 18, +9 dirs
+burner:   services, the systemctl stand-in (nothing was started):
+burner:     systemctl enable --now tailscaled
+burner:   processes, as the VM reported them: 412 started, 29 programs (sh, curl, gpg, apt-get, dpkg, ...)
+burner:     still running at the end, stopped by burner: none
+burner:   limits: this is what it did in this VM, not a sign that it's safe. ...
+```
+
+- the files come from a second VM, an inspector, that boots the same image after the run with the job's scratch disk attached read-only and lists what the job left there. the host never mounts the disk: the list comes back on the inspector's own result disk and gets the same hostile parse as a run's. it's as good as the guest kernel's ext4 driver against a disk the job wrote, so a job that breaks that gets a list that lies, from a VM with no network and 90 seconds to live. files in `/dev/shm`, and ones deleted before the end, don't show. `/tmp` stays on the scratch disk with `--report`, so files left there do
+- processes come from the VM's own exec listener, so they're the guest's word, as the report says. a fork flood shows up as lost events, never as a short clean list
+- a report costs a second VM boot (about 0.2s under firecracker, about 1s on a mac) and the walk, usually a second or two, 90s at most. without `--report` a run costs what it did before. it never changes the exit code: what it couldn't see is a warning
+- an image from before 0.4 gets the network part and a line saying the rest wasn't looked at (`sudo burner setup alpine` gets one that can)
+
+### the systemctl stand-in and --user
+
+images whose pid 1 is burner's own init have no systemd, so installers that call `systemctl enable --now` or `service x start` would fail before the parts you want to see. on 0.4 images `systemctl` and `service` are a stand-in that starts nothing, answers yes, and keeps a pretend state so `systemctl is-active` agrees after `enable --now`. `/run/systemd/system` is there, so debian's package scripts call it too. every call is written down: `--report` lists them, and a run without it still ends with one line, `burner: the systemctl stand-in got 3 calls and started nothing: ...`, and a `services` warning in the json.
+
+`--user` runs the command (or `burner shell --user` the login shell) as the image's `burner` user, uid 1000, home `/home/burner`, with `/work` and `/out` its own. `sudo` works there without a password: it's for installers that refuse to run as root or branch on `$EUID`, not a sandbox inside the sandbox.
+
+stdout and stderr come back apart on 0.4 images, as they are on your machine: the command's stderr on stderr, then burner's own lines. `--merge-output` gives one stream on stdout, as before 0.4.
+
+
 ## how it works
 
 ```
@@ -143,6 +177,9 @@ i run it on a box that's only reachable over a VPN. yours might sit on a home LA
 - nothing on the LAN or the internet can open a connection into a VM, only replies to what the VM started get back in
 - everything the guest sends back is treated as hostile: console output going to a terminal is escaped (piped somewhere else, it's the guest's bytes as they are), the shell goes through a filter that strips terminal tricks (window titles, clipboard writes, escape replies), and the result tar is parsed by a separate unprivileged user with hard limits
 - a VM that hangs, a wrapper that gets killed, a full disk or a crash mid-run all end with the VM stopped and its slot freed by the reaper
+- on 0.4 images guest init keeps what it reports back (the exit code, how the job ended, its own logs) out of the job's mount namespace, so a root job can't rewrite it by path. it can still write the result disk raw or crash the kernel, which is why `outcome` and `rc` stay the guest's word
+- the command's stderr shares stderr with burner's own lines, so a hostile command can print lines that look like burner's. burner's come after the command's last byte, and on a terminal they're escaped like everything else, but a script reads the json or `--json-mark`, not the text
+- `--report`'s file list is an inspector VM's and its processes the guest's: what a job wanted to hide from either it may manage to. the network log is still the host's own
 
 what it doesn't cover: a bug in firecracker or kvm itself (keep the host kernel and burner's pinned firecracker updated), side channels between VMs on the same cpu, and anything you pipe in yourself.
 
@@ -175,7 +212,7 @@ it's recorded on the host, not asked of the guest: on linux the nft table logs e
 - `--log summary` is the default, `--log full` prints every row, `--log none` nothing. stdout is never touched, so `--result tar` still works. scripts that read a run's stderr whole want `--log none`, or `--json-fd`, where the log is `result.network`
 - `reached` is where the allowed connections went: the names the VM looked up that pointed at each address (the address when there was none), in the order they first happened, three at most. when one address answers for several names, like a CDN, it shows them all, since the log can't tell which one a connection was for
 - every run and shell is kept, with a network or without: the command line (escaped, cut at 300 characters), image, net, tag, exit, when it ran, and its whole `--json` result, the connection log included (up to 1 MiB). it survives a reboot. on linux it's in `/var/lib/burner/logs`, root only, on a mac in `~/Library/Application Support/burner/logs`, mode 0600. the command line is kept as `ps` and the sudo log already show it, so keep secrets off it
-- each user keeps their newest 200 runs, none older than 30 days. `keep_runs` and `keep_days` under `[log]` in the config change that, 0 keeps none. for the copies of `-H` runs it's this machine's own config (`--config` goes to the far end), or the defaults when that one doesn't load
+- each user keeps their newest 200 runs, none older than 30 days and no more than 100 MiB of them (the newest always). `keep_runs`, `keep_days` and `keep_mib` under `[log]` in the config change that, 0 keeps none. a run refused after its flags were fine (an unknown image, a limit, an input that never ended) is kept too, as `refused`, and `log --list` marks a run that has a report with an `r` after its exit. for the copies of `-H` runs it's this machine's own config (`--config` goes to the far end), or the defaults when that one doesn't load
 - `sudo burner log --list` shows them newest first: id, when, host, img, net, tag, exit, connections out and blocked, and the start of the command. `--from HOST` shows one `-H` host's (`--from local` this machine's), `--limit N` how many (50 by default). `sudo burner log` prints your last run, `sudo burner log ID` a given one: a line with the date, host, image, exit and command, then its connection log. `--json` has all of it. through sudo you only see your own runs
 - a run or shell over `-H` is kept on the far end, and a copy is kept here, with the host in the host column. on a mac it goes in the same place (in `$XDG_STATE_HOME/burner/logs` when that's set), on linux in your own `~/.local/state/burner/logs` (or `$XDG_STATE_HOME`), mode 0600. a far end that says an id it used before doesn't replace that copy, the new one is kept beside it. `burner log ID` finds it here, `burner -H mini log ID` asks mini. the copy holds what the far end said, so it's that host's word
 - on linux, `burner log` without sudo shows only your `-H` copies, and says how to see this machine's runs. on a mac every run is yours, no sudo
@@ -309,6 +346,7 @@ burner = "/usr/local/bin/burner"   # where it is there, if not the usual place
 
 a result over `-H` is only as trustworthy as the host it ran on. that host runs the VM and the burner that reports on it, so a compromised one can make up the output, the exit code, the json and the result tar, and burner here has no way to check them against what really happened. what burner does guarantee is that a hostile host can't reach past its own results into your machine:
 
+- a far end on 0.4 sends its stdout and stderr apart over ssh, and makes `--report` there (`burner log ID --report` reads the copy kept here, `burner -H mini log ID --report` asks mini). one older than 0.4 runs as it did: one stream, `--merge-output` dropped, and `--report` or `--user` stop before burner runs there with a message naming its version. a 0.3 client gets split output from a 0.4 far end
 - the far end's output is escaped on your terminal like a local run's, and a shell's goes through the same terminal filter: no title, clipboard or query escapes reach your terminal, and it's reset at the end from what was really written to it
 - `~.` in a shell is read here and ends the session without asking the far end, and ctrl-c in a run stops ssh here. either way burner there sees ssh go and stops the VM
 - a `--result tar` is parsed again here by the same parser a guest's tar gets, so only regular files and directories with clean names reach your `tar -x`. here it runs as you: on a linux client under rlimits only, without the `burner-parse` user, on a mac in a sandbox too
@@ -400,6 +438,8 @@ it only ever runs `burner` (or `$BURNER`), on linux through sudo when you're not
 `tests/remote.sh` tests `burner -H` over ssh to a private sshd on localhost, all of it in a temp dir. `--fake-only` puts a stand-in burner on the far end (hostile records, escapes, tars, a shell that hangs) and runs anywhere, a mac included; without it the real burner runs there too, booting alpine. run it as yourself, not root.
 
 `tests/systemd.sh` is what only debian-systemd does: units the job starts, poweroff and reboot through systemd, strays, a boot that leaves nothing in the overlay, and its boot time against debian (`BURNER_TIMING_GATE=1` makes that a check, not only a number).
+
+every parser that reads bytes from a guest or a far end is fuzzed: result tars, the console and terminal filter, dns, the network log's lines, what `-H` gets back, and macnet's frames. `cargo test` replays every input in `fuzz/seeds` and `fuzz/regressions` on stable, so a crash saved under `fuzz/regressions/TARGET` is a test from then on. github fuzzes each target for ten minutes a night; `tools/fuzz TARGET [MINUTES]` does the same locally, with the nightly named in `fuzz/nightly` and cargo-fuzz installed.
 
 both VM suites run on github's kvm runners on every push to main, once on each image (alpine, debian, debian-systemd, with systemd.sh on the last), and on a dedicated box with a LAN and vpns. `tests/install.sh` runs install.sh and get.sh in a throwaway debian container with a stand-in burner and systemctl: upgrades, the rollback, `--allow`, uninstall. it installs over the machine it runs on, so only ever in a container.
 

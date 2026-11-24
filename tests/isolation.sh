@@ -601,6 +601,65 @@ who=$(tail -n 1 "$T/user.err" | python3 -I -c 'import json, sys; print(json.load
   && ok "--user runs as burner (1000), sudo works, /out comes back" \
   || bad "--user" "rc=$rc got=$got user=$who"
 
+# 36 --report's file list: an inspector VM looks at the scratch disk after
+# the run. created, changed (content), deleted, a replaced dir with what it
+# had gone, setuid, a name with a newline, a file too big to hash
+sudo burner run --img "$IMG" --disk 3 --report --json-fd 2 -- \
+  'printf "#!/bin/sh\necho a\n" > /usr/local/bin/a; chmod 4755 /usr/local/bin/a; rm -f /etc/hostname; echo "# x" >> /etc/profile; rm -rf /etc/ssl && mkdir /etc/ssl; : > "/root/new
+line"; head -c 70000000 /dev/zero > /var/tmp/big' </dev/null > "$T/f.out" 2> "$T/f.err"; rf=$?
+fl=$(tail -n 1 "$T/f.err" | python3 -I -c '
+import json, sys
+f = json.load(sys.stdin)["result"]["files"]
+e = {x["path"]: x for x in f["entries"] or []}
+a = e.get("/usr/local/bin/a", {})
+ok = [f["seen"], f["by"] == "inspector", a.get("notable") == "setuid", a.get("mode") == "4755", a.get("change") == "created",
+      e.get("/etc/hostname", {}).get("change") == "deleted", "content" in e.get("/etc/profile", {}).get("what", []),
+      e.get("/etc/ssl", {}).get("change") == "replaced", "/root/new\\x0aline" in e,
+      e.get("/var/tmp/big", {}).get("sha256", "x") is None, f["deleted"] >= 2]
+print(" ".join("1" if o else "0" for o in ok))' 2>/dev/null)
+[ "$rf" = 0 ] && [ "$fl" = "1 1 1 1 1 1 1 1 1 1 1" ] && grep -q '^burner: report on burner-' "$T/f.err" \
+  && grep -q '^burner:   files: .* (an inspector VM looked after the run)' "$T/f.err" \
+  && ok "--report lists files: created, changed, deleted, replaced, setuid, odd names, unhashed big ones" \
+  || bad "--report files" "rc=$rf checks=$fl $(grep '^burner:   files' "$T/f.err")"
+
+# 37 the inspector's lifecycle: ls shows it inspecting, burner kill during it
+# ends the run 130, and its cgroup and jail go with the run's
+( sudo burner run --img "$IMG" --disk 4 --report --tag insp -- \
+    'for i in $(seq 280); do head -c 8000000 /dev/urandom > /var/tmp/f$i; done' </dev/null >/dev/null 2>&1; echo $? > "$T/insp.rc" ) &
+seen=""; for _ in $(seq 240); do
+    sudo burner ls 2>/dev/null | grep ' insp ' | grep -q inspecting && { seen=1; break; }
+    sleep 0.5
+done
+[ -n "$seen" ] && sudo burner kill --tag insp >/dev/null 2>&1
+wait
+left=$(sudo sh -c 'ls -d /sys/fs/cgroup/burner/*-i /var/lib/burner/jail/firecracker/*-i 2>/dev/null' | wc -l)
+[ -n "$seen" ] && [ "$(cat "$T/insp.rc")" = 130 ] && [ "$left" = 0 ] \
+  && ok "the inspector shows as inspecting, burner kill during it is 130, nothing of it is left" \
+  || bad "the inspector's lifecycle" "seen=$seen rc=$(cat "$T/insp.rc") left=$left"
+
+# 38 processes from the guest's exec listener: what ran, what was left
+# running and stopped, an argv with a newline escaped
+sudo burner run --img "$IMG" --report --json-fd 2 -- 'ls -R /etc /usr > /dev/null; true; sleep 300 & printf "a\nb" | xargs -0 echo > /dev/null' \
+  </dev/null > /dev/null 2> "$T/p.err"; rp=$?
+pl=$(tail -n 1 "$T/p.err" | python3 -I -c '
+import json, sys
+p = json.load(sys.stdin)["result"]["processes"]
+exes = [x["exe"] for x in p["execs"]]
+args = [a for x in p["execs"] for a in x["argv"]]
+ok = [p["seen"], p["by"] == "guest", any(e.endswith(("/ls", "/busybox")) for e in exes),
+      any("sleep" in (l["exe"] + " ".join(l["argv"])) for l in p["left_running"]), "a\\x0ab" in args,
+      p["started"] >= 3, p["lost"] == 0]
+print(" ".join("1" if o else "0" for o in ok))' 2>/dev/null)
+[ "$rp" = 0 ] && [ "$pl" = "1 1 1 1 1 1 1" ] && grep -q '^burner:   processes, as the VM reported them: ' "$T/p.err" \
+  && ok "--report lists processes from exec events and what was left running" \
+  || bad "--report processes" "rc=$rp checks=$pl"
+
+# 39 the run log keeps refused runs: an unknown image shows as refused
+sudo burner run --img nope -- true </dev/null >/dev/null 2>&1; rn=$?
+sudo burner log --list --limit 3 2>/dev/null | grep '  nope  ' | grep -q ' refused ' && [ "$rn" = 2 ] \
+  && ok "a refused run (an unknown image) is kept, refused in log --list" \
+  || bad "refused runs in the log" "rc=$rn $(sudo burner log --list --limit 3 2>&1 | tail -n 2)"
+
 # ---- 0.4: debian-systemd and the install gate (50 and up)
 
 # 50 while install.sh holds install.lock (from its swap to its exit) no VM

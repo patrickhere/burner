@@ -20,6 +20,7 @@ use super::admin::{caller_uid, log_line, remove_tree, teardown};
 use super::console::{
     Ended, ShellIo, deliver, print_rest, print_rest_err, relay, stream, supervise,
 };
+use super::inspect::Inspected;
 use super::plan::{Input, Plan, RunArgs, flag_checks, image_fix, plan};
 use super::record::{self, Mark, OutputInfo, RunOutcome, ShellEnd, Streams, TarInfo, VmInfo};
 use super::{
@@ -58,6 +59,10 @@ fn guest_words(p: &Plan) -> String {
     if p.merge && p.proto >= 2 {
         w += " burner.merge=1";
     }
+    // the exec listener, /tmp on scratch, what strays stops
+    if p.report && p.proto >= 2 {
+        w += " burner.report=1";
+    }
     w
 }
 
@@ -67,15 +72,51 @@ fn dns_word(cfg: &Config) -> String {
     format!(" burner.dns={}", dns.join(","))
 }
 
-/// the guest's records the parser left on fd 6, read back as hostile. None
-/// when they don't read: not seen, never an empty list
-fn read_report(path: &Path) -> Option<super::report::GuestReport> {
-    let f = File::open(path).ok()?;
-    let mut b = Vec::new();
-    f.take(super::report::REPORT_CAP + 1)
-        .read_to_end(&mut b)
-        .ok()?;
-    super::report::reread(&b)
+/// --report's parts when nothing was looked at
+fn not_seen(why: &str) -> (record::Files, record::Processes) {
+    use record::{Files, Processes};
+    (
+        Files {
+            seen: false,
+            by: None,
+            why: Some(why.into()),
+            complete: false,
+            created: None,
+            changed: None,
+            deleted: None,
+            written_bytes: None,
+            listed: None,
+            not_listed: None,
+            hashed: None,
+            not_hashed: None,
+            rows_cut: None,
+            dirs: None,
+            entries: None,
+        },
+        Processes {
+            seen: false,
+            by: None,
+            why: Some(why.into()),
+            complete: false,
+            started: None,
+            programs: None,
+            lost: None,
+            not_listed: None,
+            rows_cut: None,
+            execs: None,
+            left_running: None,
+            services: None,
+        },
+    )
+}
+
+/// the report's warning: what it was asked for and couldn't see, burner's words
+fn report_warning(why: &str) {
+    json::note_warning(
+        Kind::Report,
+        format!("--report: the files weren't listed ({why})"),
+        false,
+    );
 }
 
 /// err.txt goes in the clean tar: always here, and over -H only for a
@@ -391,15 +432,25 @@ fn run(cfg: &Config, a: &RunArgs) -> Result<u8> {
     }
     // the slot's log counters were read at teardown: the log is whole now
     let died = super::netwire::died();
-    if let Some(log) = super::netwire::finish(cfg) {
-        // after everything else burner says, before the status line and json
-        if !quiet() {
-            for line in super::netwire::words(&log, a.log) {
-                eprintln!("burner: {line}");
-            }
+    let log = super::netwire::finish(cfg);
+    // after everything else burner says, before the status line and json.
+    // with --report its network part is the summary, said once; --log full
+    // still prints the table first, and --log none doesn't hide a report
+    if !quiet() {
+        let words = log.as_ref().map(|l| super::netwire::words(l, a.log));
+        let lines = match (a.report(), words) {
+            (true, Some(w)) if a.log == super::plan::LogMode::Full => w,
+            (true, _) => Vec::new(),
+            (false, w) => w.unwrap_or_default(),
+        };
+        for line in lines {
+            eprintln!("burner: {line}");
         }
+    }
+    if let Some(log) = log.clone() {
         record::set_network(log);
     }
+    let report_text = a.report() && !quiet() && !a.is_shell();
     if let Some(msg) = died {
         record::set_outcome(
             RunOutcome::SandboxError,
@@ -408,8 +459,39 @@ fn run(cfg: &Config, a: &RunArgs) -> Result<u8> {
         );
         res = Err(exit(EXIT_SANDBOX, Kind::Net, msg));
     }
+    if report_text {
+        let code = match &res {
+            Ok(c) => *c,
+            Err(e) => e.downcast_ref::<Exit>().map_or(EXIT_SANDBOX, |x| x.0),
+        };
+        print_report(a, &p, &id, code, log.as_ref());
+    }
     remove_tree(&run_dir);
     res
+}
+
+/// the report after the run, from the record as it stands
+fn print_report(a: &RunArgs, p: &Plan, id: &str, code: u8, net: Option<&crate::netlog::NetLog>) {
+    let r = record::peek();
+    let h = super::report::Head {
+        id,
+        img: &p.img,
+        command: &p.cmd,
+        stdin: a.input == Input::Stdin,
+        host: None,
+        exit: code,
+        outcome: r
+            .get("outcome")
+            .and_then(|o| o.as_str())
+            .unwrap_or("exited"),
+        rc: r.get("rc").and_then(|c| c.as_i64()),
+        secs: r.get("secs").and_then(|s| s.as_f64()).unwrap_or(0.0),
+        net: p.net.name(),
+    };
+    for line in super::report::lines(&h, &r, net) {
+        let l = escape_controls(format!("burner: {line}\n").as_bytes());
+        let _ = io::stderr().write_all(&l);
+    }
 }
 
 fn timed_teardown(cfg: &Config, id: &str, child: Option<&mut Child>) {
@@ -503,6 +585,8 @@ fn run_vm(
         token,
         deadline,
         tty_rec,
+        dns: vmm_dns,
+        tap,
         // macnet goes with the VMM's group; this only waits for it at the end
         #[cfg(target_os = "macos")]
             net: _net,
@@ -650,6 +734,12 @@ fn run_vm(
         return Ok(code);
     }
     let mut stdout = child.stdout.take().context("no console pipe")?;
+    #[cfg(target_os = "linux")]
+    let capped = tap
+        .as_deref()
+        .map(|t| super::report::CapSampler::start(t, cfg.net.rate));
+    #[cfg(target_os = "macos")]
+    let _ = &tap;
 
     let shown = stream(
         &mut stdout,
@@ -667,6 +757,10 @@ fn run_vm(
         outcome = supervise(&mut child, deadline, cfg, id);
     }
     record::mark(Mark::Ended);
+    #[cfg(target_os = "linux")]
+    if let Some(c) = capped {
+        record::set_net_capped(c.finish());
+    }
     let live_bytes = live.bytes();
     let err_live_bytes = err_live.as_ref().map_or(0, Out::bytes);
     // what the command wrote in all and what of it wasn't kept, when a result
@@ -684,6 +778,11 @@ fn run_vm(
         Outcome::Timeout | Outcome::Cancelled | Outcome::Interrupted | Outcome::Detached => {
             timed_teardown(cfg, id, Some(&mut child));
             *held = None;
+            if p.report {
+                let (f, pr) = not_seen("stopped");
+                report_warning("stopped");
+                record::set_report(f, pr);
+            }
             match outcome {
                 Outcome::Timeout => {
                     let msg = format!("killed at the {}s time limit", p.ttl);
@@ -722,12 +821,59 @@ fn run_vm(
                 report: &rep_path,
             };
             let meta = result::parse(raw_fd, &sinks, &cfg.paths.state);
-            let guest = (!meta.fatal).then(|| read_report(&rep_path)).flatten();
+            let guest = (!meta.fatal)
+                .then(|| super::report::read_back(&rep_path))
+                .flatten();
             let fc_tail = if meta.rc.is_none() {
                 tail_of(&vmm_log, 1500)
             } else {
                 Vec::new()
             };
+            // --report: the job's own records, then an inspector VM on its
+            // scratch disk while the slot, the uid and the jail are still held
+            let mut stopped = false;
+            if p.report {
+                let (mut files, mut procs) = not_seen("image_proto");
+                if p.proto >= 2 {
+                    let g = guest.as_ref();
+                    procs = match g.and_then(|g| g.processes.clone()) {
+                        Some(pr) => pr,
+                        None => {
+                            not_seen(if meta.helper {
+                                "no_listener"
+                            } else {
+                                "no_helper"
+                            })
+                            .1
+                        }
+                    };
+                    if procs.services.is_none() {
+                        procs.services = g.map(|g| g.services.clone());
+                    }
+                    files = if !meta.helper {
+                        not_seen("no_helper").0
+                    } else {
+                        match super::inspect::inspect(cfg, p, id, uid, &vmm_dns) {
+                            Inspected::Listed(f, secs) => {
+                                record::set_inspect(secs);
+                                *f
+                            }
+                            Inspected::Not(w, secs) => {
+                                record::set_inspect(secs);
+                                not_seen(w).0
+                            }
+                            Inspected::Stopped => {
+                                stopped = true;
+                                not_seen("stopped").0
+                            }
+                        }
+                    };
+                }
+                if let Some(w) = files.why.clone() {
+                    report_warning(&w);
+                }
+                record::set_report(files, procs);
+            }
             if meta.rc.is_none() && cgroup::oom_kills(id) > 0 {
                 let msg = "the VM's cgroup ran out of memory and the kernel killed firecracker";
                 json::note_warning(Kind::Oom, msg, false);
@@ -738,7 +884,11 @@ fn run_vm(
             let until = Instant::now() + DELIVER_TIMEOUT;
             print_rest(&meta, &log, &live, &diag, until);
             if let Some(e) = &err_live {
-                let from = if shown.capped {
+                // no helper, or a live view that failed: what was shown
+                // can't be trusted to be the first 64K
+                let from = if !meta.helper || meta.err_partial {
+                    0
+                } else if shown.capped {
                     shown.stderr_shown
                 } else {
                     u64::MAX
@@ -746,11 +896,15 @@ fn run_vm(
                 print_rest_err(&meta, &err_log, from, e, &diag, until);
             }
             if !meta.fatal {
-                bytes = Some(fs::metadata(&log).map_or(0, |m| m.len()) + meta.skipped);
+                bytes = Some(
+                    fs::metadata(&log)
+                        .map_or(0, |m| m.len())
+                        .saturating_add(meta.skipped),
+                );
                 skipped = meta.skipped;
                 if err_live.is_some() {
                     let n = fs::metadata(&err_log).map_or(0, |m| m.len());
-                    err_bytes = Some(n + meta.err_skipped);
+                    err_bytes = Some(n.saturating_add(meta.err_skipped));
                     err_skipped = meta.err_skipped;
                 }
             }
@@ -865,6 +1019,16 @@ fn run_vm(
                 ends(RunOutcome::SandboxError, Kind::Sandbox, msg);
                 code = EXIT_SANDBOX;
             }
+            // a kill during the inspection is still a kill
+            if stopped {
+                let msg = if is_interrupted() {
+                    "interrupted while its report was made, sandbox stopped"
+                } else {
+                    "killed by burner kill while its report was made"
+                };
+                ends(RunOutcome::Killed, Kind::Killed, msg.into());
+                code = EXIT_INTERRUPTED;
+            }
             if let Some(out) = &tar_out {
                 // a tar that didn't arrive whole is a failed run, whatever the guest said
                 let delivered =
@@ -894,9 +1058,9 @@ fn run_vm(
     let split = err_live.is_some();
     record::set_output(OutputInfo {
         // the totals, both streams
-        bytes: bytes.map(|b| b + err_bytes.unwrap_or(0)),
+        bytes: bytes.map(|b| b.saturating_add(err_bytes.unwrap_or(0))),
         live_bytes: live_bytes + err_live_bytes,
-        skipped_bytes: skipped + err_skipped,
+        skipped_bytes: skipped.saturating_add(err_skipped),
         dropped,
         streams: Some(if split {
             Streams::Split
@@ -974,6 +1138,11 @@ struct Vmm {
     /// a shell's job disk, opened for writing before the VM could touch it:
     /// relay writes the terminal size there
     tty_rec: Option<File>,
+    /// the job's burner.dns word, empty without a network: the inspector
+    /// leaves out the resolv.conf it made
+    dns: String,
+    /// linux: the VM's tap, for the time at the network cap
+    tap: Option<String>,
     #[cfg(target_os = "macos")]
     net: Option<crate::macnet::Proc>,
 }
@@ -1056,6 +1225,8 @@ fn launch(
         boot += &format!(" burner.limit={}", guest_limit(p.ttl));
     }
     let mut ifaces = Vec::new();
+    let mut dns = String::new();
+    let mut tap = None;
     if let Some(i) = net_slot {
         // the log's reader first: a tap never passes traffic nobody records
         super::netwire::start_linux(cfg, id, i, p.net)?;
@@ -1065,11 +1236,11 @@ fn launch(
         let rate = json!({"bandwidth": {"size": cfg.net.rate, "refill_time": 1000}});
         ifaces.push(json!({"iface_id": "eth0", "host_dev_name": s.tap, "guest_mac": format!("06:00:ac:1d:{:02x}:{:02x}", i >> 8, i & 0xff),
                            "rx_rate_limiter": rate, "tx_rate_limiter": rate}));
+        dns = dns_word(cfg);
+        tap = Some(s.tap.clone());
         boot += &format!(
             " ip={}::{}:255.255.255.252:burner:eth0:off{}",
-            s.guest,
-            s.host,
-            dns_word(cfg)
+            s.guest, s.host, dns
         );
     }
     if p.shell {
@@ -1180,6 +1351,8 @@ fn launch(
         token,
         deadline,
         tty_rec,
+        dns,
+        tap,
     })
 }
 
@@ -1247,14 +1420,14 @@ fn launch(
         boot += &format!(" burner.limit={}", guest_limit(p.ttl));
     }
     // the same addresses as on linux, though each VM is alone on its wire
+    let mut dns = String::new();
     let net = match net_slot {
         Some(i) => {
             let s = net::slot(cfg, i)?;
+            dns = dns_word(cfg);
             boot += &format!(
                 " ip={}::{}:255.255.255.252:burner:eth0:off{}",
-                s.guest,
-                s.host,
-                dns_word(cfg)
+                s.guest, s.host, dns
             );
             let (vm_end, net_end) = crate::macnet::pair().context("the VM's network socket")?;
             // the connection log: macnet writes its decisions, a thread here reads them
@@ -1362,6 +1535,8 @@ fn launch(
         token,
         deadline,
         tty_rec,
+        dns,
+        tap: None,
         net,
     })
 }
@@ -1645,7 +1820,7 @@ fn disk_left(dir: &Path, need: u64) -> bool {
 
 /// a disk file with all its blocks reserved up front, so a guest filling it
 /// can never fill the host. keeps 1 GiB free for everything else
-fn reserve(cfg: &Config, path: &Path, size: u64) -> Result<()> {
+pub(super) fn reserve(cfg: &Config, path: &Path, size: u64) -> Result<()> {
     // check and allocate under one lock, so two runs can't both count the same free space
     let _disk = sys::Lock::exclusive_until(
         &cfg.paths.state.join("disk.lock"),

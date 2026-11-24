@@ -163,6 +163,13 @@ pub struct Timing {
     pub command: Option<f64>,
     pub collect: Option<f64>,
     pub teardown: Option<f64>,
+    /// the inspector VM, boot to parse (--report). null without one
+    #[serde(default)]
+    pub inspect: Option<f64>,
+    /// seconds the network ran at net.rate. null without a network, or
+    /// where it wasn't measured
+    #[serde(default)]
+    pub net_capped: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -400,6 +407,10 @@ struct Rec {
     /// past the flag checks: a run that ends without a result from here on
     /// was refused, and the run log keeps a record of it
     planned: bool,
+    files: Option<Files>,
+    processes: Option<Processes>,
+    inspect: Option<f64>,
+    net_capped: Option<f64>,
 }
 
 static REC: Mutex<Option<Rec>> = Mutex::new(None);
@@ -456,6 +467,36 @@ pub(super) fn set_tar(t: TarInfo) {
 
 pub(super) fn set_network(n: crate::netlog::NetLog) {
     with(|r| r.network = Some(n))
+}
+
+/// the run as it stands, for the report printed before the json: how it
+/// ended so far, its parts, the time since it was queued
+pub(super) fn peek() -> Value {
+    with(|r| {
+        let (o, rc) = r.outcome.unwrap_or((RunOutcome::SandboxError, None));
+        let secs = r.marks[Mark::Queue as usize].map_or(0.0, |q| q.elapsed().as_secs_f64());
+        json!({"outcome": o, "rc": rc.filter(|_| o == RunOutcome::Exited), "secs": secs,
+               "files": r.files, "processes": r.processes,
+               "timing_secs": {"net_capped": r.net_capped}})
+    })
+}
+
+/// --report's parts
+pub(super) fn set_report(f: Files, p: Processes) {
+    with(|r| {
+        r.files = Some(f);
+        r.processes = Some(p);
+    })
+}
+
+pub(super) fn set_inspect(secs: f64) {
+    with(|r| r.inspect = Some(secs))
+}
+
+/// linux only until macnet counts the time its bucket was empty
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(super) fn set_net_capped(secs: f64) {
+    with(|r| r.net_capped = Some((secs * 10.0).round() / 10.0))
 }
 
 pub(super) fn mark(m: Mark) {
@@ -550,6 +591,8 @@ impl Rec {
             collect: m(Mark::Ended)
                 .map(|e| secs(now.saturating_duration_since(e).saturating_sub(teardown))),
             teardown: r.teardown.map(secs),
+            inspect: r.inspect,
+            net_capped: r.net_capped,
         };
         let total = secs(now.saturating_duration_since(start));
         let result = r.id.clone().filter(|_| !usage).map(|id| RunResult {
@@ -565,8 +608,8 @@ impl Rec {
             output: r.output.clone(),
             result_tar: r.result_tar.clone(),
             network: r.network.clone(),
-            files: None,
-            processes: None,
+            files: r.files.clone(),
+            processes: r.processes.clone(),
         });
         Finished {
             code,
@@ -791,7 +834,7 @@ mod tests {
         assert!(f.ok() && f.reason.is_none());
         assert_eq!(
             serde_json::to_string(&f.result).unwrap(),
-            r#"{"id":"burner-3f9a1c2b7d10","outcome":"exited","rc":3,"shell_end":null,"guest_error":null,"guest_result":null,"secs":3.0,"timing_secs":{"queue":0.0,"prepare":0.5,"boot":1.6,"command":0.5,"collect":0.1,"teardown":0.3},"vm":{"img":"alpine","backend":"firecracker","vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600,"net":"web","tag":null,"guest_proto":2,"user":"burner"},"output":{"bytes":1834,"live_bytes":1834,"skipped_bytes":0,"dropped":false,"streams":"split","stdout_bytes":1800,"stderr_bytes":34,"stderr_live_bytes":34,"stderr_skipped_bytes":0},"result_tar":null,"network":null,"files":null,"processes":null}"#
+            r#"{"id":"burner-3f9a1c2b7d10","outcome":"exited","rc":3,"shell_end":null,"guest_error":null,"guest_result":null,"secs":3.0,"timing_secs":{"queue":0.0,"prepare":0.5,"boot":1.6,"command":0.5,"collect":0.1,"teardown":0.3,"inspect":null,"net_capped":null},"vm":{"img":"alpine","backend":"firecracker","vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600,"net":"web","tag":null,"guest_proto":2,"user":"burner"},"output":{"bytes":1834,"live_bytes":1834,"skipped_bytes":0,"dropped":false,"streams":"split","stdout_bytes":1800,"stderr_bytes":34,"stderr_live_bytes":34,"stderr_skipped_bytes":0},"result_tar":null,"network":null,"files":null,"processes":null}"#
         );
     }
 

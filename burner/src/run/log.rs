@@ -39,9 +39,9 @@ const LIST_DEFAULT: usize = 50;
 const LIST_COMMAND: usize = 60;
 
 impl LogArgs {
-    /// a flag that parses but isn't built yet
+    /// a flag that parses but isn't built yet: none now
     pub fn unbuilt(&self) -> Option<&'static str> {
-        self.report.then_some("burner log --report: not yet")
+        None
     }
 
     /// burner's argv on the far end of -H. checked here: an id like
@@ -61,6 +61,9 @@ impl LogArgs {
                 v.push(format!("--limit={n}"));
             }
             return Ok(v);
+        }
+        if self.report {
+            v.push("--report".into());
         }
         match &self.id {
             Some(id) if !valid_id(id) => Err(LOG_USAGE.into()),
@@ -106,7 +109,9 @@ pub fn log(cfg: &Config, a: &LogArgs) -> Result<ExitCode> {
         return Ok(json::fail("log", EXIT_FAILED, Kind::NotFound, msg));
     };
     let net = k.network();
-    if !json::on() {
+    if !json::on() && a.report {
+        print!("{}", report_text(&k, net.as_ref()));
+    } else if !json::on() {
         let mut out = head_line(&k.head) + "\n";
         match &net {
             _ if k.head.outcome == crate::runlog::REFUSED => {
@@ -128,6 +133,50 @@ pub fn log(cfg: &Config, a: &LogArgs) -> Result<ExitCode> {
         }
     }
     Ok(json::reply("log", 0, Some(log_json(&k, net))))
+}
+
+/// burner log ID --report: the head line, then the report as the run printed
+/// it, from the record. a run that didn't ask for one gets its network part
+/// and a line saying so
+fn report_text(k: &Kept, net: Option<&NetLog>) -> String {
+    let h = &k.head;
+    let mut out = head_line(h) + "\n";
+    if h.outcome == crate::runlog::REFUSED {
+        let why = h.reason.as_ref().map_or("", |r| r.message.as_str());
+        return out + &sanitize(&format!("{}: refused: {why}", h.id)) + "\n";
+    }
+    let asked = h.report || k.result.get("files").is_some_and(|f| f.is_object());
+    let lines = if asked {
+        let rh = crate::run::report::Head {
+            id: &h.id,
+            img: &h.img,
+            command: &h.command,
+            stdin: false,
+            host: h.host.as_deref(),
+            exit: h.exit,
+            outcome: &h.outcome,
+            rc: h.rc,
+            secs: h.secs,
+            net: &h.net,
+        };
+        crate::run::report::lines(&rh, &k.result, net)
+    } else {
+        let mut l: Vec<String> = match net {
+            Some(n) => crate::netlog::report_lines(n)
+                .into_iter()
+                .map(|x| x.strip_prefix("burner: ").unwrap_or(&x).to_string())
+                .collect(),
+            None if h.net == "none" => vec!["no network (--net none)".into()],
+            None => vec!["no connection log was kept for it".into()],
+        };
+        l.push(crate::run::report::not_asked().into());
+        l
+    };
+    for l in lines {
+        out += &sanitize(&l);
+        out.push('\n');
+    }
+    out
 }
 
 /// burner log --json: the connection log's fields as 0.3.0 had them, an
@@ -301,7 +350,8 @@ fn when(unix: u64) -> String {
 /// what's printed passes the terminal filter: a copy's text came from
 /// another machine
 fn sanitize(s: &str) -> String {
-    String::from_utf8_lossy(&crate::output::escape_controls(s.as_bytes())).into_owned()
+    let one = s.replace('\n', "\\n").replace('\r', "\\r");
+    String::from_utf8_lossy(&crate::output::escape_controls(one.as_bytes())).into_owned()
 }
 
 #[cfg(test)]
@@ -404,11 +454,14 @@ mod tests {
             ["log", "burner-0123456789ab"]
         );
         assert!(a(false, None, None, Some("-Hx")).remote_argv().is_err());
-        // not built yet: refused here, never sent
         let r = LogArgs {
             report: true,
             ..a(false, None, None, Some("burner-0123456789ab"))
         };
-        assert_eq!(r.remote_argv().unwrap_err(), "burner log --report: not yet");
+        assert_eq!(
+            r.remote_argv().unwrap(),
+            ["log", "--report", "burner-0123456789ab"]
+        );
+        assert_eq!(r.unbuilt(), None);
     }
 }

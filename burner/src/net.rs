@@ -361,13 +361,50 @@ pub struct DownResult {
     pub stopped_vms: usize,
 }
 
-/// the full nft ruleset for this config
+/// the full nft ruleset for this config, as a first load runs it
 pub fn ruleset(cfg: &Config) -> Result<String> {
-    Ok(ruleset_for(cfg, &cfg.uplink()?, &blocked(cfg)?))
+    Ok(ruleset_for(
+        cfg,
+        &cfg.uplink()?,
+        &blocked(cfg)?,
+        Load::Fresh,
+    ))
 }
 
-/// the pure half of ruleset
-fn ruleset_for(cfg: &Config, uplink: &str, blocked: &[String]) -> String {
+/// how a ruleset goes in
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Load {
+    /// burner's tables deleted and made again: none loaded yet, or one from
+    /// another layout
+    Fresh,
+    /// over a table of this layout: its rules and the shared sets refilled,
+    /// each slot's chains, counters, meters and elements left as they are,
+    /// so a VM's log counts run straight through it
+    InPlace,
+}
+
+/// the base chains whose rules a reload replaces, one flush each
+const FILLED_CHAINS: [&str; 4] = ["ingress", "input", "forward", "log_after"];
+/// and the sets it refills. the per-slot ones (tap_ip, tap_gw, the mode
+/// sets, the log maps) aren't here, a reload keeps them
+const FILLED_SETS: [&str; 2] = ["blocked4", "resolvers"];
+
+/// the per-tap rate limits, each a set named burner_<this>. a reload keeps
+/// them, so it doesn't hand a VM a fresh burst either
+const RATES: [&str; 7] = [
+    "pps",
+    "dns_web",
+    "dns_open",
+    "ping_web",
+    "ping_open",
+    "web",
+    "open",
+];
+
+/// the pure half of ruleset. everything in one nft transaction: the tables,
+/// sets and base chains declared (which nft takes again when they're there
+/// already), the chains and shared sets flushed, then every rule and element
+fn ruleset_for(cfg: &Config, uplink: &str, blocked: &[String], load: Load) -> String {
     let blocked = blocked.join(", ");
     let resolvers = cfg
         .net
@@ -378,15 +415,28 @@ fn ruleset_for(cfg: &Config, uplink: &str, blocked: &[String]) -> String {
         .join(", ");
     let subnet = &cfg.net.subnet;
     let t = TAP_PREFIX;
-    format!(
-        r#"table inet {TABLE}
-delete table inet {TABLE}
-table inet {TABLE} {{
-    set blocked4 {{ type ipv4_addr; flags interval; auto-merge; elements = {{ {blocked} }} }}
-    set resolvers {{ type ipv4_addr; elements = {{ {resolvers} }} }}
+    // each per-tap rate limit's state: declared sets the rules update, not
+    // meters, which nft 1.0 won't add again over the set one left behind
+    let rates: String = RATES
+        .iter()
+        .map(|r| format!("    set {TABLE}_{r} {{ type ifname; size 65535; flags dynamic; }}\n"))
+        .collect();
+    let mut o = String::new();
+    if load == Load::Fresh {
+        o += &format!(
+            "table inet {TABLE}\ndelete table inet {TABLE}\ntable ip {NAT_TABLE}\ndelete table ip {NAT_TABLE}\n"
+        );
+    }
+    o += &format!(
+        r#"table inet {TABLE} {{
+    set blocked4 {{ type ipv4_addr; flags interval; auto-merge; }}
+    set resolvers {{ type ipv4_addr; }}
     set mode_web {{ type ifname; }}
     set mode_open {{ type ifname; }}
     set tap_ip {{ type ifname . ipv4_addr; }}
+    # each tap's gateway address, its host side. also what says a loaded
+    # table has this layout, so a reload can go in place
+    set tap_gw {{ type ifname . ipv4_addr; }}
 
     # the connection log: per tap, a jump into chains that only log and
     # return. a tap with no element here just isn't logged
@@ -394,24 +444,57 @@ table inet {TABLE} {{
     map log_up {{ type ifname : verdict; }}
     map log_down {{ type ifname : verdict; }}
 
+{rates}
+    chain ingress {{
+        type filter hook prerouting priority -450; policy accept;
+    }}
+    chain input {{
+        type filter hook input priority filter - 10; policy accept;
+    }}
+    chain forward {{
+        type filter hook forward priority filter - 10; policy accept;
+    }}
+    chain log_after {{
+        type filter hook forward priority filter - 9; policy accept;
+    }}
+}}
+
+table ip {NAT_TABLE} {{
+    chain postrouting {{
+        type nat hook postrouting priority srcnat; policy accept;
+    }}
+}}
+
+"#
+    );
+    for c in FILLED_CHAINS {
+        o += &format!("flush chain inet {TABLE} {c}\n");
+    }
+    o += &format!("flush chain ip {NAT_TABLE} postrouting\n");
+    for (s, elems) in FILLED_SETS.iter().zip([&blocked, &resolvers]) {
+        o += &format!("flush set inet {TABLE} {s}\n");
+        if !elems.is_empty() {
+            o += &format!("add element inet {TABLE} {s} {{ {elems} }}\n");
+        }
+    }
+    o += &format!(
+        r#"
+table inet {TABLE} {{
     # before defrag and conntrack (-400): spoofed, fragmented or flooding guest
     # packets never reach shared state on the host
     chain ingress {{
-        type filter hook prerouting priority -450; policy accept;
         iifname "{t}*" meta nfproto ipv6 drop
         iifname "{t}*" iifname . ip saddr != @tap_ip drop
         iifname "{t}*" ip frag-off & 0x3fff != 0 drop
-        iifname "{t}*" meter {TABLE}_pps {{ iifname limit rate over 3000/second burst 6000 packets }} drop
+        iifname "{t}*" update @{TABLE}_pps {{ iifname limit rate over 3000/second burst 6000 packets }} drop
     }}
 
     chain input {{
-        type filter hook input priority filter - 10; policy accept;
         iifname "{t}*" ct state new iifname vmap @log_try
         iifname "{t}*" drop
     }}
 
     chain forward {{
-        type filter hook forward priority filter - 10; policy accept;
         iifname "{t}*" ct state new iifname vmap @log_try
         iifname "{t}*" meta nfproto ipv6 drop
         oifname "{t}*" meta nfproto ipv6 drop
@@ -419,14 +502,14 @@ table inet {TABLE} {{
         iifname "{t}*" oifname != "{uplink}" drop
         iifname "{t}*" ip daddr @blocked4 drop
         iifname "{t}*" ct state established,related accept
-        iifname @mode_web meta l4proto {{ tcp, udp }} th dport 53 ip daddr @resolvers meter {TABLE}_dns_web {{ iifname limit rate 20/second burst 50 packets }} accept
-        iifname @mode_open meta l4proto {{ tcp, udp }} th dport 53 ip daddr @resolvers meter {TABLE}_dns_open {{ iifname limit rate 20/second burst 50 packets }} accept
+        iifname @mode_web meta l4proto {{ tcp, udp }} th dport 53 ip daddr @resolvers update @{TABLE}_dns_web {{ iifname limit rate 20/second burst 50 packets }} accept
+        iifname @mode_open meta l4proto {{ tcp, udp }} th dport 53 ip daddr @resolvers update @{TABLE}_dns_open {{ iifname limit rate 20/second burst 50 packets }} accept
         iifname "{t}*" meta l4proto {{ tcp, udp }} th dport 53 drop
-        iifname @mode_web icmp type echo-request meter {TABLE}_ping_web {{ iifname limit rate 5/second burst 10 packets }} accept
-        iifname @mode_open icmp type echo-request meter {TABLE}_ping_open {{ iifname limit rate 5/second burst 10 packets }} accept
-        iifname @mode_web tcp dport {{ 80, 443 }} ct state new meter {TABLE}_web {{ iifname limit rate 20/second burst 40 packets }} accept
+        iifname @mode_web icmp type echo-request update @{TABLE}_ping_web {{ iifname limit rate 5/second burst 10 packets }} accept
+        iifname @mode_open icmp type echo-request update @{TABLE}_ping_open {{ iifname limit rate 5/second burst 10 packets }} accept
+        iifname @mode_web tcp dport {{ 80, 443 }} ct state new update @{TABLE}_web {{ iifname limit rate 20/second burst 40 packets }} accept
         iifname @mode_open tcp dport {{ 25, 465, 587 }} drop
-        iifname @mode_open ct state new meter {TABLE}_open {{ iifname limit rate 50/second burst 100 packets }} accept
+        iifname @mode_open ct state new update @{TABLE}_open {{ iifname limit rate 50/second burst 100 packets }} accept
         iifname "{t}*" drop
         oifname "{t}*" ct state established,related accept
         oifname "{t}*" drop
@@ -436,7 +519,6 @@ table inet {TABLE} {{
     # it only ever sees what burner let through. it logs and never decides:
     # its returns end it like its accept policy would
     chain log_after {{
-        type filter hook forward priority filter - 9; policy accept;
         iifname "{t}*" udp dport 53 iifname vmap @log_up
         iifname "{t}*" udp dport 53 return
         iifname "{t}*" ct state new iifname vmap @log_up
@@ -446,16 +528,14 @@ table inet {TABLE} {{
     }}
 }}
 
-table ip {NAT_TABLE}
-delete table ip {NAT_TABLE}
 table ip {NAT_TABLE} {{
     chain postrouting {{
-        type nat hook postrouting priority srcnat; policy accept;
         ip saddr {subnet} oifname "{uplink}" masquerade
     }}
 }}
 "#
-    )
+    );
+    o
 }
 
 fn nft(script: &str, check: bool) -> Result<()> {
@@ -609,11 +689,25 @@ fn log_maps_ok() -> bool {
     run("nft", &["list", "map", "inet", TABLE, "log_try"]).is_ok()
 }
 
+/// the loaded table has this burner's layout, so a reload can go in place.
+/// one an older burner loaded lacks the tap_gw set
+fn layout_ok() -> bool {
+    run("nft", &["list", "set", "inet", TABLE, "tap_gw"]).is_ok()
+}
+
 /// load the ruleset and turn on forwarding. safe to run again: the reload is
-/// one nft transaction, and running VMs get their tap entries back right after
+/// one nft transaction. over a table of this layout it goes in place, so
+/// running VMs keep their entries, log chains and counters through it; over
+/// anything else the tables are made again and running VMs get their tap
+/// entries back right after
 pub fn up(cfg: &Config) -> Result<Vec<String>> {
     let _lock = net_lock(cfg)?;
-    let rules = ruleset(cfg)?;
+    let load = if table_exists() && layout_ok() {
+        Load::InPlace
+    } else {
+        Load::Fresh
+    };
+    let rules = ruleset_for(cfg, &cfg.uplink()?, &blocked(cfg)?, load);
     // routing first: without the nft table no tap can come up, so a failure
     // here leaves VMs with no network instead of the host's routes
     routing_up(cfg).context("setting up the VM routing table")?;
@@ -691,6 +785,14 @@ fn slot_script(s: &Slot, i: u32, mode: Mode) -> String {
             o += &format!("add rule inet {TABLE} {c}_{tap} {r}\n");
         }
     }
+    o + &slot_elements(s, mode)
+}
+
+/// the elements that point a tap at its log chains and let its traffic
+/// through. adding one that's there already changes nothing
+fn slot_elements(s: &Slot, mode: Mode) -> String {
+    let tap = &s.tap;
+    let mut o = String::new();
     for (map, c) in [("log_try", "lt"), ("log_up", "lu"), ("log_down", "ld")] {
         o += &format!("add element inet {TABLE} {map} {{ \"{tap}\" : jump {c}_{tap} }}\n");
     }
@@ -754,16 +856,42 @@ fn parse_counter(json: &[u8]) -> Option<u64> {
         .as_u64()
 }
 
-/// put running VMs' taps back in the sets, after a reload or a fail-closed flush
+/// a tap's three log chains and four counters are all in `nft list table`'s
+/// text
+fn slot_loaded(table: &str, tap: &str) -> bool {
+    ["lt", "lu", "ld"]
+        .iter()
+        .all(|c| table.contains(&format!("chain {c}_{tap} {{")))
+        && COUNTERS
+            .iter()
+            .all(|c| table.contains(&format!("counter {c}_{tap} {{")))
+}
+
+/// put running VMs' taps back in the sets, after a reload or a fail-closed
+/// flush. a slot whose log chains are still there (an in-place reload, a
+/// flush) gets its elements only: its chains and counters stay as they are,
+/// so its log counts run on. one made again gets the whole slot
 fn readd_running(cfg: &Config) -> Result<()> {
     let mut readd = String::new();
+    let mut loaded: Option<String> = None;
     for v in Ledger::open(&cfg.paths.state)?.all() {
         let (Some(i), Some(mode)) = (v.net_slot, Mode::parse(&v.net)) else {
             continue;
         };
         let s = slot(cfg, i)?;
         if mode != Mode::None && std::path::Path::new("/sys/class/net").join(&s.tap).exists() {
-            readd += &slot_script(&s, i, mode);
+            let table = loaded.get_or_insert_with(|| {
+                helper("nft", &["list", "table", "inet", TABLE], None)
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default()
+            });
+            readd += &if slot_loaded(table, &s.tap) {
+                slot_elements(&s, mode)
+            } else {
+                slot_script(&s, i, mode)
+            };
         }
     }
     if !readd.is_empty() {
@@ -1713,21 +1841,129 @@ pub(crate) mod tests {
         assert_eq!(log_group(1023), 30240);
     }
 
-    /// the rules of one chain in a ruleset, trimmed
+    /// the rules of one chain in a ruleset, trimmed: its last block, after
+    /// the declaration with its hook
     fn chain<'a>(rules: &'a str, name: &str) -> Vec<&'a str> {
-        let start = rules.find(&format!("chain {name} {{")).unwrap();
+        let start = rules.rfind(&format!("chain {name} {{")).unwrap();
         rules[start..]
             .lines()
-            .skip(2)
+            .skip(1)
             .take_while(|l| l.trim() != "}")
             .map(str::trim)
             .collect()
     }
 
     #[test]
+    fn a_reload_goes_in_place() {
+        let cfg = Config::default();
+        let b = ["10.0.0.0/8".to_string()];
+        let fresh = ruleset_for(&cfg, "eth0", &b, Load::Fresh);
+        let again = ruleset_for(&cfg, "eth0", &b, Load::InPlace);
+        // a fresh load deletes both tables first, a reload deletes nothing
+        assert!(fresh.starts_with(
+            "table inet burner\ndelete table inet burner\ntable ip burner_nat\ndelete table ip burner_nat\n"
+        ));
+        assert!(!again.contains("delete"), "{again}");
+        assert_eq!(
+            fresh.lines().skip(4).collect::<Vec<_>>(),
+            again.lines().collect::<Vec<_>>()
+        );
+        // what it flushes is the base chains and the two shared sets, never
+        // a slot's chains, counters, maps or pass-through sets
+        let flushed: Vec<&str> = again.lines().filter(|l| l.starts_with("flush")).collect();
+        assert_eq!(
+            flushed,
+            [
+                "flush chain inet burner ingress",
+                "flush chain inet burner input",
+                "flush chain inet burner forward",
+                "flush chain inet burner log_after",
+                "flush chain ip burner_nat postrouting",
+                "flush set inet burner blocked4",
+                "flush set inet burner resolvers",
+            ]
+        );
+        for kept in [
+            "tap_ip",
+            "tap_gw",
+            "mode_web",
+            "mode_open",
+            "log_try",
+            "log_up",
+            "log_down",
+            "_bn",
+        ] {
+            assert!(!flushed.iter().any(|l| l.contains(kept)), "{kept}");
+        }
+        // the flushes come after the declarations, the rules after them
+        let decl = again
+            .find("type filter hook forward priority filter - 10")
+            .unwrap();
+        let flush = again.find("flush chain inet burner forward").unwrap();
+        let rule = again
+            .find("iifname \"bn*\" ip daddr @blocked4 drop")
+            .unwrap();
+        assert!(decl < flush && flush < rule);
+        // declarations hold no rules and no elements: the base chains are
+        // only their hook line
+        let head = &again[..again.find("flush").unwrap()];
+        for c in FILLED_CHAINS.iter().chain(&["postrouting"]) {
+            let at = head.find(&format!("chain {c} {{\n")).unwrap();
+            let lines: Vec<&str> = head[at..].lines().take(3).map(str::trim).collect();
+            assert!(
+                lines[1].starts_with("type ") && lines[2] == "}",
+                "{c}: {lines:?}"
+            );
+        }
+        assert!(!head.contains("elements"));
+        // every rate limit is a set declared up there, none a meter
+        assert!(!again.contains("meter"));
+        let used: Vec<&str> = again
+            .split("update @")
+            .skip(1)
+            .map(|r| r.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(used.len(), RATES.len());
+        for u in used {
+            assert!(
+                head.contains(&format!(
+                    "set {u} {{ type ifname; size 65535; flags dynamic; }}"
+                )),
+                "{u}"
+            );
+        }
+        assert!(again.contains("add element inet burner blocked4 { 10.0.0.0/8 }\n"));
+        assert!(again.contains("add element inet burner resolvers { 9.9.9.9, 1.1.1.1 }\n"));
+        // an empty set is flushed and left empty, nft takes no empty element list
+        let none = ruleset_for(&cfg, "eth0", &[], Load::InPlace);
+        assert!(none.contains("flush set inet burner blocked4\nflush set inet burner resolvers\n"));
+    }
+
+    #[test]
+    fn a_readd_keeps_what_a_slot_has() {
+        let cfg = Config::default();
+        let s = slot(&cfg, 3).unwrap();
+        let e = slot_elements(&s, Mode::Open);
+        // the elements only: no counter, chain or rule made again
+        assert!(e.lines().all(|l| l.starts_with("add element ")), "{e}");
+        assert!(e.contains("add element inet burner tap_ip { bn3 . 172.29.217.14 }"));
+        assert!(e.contains("add element inet burner mode_open { bn3 }"));
+        assert!(slot_script(&s, 3, Mode::Open).ends_with(&e));
+        // what nft list table prints for a slot, on 1.0.9 and 1.1
+        let listed = "table inet burner {\n\tcounter n_bn3 {\n\t\tpackets 4 bytes 240\n\t}\n\tcounter over_bn3 {\n\t\tpackets 0 bytes 0\n\t}\n\tcounter up_bn3 {\n\t\tpackets 1 bytes 60\n\t}\n\tcounter down_bn3 {\n\t\tpackets 1 bytes 60\n\t}\n\tchain lt_bn3 {\n\t}\n\tchain lu_bn3 {\n\t}\n\tchain ld_bn3 {\n\t}\n}\n";
+        assert!(slot_loaded(listed, "bn3"));
+        assert!(!slot_loaded(listed, "bn1"));
+        assert!(!slot_loaded(&listed.replace("counter up_bn3 {", ""), "bn3"));
+        assert!(!slot_loaded(&listed.replace("chain ld_bn3 {", ""), "bn3"));
+        // bn3 isn't bn30's prefix here
+        assert!(!slot_loaded(&listed.replace("bn3 ", "bn30 "), "bn3"));
+        assert!(!slot_loaded("", "bn3"));
+    }
+
+    #[test]
     fn the_filter_itself_is_unchanged() {
         let cfg = Config::default();
-        let r = ruleset_for(&cfg, "eth0", &["10.0.0.0/8".into()]);
+        let r = ruleset_for(&cfg, "eth0", &["10.0.0.0/8".into()], Load::Fresh);
         // forward: the one new line at the top, then every rule as before
         let fwd = chain(&r, "forward");
         assert_eq!(fwd[0], "iifname \"bn*\" ct state new iifname vmap @log_try");
@@ -1738,14 +1974,14 @@ pub(crate) mod tests {
             "iifname \"bn*\" oifname != \"eth0\" drop",
             "iifname \"bn*\" ip daddr @blocked4 drop",
             "iifname \"bn*\" ct state established,related accept",
-            "iifname @mode_web meta l4proto { tcp, udp } th dport 53 ip daddr @resolvers meter burner_dns_web { iifname limit rate 20/second burst 50 packets } accept",
-            "iifname @mode_open meta l4proto { tcp, udp } th dport 53 ip daddr @resolvers meter burner_dns_open { iifname limit rate 20/second burst 50 packets } accept",
+            "iifname @mode_web meta l4proto { tcp, udp } th dport 53 ip daddr @resolvers update @burner_dns_web { iifname limit rate 20/second burst 50 packets } accept",
+            "iifname @mode_open meta l4proto { tcp, udp } th dport 53 ip daddr @resolvers update @burner_dns_open { iifname limit rate 20/second burst 50 packets } accept",
             "iifname \"bn*\" meta l4proto { tcp, udp } th dport 53 drop",
-            "iifname @mode_web icmp type echo-request meter burner_ping_web { iifname limit rate 5/second burst 10 packets } accept",
-            "iifname @mode_open icmp type echo-request meter burner_ping_open { iifname limit rate 5/second burst 10 packets } accept",
-            "iifname @mode_web tcp dport { 80, 443 } ct state new meter burner_web { iifname limit rate 20/second burst 40 packets } accept",
+            "iifname @mode_web icmp type echo-request update @burner_ping_web { iifname limit rate 5/second burst 10 packets } accept",
+            "iifname @mode_open icmp type echo-request update @burner_ping_open { iifname limit rate 5/second burst 10 packets } accept",
+            "iifname @mode_web tcp dport { 80, 443 } ct state new update @burner_web { iifname limit rate 20/second burst 40 packets } accept",
             "iifname @mode_open tcp dport { 25, 465, 587 } drop",
-            "iifname @mode_open ct state new meter burner_open { iifname limit rate 50/second burst 100 packets } accept",
+            "iifname @mode_open ct state new update @burner_open { iifname limit rate 50/second burst 100 packets } accept",
             "iifname \"bn*\" drop",
             "oifname \"bn*\" ct state established,related accept",
             "oifname \"bn*\" drop",
@@ -2282,7 +2518,12 @@ pub(crate) mod tests {
         let chain = "table ip burner_nat {\n\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t\tip saddr 172.29.217.0/24 oifname \"eth0\" masquerade\n\t}\n}\n";
         assert_eq!(nat_uplink(chain), Some("eth0".into()));
         // what ruleset_for writes reads back the same
-        let r = ruleset_for(&Config::default(), "tun0", &["10.0.0.0/8".into()]);
+        let r = ruleset_for(
+            &Config::default(),
+            "tun0",
+            &["10.0.0.0/8".into()],
+            Load::InPlace,
+        );
         assert_eq!(nat_uplink(&r), Some("tun0".into()));
         assert_eq!(nat_uplink("table ip burner_nat {\n}\n"), None);
         assert_eq!(nat_uplink("oifname \"eth0\" accept\n"), None);

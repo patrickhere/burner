@@ -269,7 +269,7 @@ fn end_path(out: &OsString) -> OsString {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: burner-guest procs OUT");
+    eprintln!("usage: burner-guest procs [--job-ns] OUT");
     ExitCode::from(2)
 }
 
@@ -281,10 +281,16 @@ pub fn main(_args: &[OsString]) -> ExitCode {
 
 #[cfg(target_os = "linux")]
 pub fn main(args: &[OsString]) -> ExitCode {
+    // --job-ns: the job has a pid namespace of its own, and execs in this
+    // one (guest init's own tools) aren't the job's
+    let (job_ns, args) = match args {
+        [f, rest @ ..] if f == "--job-ns" => (true, rest),
+        a => (false, a),
+    };
     let [out] = args else {
         return usage();
     };
-    linux::run(out)
+    linux::run(out, job_ns)
 }
 
 #[cfg(target_os = "linux")]
@@ -508,12 +514,18 @@ mod linux {
         listed: HashSet<i32>,
         start_ns: u64,
         me: i32,
+        /// with --job-ns: this pid namespace's link, whose execs are init's
+        own_ns: Option<std::path::PathBuf>,
     }
 
     impl State {
         fn event(&mut self, e: Event) {
             match e {
                 Event::Exec(pid, _) | Event::Exit(pid, _) if pid == self.me => {}
+                Event::Exec(pid, _)
+                    if self.own_ns.as_ref().is_some_and(|ns| {
+                        std::fs::read_link(format!("/proc/{pid}/ns/pid")).is_ok_and(|l| l == *ns)
+                    }) => {}
                 Event::Exec(pid, ts) => {
                     self.counts.started += 1;
                     if self.counts.listed >= LISTED_MAX as u64 || self.out.full {
@@ -543,10 +555,18 @@ mod linux {
     }
 
     /// reads every datagram that's there now, or until a signal says stop
-    fn drain(fd: &OwnedFd, st: &mut State, buf: &mut [u8]) {
+    /// reads until the socket is empty. `last`: the final pass after
+    /// SIGTERM, which reads on until its deadline, then counts a loss: a
+    /// process still making events can't hold the end up
+    fn drain(fd: &OwnedFd, st: &mut State, buf: &mut [u8], last: Option<Instant>) {
         loop {
-            if STOP.load(Ordering::Relaxed) {
-                return;
+            match last {
+                None if STOP.load(Ordering::Relaxed) => return,
+                Some(until) if Instant::now() >= until => {
+                    st.counts.lost += 1;
+                    return;
+                }
+                _ => {}
             }
             let mut from = nl_addr(0, 0);
             let mut fl = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
@@ -584,7 +604,7 @@ mod linux {
         }
     }
 
-    pub fn run(out: &OsString) -> ExitCode {
+    pub fn run(out: &OsString, job_ns: bool) -> ExitCode {
         let started = Instant::now();
         let start_ns = mono_ns();
         catch_signals();
@@ -615,8 +635,22 @@ mod linux {
             start_ns,
             // SAFETY: getpid can't fail
             me: unsafe { libc::getpid() },
+            own_ns: job_ns
+                .then(|| std::fs::read_link("/proc/self/ns/pid").ok())
+                .flatten(),
         };
         let mut buf = vec![0u8; 16 << 10];
+        // subscribed: guest init waits for this before it starts the job,
+        // so no exec of the job's comes before the listener is there
+        let ready = {
+            let mut r = out.clone();
+            r.push(".ready");
+            r
+        };
+        if std::fs::write(&ready, b"ready\n").is_err() {
+            write_end(out, "END error=ready\n");
+            return ExitCode::from(1);
+        }
         while !STOP.load(Ordering::Relaxed) {
             let mut p = libc::pollfd {
                 fd: fd.as_raw_fd(),
@@ -627,9 +661,28 @@ mod linux {
             // once a second flush prompt
             let r = unsafe { libc::poll(&mut p, 1, 100) };
             if r > 0 {
-                drain(&fd, &mut st, &mut buf);
+                drain(&fd, &mut st, &mut buf, None);
             }
             st.out.tick();
+        }
+        // what the kernel queued before the job ended is still the job's:
+        // read it all before the counts are final. drain stops at EAGAIN; a
+        // socket that never goes quiet within 2s counts as lost
+        let until = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let mut p = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one pollfd we own
+            if unsafe { libc::poll(&mut p, 1, 50) } <= 0 {
+                break;
+            }
+            drain(&fd, &mut st, &mut buf, Some(until));
+            if Instant::now() >= until {
+                break;
+            }
         }
         st.out.flush();
         write_end(out, &end_line(&st.counts, started.elapsed()));

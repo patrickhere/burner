@@ -73,14 +73,50 @@ sudo closes fds above 2, so through sudo use `--json-fd 2`. the fd is checked be
 | `guest_error` | what guest init wrote to result/error, guest text |
 | `guest_result` | what was wrong with the result disk the guest left (a name twice, an entry burner drops), in the parser's words, which can quote names the guest chose. guest text too |
 | `secs` | the whole run |
-| `timing_secs` | `queue` (waiting for a slot), `prepare` (input, disks, network), `boot` (to the job starting, for a shell to its prompt), `command`, `collect` (reading the result, delivering output), `teardown`. null for a part the run never got to |
+| `timing_secs` | `queue` (waiting for a slot), `prepare` (input, disks, network), `boot` (to the job starting, for a shell to its prompt), `command`, `collect` (reading the result, delivering output), `teardown`, `inspect` (the inspector VM, with `--report`), `net_capped` (seconds the network ran at `net.rate`; null without a network or where it wasn't measured, on a mac until macnet counts it). null for a part the run never got to |
 | `vm` | `img`, `backend` (`firecracker` or `libkrun`), `vcpus`, `mem_mib`, `disk_gib`, `ttl_secs`, `net`, `tag`, `guest_proto` (1 for an image from before 0.4, 2 after), `user` (`root`, or `burner` with `--user`). the last two are null in a record from before 0.4 |
 | `output` | run only. `bytes` the command wrote in all (null when no result came back), `live_bytes` written while it ran, `skipped_bytes` past the log's cap, `dropped` when a slow reader lost some, each both streams together. `streams` is `split` when stdout and stderr came back apart (an image from 0.4 on, without `--merge-output`), `merged` when they were one stream; missing (read it as `merged`) from a burner before 0.4. split only: `stdout_bytes`, `stderr_bytes`, `stderr_live_bytes`, `stderr_skipped_bytes` (stderr past its 4M cap), null when merged |
 | `result_tar` | with `--result tar`: `bytes` and `delivered` |
 | `network` | the connection log, below. null for `--net none` |
-| `files`, `processes` | reserved, null |
+| `files`, `processes` | what `--report` saw, null without it. see [the report](#the-report) |
 
 `outcome`, `rc` and `guest_*` are the guest's word. the job runs as root in the VM and can write what guest init reports back, so it can make a poweroff look like a clean exit or pick its own exit code. burner checks what it can from the host: a `timeout` only counts once the host's clock got to the guest's limit, and `killed`, `interrupted`, `busy` and the `-H` outcomes are burner's own.
+
+
+### the report
+
+with `--report`, `result.files` is what the job left on its scratch disk, as an inspector VM listed it after the run, and `result.processes` what ran, as the VM's own exec listener saw it, with every call to the systemctl stand-in. both are bounded objects with counts. every string in them that came from the guest (paths, link targets, argv) is guest text, escaped as [guest text](#the-envelope) says: bytes that aren't utf-8, controls, DEL, `\` and the bidi and zero-width characters become `\xHH` or `\u{HHHH}`, the rest stays as it is. the escaping is the parser's, and burner checks it again before it keeps a row.
+
+```json
+"files":{"seen":true,"by":"inspector","why":null,"complete":true,"created":214,"changed":6,"deleted":0,"written_bytes":64278112,
+  "listed":220,"not_listed":0,"hashed":204,"not_hashed":16,"rows_cut":0,
+  "dirs":[{"path":"/usr/share/doc","created":61,"changed":0,"deleted":0,"bytes":402113}],
+  "entries":[{"path":"/usr/bin/tailscale","change":"created","kind":"file","mode":"0755","uid":0,"gid":0,"size_bytes":28417848,
+              "mtime_unix":1795301263,"sha256":"1c9e...","target":null,"what":[],"was":null,"notable":"path"}]},
+"processes":{"seen":true,"by":"guest","why":null,"complete":true,"started":412,"programs":29,"lost":0,"not_listed":0,"rows_cut":0,
+  "execs":[{"t":0.081,"exe":"/usr/bin/curl","argv":["curl","-fsSL","https://example.com"],"uid":0,"pid":233,"ppid":231,"count":3,"exit":0}],
+  "left_running":[],
+  "services":[{"t":31.402,"tool":"systemctl","argv":["enable","--now","tailscaled"],"uid":0,"source":"stand-in","states":["asked"]}]}
+```
+
+| field | what |
+|---|---|
+| `seen` | false when nothing was listed: `why` says why, and the counts and lists are null (`processes.services` can still have the stand-in's calls) |
+| `by` | `inspector` (files) or `guest` (processes): whose word it is. null when not seen |
+| `why` | `image_proto` (an image from before 0.4), `no_helper` (an image without the burner-guest helper), `stopped` (burner kill, ctrl-c, or the host's time limit), `no_vm`, `scratch_unreadable`, `inspector_failed`, `inspector_timeout`, `remote_old` (a -H far end older than 0.4), `no_listener` (processes only). read a word you don't know as not seen |
+| `complete` | false when anything may be missing: a cap was hit, the inspector ran out of time, rows were cut, the listener lost events |
+| `created`, `changed`, `deleted`, `written_bytes` | over every entry listed, before rows are cut. `written_bytes` is what's created and changed |
+| `listed`, `not_listed`, `hashed`, `not_hashed`, `rows_cut` | entries the inspector sent and the ones past its caps (50,000 listed); regular files with and without a sha256 (over 64 MiB, or past 2 GiB or 60 s of hashing); entries left out of `entries` to keep `files` under 2,000 rows and 512 KiB |
+| `dirs` | rollups, at most 200: the deepest dir at depth 3 or less above each entry. `/work` and `/out` always have their own, and are only ever rollups |
+| `entries[]` | `change` (`created`, `changed`, `deleted`, `replaced`: the kind changed, or a dir whose old contents went), `kind` (`file`, `dir`, `link`, `fifo`, `socket`, `device`, `other`), `mode` (octal with setuid, setgid and sticky), `uid`, `gid`, `size_bytes`, `mtime_unix`, `sha256` (regular files), `target` (a link's), `what` (for changed: `content`, `mode`, `owner`, `size`, `kind`), `was` (what the image had: `kind`, `mode`, `uid`, `gid`, `size_bytes`; null for created), `notable` (burner's word from where it is and its mode: `setuid`, `startup`, `login`, `preload`, `source`, `profile`, `cron`, `path`, or null). notable rows come first, then the rest by size |
+| `started`, `programs`, `lost`, `not_listed` | exec events seen, distinct programs, events the guest kernel dropped, and execs gone before the listener could read them (above 0 means `complete` is false), events past the listener's 20,000 |
+| `execs[]` | folded by `exe` and `argv`: `t` is the first one's, in seconds since the job started by the guest's clock, `count` how many, `uid`, `pid`, `ppid` and `exit` the first one's (`exit` null when it was still running or the exit was lost). at most 1,000 rows, the first seen, plus every row that ran as a uid other than the job's. argv from the first 1 KiB of the command line, at most 64 arguments of 256 characters |
+| `left_running[]` | what guest init stopped after the job exited, `exe` and `argv`, at most 100 |
+| `services[]` | every call to the stand-in (`systemctl` and `service` on a 0.4 image's PATH): `t`, `tool`, `argv` (after the tool), `uid`, `source` (`stand-in`, or `systemd` on an image with systemd as pid 1), `states` (`asked` for a call that would change something). at most 500 |
+
+`timing_secs.inspect` is the inspector VM, boot to parse, null without one. a run whose stand-in got calls also says so without `--report`: one line on stderr and a warning of kind `services`. a report that couldn't see something is a warning of kind `report`, never a failure, and never changes the exit code.
+
+`ls --json` shows `status` `inspecting` while a run's inspector VM is up.
 
 ## the connection log
 

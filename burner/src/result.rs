@@ -21,6 +21,8 @@ pub const RESULT_SIZE: u64 = 256 << 20;
 /// the most a clean tar can be: what the parser writes, headers included
 pub const CLEAN_SIZE: u64 = RESULT_SIZE + (4 << 20);
 pub const LOG_CAP: u64 = 16 << 20;
+/// the most a guest's skipped counts are taken at: 1 TiB
+const SKIPPED_MAX: u64 = 1 << 40;
 /// protocol 2's err.txt: the 64K head and the newest 4 1M chunks
 pub const ERR_CAP: u64 = (4 << 20) + (64 << 10);
 const MEMBERS: u32 = 20_000;
@@ -61,6 +63,13 @@ pub struct Meta {
     /// stderr's bytes past err.txt's cap, not kept (protocol 2, split)
     #[serde(default)]
     pub err_skipped: u64,
+    /// the image has the burner-guest helper, from result/helper: an
+    /// inspector VM can list its files (--report)
+    #[serde(default)]
+    pub helper: bool,
+    /// stderr's live view didn't get out whole (result/err_partial)
+    #[serde(default)]
+    pub err_partial: bool,
 }
 
 /// reads exactly `left` bytes or fails: a member whose body runs past the end
@@ -102,7 +111,17 @@ pub enum Layout {
     Clean,
     /// a clean tar from a far end that speaks remote protocol 2: err.txt too
     Clean2,
+    /// the inspector VM's disk (--report): result/rc, result/proto and the
+    /// file list, nothing else
+    Inspect,
 }
+
+/// the inspector's file list, result/files, and its end line
+pub const FILES_CAP: u64 = 32 << 20;
+const FILES_END_CAP: u64 = 4096;
+/// the exec listener's lines and end line, and what strays stopped
+pub const PROCS_CAP: u64 = 8 << 20;
+const STRAYS_CAP: u64 = 64 << 10;
 
 /// where a parse writes what it read: the stdout log, the stderr log, and
 /// the clean tar (with err.txt in it when `tar_err`)
@@ -119,6 +138,11 @@ pub struct Sinks<'a> {
 /// logs and (optionally) a clean tar
 pub fn parse(raw: File, out: &Sinks, state: &Path) -> Meta {
     unreadable(parse_inner(raw, out, state, Layout::Guest))
+}
+
+/// the inspector VM's disk (--report), its file list to the report's fd
+pub fn parse_inspect(raw: File, out: &Sinks, state: &Path) -> Meta {
+    unreadable(parse_inner(raw, out, state, Layout::Inspect))
 }
 
 /// burner -H: a result tar from the far end, parsed again here before it
@@ -153,7 +177,7 @@ fn parse_inner(raw: File, sinks: &Sinks, state: &Path, layout: Layout) -> io::Re
             false => None,
         };
     let cap = match layout {
-        Layout::Guest => RESULT_SIZE,
+        Layout::Guest | Layout::Inspect => RESULT_SIZE,
         Layout::Clean | Layout::Clean2 => CLEAN_SIZE,
     };
     if raw.metadata()?.len() > cap {
@@ -194,6 +218,7 @@ fn parse_inner(raw: File, sinks: &Sinks, state: &Path, layout: Layout) -> io::Re
             (true, Layout::Guest, true) => "1e",
             (_, Layout::Clean, _) => "2",
             (_, Layout::Clean2, _) => "2e",
+            (_, Layout::Inspect, _) => "3",
         })
         .stdin(Stdio::from(raw))
         .stdout(Stdio::piped())
@@ -272,6 +297,10 @@ pub fn accept_meta(out: &str) -> io::Result<Meta> {
     meta.fail = meta.fail.map(word);
     meta.ended = meta.ended.map(word);
     meta.ctl = meta.ctl.map(word);
+    // the guest's counts of what it didn't keep: never more than a VM can
+    // write in its time, so no sum with them can overflow
+    meta.skipped = meta.skipped.min(SKIPPED_MAX);
+    meta.err_skipped = meta.err_skipped.min(SKIPPED_MAX);
     if meta.rc.is_none() && !meta.fatal {
         meta.fatal = true;
         meta.problem
@@ -295,6 +324,7 @@ pub fn child_main(mode: &str) -> ExitCode {
         "1e" => (true, Layout::Guest, true),
         "2" => (true, Layout::Clean, false),
         "2e" => (true, Layout::Clean2, true),
+        "3" => (false, Layout::Inspect, false),
         _ => return ExitCode::from(2),
     };
     // SAFETY: geteuid has no preconditions
@@ -509,18 +539,68 @@ struct Guest {
     services: Option<Vec<u8>>,
     services_cut: bool,
     t0: Option<f64>,
+    procs: Option<Vec<u8>>,
+    procs_end: Option<Vec<u8>>,
+    strays: Option<Vec<u8>>,
+    user: Option<String>,
+    files: Option<Vec<u8>>,
+    files_end: Option<Vec<u8>>,
 }
 
 impl Guest {
     fn report(&self) -> crate::run::report::GuestReport {
-        use crate::run::report;
-        match &self.services {
+        use crate::run::{records, report};
+        let mut r = match &self.services {
             Some(s) => report::services(s, self.t0, self.services_cut),
             None => report::GuestReport {
                 services_cut: self.services_cut,
                 ..Default::default()
             },
+        };
+        // exec events only when the listener ran (--report): its end line or
+        // its lines are there
+        if self.procs.is_some() || self.procs_end.is_some() {
+            let uid = if self.user.as_deref() == Some("burner") {
+                1000
+            } else {
+                0
+            };
+            r.processes = Some(records::processes(
+                self.procs.as_deref().unwrap_or_default(),
+                self.procs_end.as_deref(),
+                self.strays.as_deref(),
+                &r,
+                uid,
+            ));
         }
+        if self.files.is_some() || self.files_end.is_some() {
+            r.files = Some(records::files(
+                self.files.as_deref().unwrap_or_default(),
+                self.files_end.as_deref(),
+            ));
+        }
+        r
+    }
+}
+
+/// a member's body, up to `cap`; `cut` says whether it was longer
+fn read_capped(e: &mut impl Read, size: u64, cap: u64) -> io::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    Exact {
+        inner: e,
+        left: size,
+    }
+    .take(cap)
+    .read_to_end(&mut buf)?;
+    Ok((buf, size > cap))
+}
+
+/// the only names an inspector's disk has
+fn inspect_name(name: &str, dir: bool) -> bool {
+    match name {
+        "result" => dir,
+        "result/rc" | "result/proto" | "result/files" | "result/files.end" => !dir,
+        _ => false,
     }
 }
 
@@ -567,7 +647,10 @@ fn walk_guest<W: Write>(
             meta.problem = Some("result had unsafe entries, dropped".into());
             continue;
         };
-        if layout != Layout::Guest {
+        if layout == Layout::Inspect && !inspect_name(&name, kind.is_dir()) {
+            return Err(fatal("result has an entry burner doesn't write"));
+        }
+        if matches!(layout, Layout::Clean | Layout::Clean2) {
             name = from_clean(&name, kind.is_dir(), layout == Layout::Clean2)
                 .ok_or_else(|| fatal("result has an entry burner doesn't write"))?;
         }
@@ -626,6 +709,35 @@ fn walk_guest<W: Write>(
                 guest.t0 = crate::run::report::t0_of(&read_small(&mut e)?)
             }
             "result/services_cut" if layout == Layout::Guest => guest.services_cut = true,
+            "result/err_partial" if layout == Layout::Guest => meta.err_partial = true,
+            "result/helper" if size <= 8 && layout == Layout::Guest => {
+                meta.helper = read_small(&mut e)?.trim() == "yes"
+            }
+            "result/user" if size <= 16 && layout == Layout::Guest => {
+                guest.user = Some(read_small(&mut e)?.trim().to_string())
+            }
+            "result/procs" if layout == Layout::Guest => {
+                guest.procs = Some(read_capped(&mut e, size, PROCS_CAP)?.0)
+            }
+            "result/procs.end" if layout == Layout::Guest => {
+                guest.procs_end = Some(read_capped(&mut e, size, 4096)?.0)
+            }
+            "result/strays" if layout == Layout::Guest => {
+                // a list cut here ends in a line no row reads as: incomplete
+                let (mut b, cut) = read_capped(&mut e, size, STRAYS_CAP)?;
+                if cut {
+                    b.extend_from_slice(b"\nMORE\n");
+                }
+                guest.strays = Some(b)
+            }
+            // the file list is only ever the inspector's: a job's own disk
+            // can't carry one
+            "result/files" if layout == Layout::Inspect => {
+                guest.files = Some(read_capped(&mut e, size, FILES_CAP)?.0)
+            }
+            "result/files.end" if layout == Layout::Inspect => {
+                guest.files_end = Some(read_capped(&mut e, size, FILES_END_CAP)?.0)
+            }
             "result/services" if layout == Layout::Guest => {
                 let cap = crate::run::report::SERVICES_CAP;
                 let mut buf = Vec::new();
@@ -797,6 +909,8 @@ mod tests {
         let m = accept_meta(r#"{"rc":3,"problem":null,"skipped":0,"fatal":true}"#).unwrap();
         assert_eq!(m.rc, None);
         assert!(accept_meta("not json").is_err());
+        let m = accept_meta(r#"{"rc":0,"problem":null,"skipped":18446744073709551615,"fatal":false,"err_skipped":18446744073709551615}"#).unwrap();
+        assert_eq!((m.skipped, m.err_skipped), (SKIPPED_MAX, SKIPPED_MAX));
     }
 
     fn walk_bytes(bytes: &[u8]) -> io::Result<Meta> {

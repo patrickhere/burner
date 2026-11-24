@@ -1,0 +1,37 @@
+#!/bin/sh
+# tools/fuzz TARGET [MINUTES]: one fuzz target under cargo fuzz on the
+# nightly fuzz/nightly names, 10 minutes unless told. the corpus grows in
+# fuzz/corpus/TARGET from the seeds and saved crashes. a crash is minimized
+# into fuzz/regressions/TARGET, where plain cargo test replays it from then
+# on, and the run fails. needs that nightly and cargo-fuzz installed
+set -eu
+cd "$(dirname "$0")/.."
+t=${1:?usage: tools/fuzz TARGET [MINUTES]}
+min=${2:-10}
+[ -f "fuzz/fuzz_targets/$t.rs" ] || { echo "tools/fuzz: no fuzz target $t" >&2; exit 2; }
+n=$(cat fuzz/nightly)
+case $t in
+    result_tar | result_clean) len=1048576 ;;
+    *) len=65536 ;;
+esac
+mkdir -p "fuzz/corpus/$t"
+set -- "fuzz/corpus/$t" "fuzz/seeds/$t"
+[ -d "fuzz/regressions/$t" ] && set -- "$@" "fuzz/regressions/$t"
+if cargo +"$n" fuzz run "$t" "$@" -- -max_total_time=$((min * 60)) -rss_limit_mb=2048 -max_len="$len" -timeout=10; then
+    exit 0
+fi
+mkdir -p "fuzz/regressions/$t"
+for a in "fuzz/artifacts/$t"/crash-* "fuzz/artifacts/$t"/oom-* "fuzz/artifacts/$t"/timeout-* "fuzz/artifacts/$t"/leak-*; do
+    [ -f "$a" ] || continue
+    name=${a##*/}
+    # the smallest input that still fails, or the crash itself when that fails
+    rm -f "fuzz/artifacts/$t"/minimized-from-*
+    cp "$a" "fuzz/regressions/$t/$name"
+    if cargo +"$n" fuzz tmin "$t" "$a" -- -rss_limit_mb=2048 -timeout=10 >/dev/null 2>&1; then
+        for m in "fuzz/artifacts/$t"/minimized-from-*; do
+            [ -f "$m" ] && cp "$m" "fuzz/regressions/$t/$name"
+        done
+    fi
+    echo "tools/fuzz: $t failed, kept in fuzz/regressions/$t/$name" >&2
+done
+exit 1

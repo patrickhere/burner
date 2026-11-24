@@ -10,6 +10,7 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
+mod frame;
 mod inspect;
 mod procs;
 mod user;
@@ -26,6 +27,7 @@ fn main() -> ExitCode {
     };
     match sub {
         "as-user" => user::main(&args[1..]),
+        "frame" => frame::main(&args[1..]),
         "procs" => procs::main(&args[1..]),
         "inspect" => inspect::main(&args[1..]),
         // image-setup's check that it runs in the image at all

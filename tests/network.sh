@@ -557,7 +557,71 @@ fi
 # ---- 0.4: burner's dns, fake net and the reload (the probe list, the log,
 # hostile dns and the reader blocks are this part's)
 
+# a filter reload under traffic (burner net up, which the reaper also runs
+# when the uplink moves): it goes in place, the table keeps its handle and
+# the VM's log counters run straight through it. the VM keeps connecting
+# through five reloads, exits 0, and its log is complete with nothing lost
+( sudo burner run --img "$IMG" --net web --ttl 2m --tag reload --json-fd 2 -- "$PRE"'for i in $(seq 40); do timeout 1 tcp 10.254.7.$i 80 & curl -s -o /dev/null -m 5 https://github.com; sleep 0.2; done; wait; echo done' </dev/null > "$T/reload.txt" 2> "$T/reload.err"; echo "rc=$?" > "$T/reload.rc" ) &
+rlp=$!
+for _ in $(seq 120); do sudo burner ls | awk '$2 == "reload" && /running/ {f = 1} END {exit !f}' && break; sleep 0.25; done
+sleep 3
+h0=$(sudo nft -a list table inet burner | head -n 1)
+ups=0
+for _ in 1 2 3 4 5; do sudo burner net up >/dev/null 2>&1 && ups=$((ups + 1)); sleep 1; done
+h1=$(sudo nft -a list table inet burner | head -n 1)
+wait "$rlp"
+id=$(run_id "$T/reload.err")
+sudo burner log "$id" --json > "$T/reload.log" 2>/dev/null
+grep -qx 'rc=0' "$T/reload.rc" && grep -qx "done" "$T/reload.txt" && [ "$ups" = 5 ] && [ -n "$h0" ] && [ "$h0" = "$h1" ] \
+  && logq "$T/reload.log" verdict=allowed port=443 outcome=answered && logq "$T/reload.log" verdict=blocked port=80 \
+  && [ "$(logf "$T/reload.log" complete)" = true ] && [ "$(logf "$T/reload.log" lost)" = 0 ]
+check $? "reload: five net ups under traffic, in place, the VM goes on and its log is complete" "$(cat "$T/reload.rc") ups=$ups h0=$h0 h1=$h1 complete=$(logf "$T/reload.log" complete 2>/dev/null) lost=$(logf "$T/reload.log" lost 2>/dev/null) $(tail -n 3 "$T/reload.err" | head -c 300)"
+
+# right after a reload, with traffic: a stopped reader (SIGSTOP) is stopped
+# within 10s, and one that's stuck without being stopped (its cgroup frozen)
+# by the counters alone, which a reload no longer resets
+( sudo burner run --img "$IMG" --net web --ttl 2m --tag rstop -- "$PRE"'sleep 6; for i in $(seq 200); do timeout 1 tcp 10.254.6.$i 80; sleep 0.2; done; sleep 100' </dev/null > "$T/rstop.txt" 2>&1; echo "rc=$?" >> "$T/rstop.txt" ) &
+rsp=$!
+for _ in $(seq 120); do sudo burner ls | awk '$2 == "rstop" && /running/ {f = 1} END {exit !f}' && break; sleep 0.25; done
+sleep 8
+sudo burner net up >/dev/null 2>&1
+s0=$(date +%s)
+sudo pkill -STOP -f -- ' __read-netlog$'
+wait "$rsp"
+s1=$(date +%s)
+grep -qx 'rc=125' "$T/rstop.txt" && grep -q 'network log reader stalled, VM stopped' "$T/rstop.txt" && [ $((s1 - s0)) -le 10 ] \
+  && [ -z "$(sudo burner ls | grep -v '^no VMs')" ] && [ -z "$(pgrep -f -- ' __read-netlog$')" ]
+check $? "reload: a reader stopped right after a reload stops its VM (125, $((s1 - s0))s)" "$(tr '\n' ' ' < "$T/rstop.txt") left=$(pgrep -af -- ' __read-netlog$' | tr '\n' ' ')"
+fz=/sys/fs/cgroup/burner-test-freeze
+( sudo burner run --img "$IMG" --net web --ttl 2m --tag rfrz -- "$PRE"'sleep 6; for i in $(seq 200); do timeout 1 tcp 10.254.5.$i 80; sleep 0.2; done; sleep 100' </dev/null > "$T/rfrz.txt" 2>&1; echo "rc=$?" >> "$T/rfrz.txt" ) &
+rfp=$!
+for _ in $(seq 120); do sudo burner ls | awk '$2 == "rfrz" && /running/ {f = 1} END {exit !f}' && break; sleep 0.25; done
+sleep 8
+sudo burner net up >/dev/null 2>&1
+rp=$(pgrep -f -- ' __read-netlog$' | head -n 1)
+st=none
+if [ -n "$rp" ] && sudo mkdir -p "$fz" && echo "$rp" | sudo tee "$fz/cgroup.procs" >/dev/null && echo 1 | sudo tee "$fz/cgroup.freeze" >/dev/null; then
+    sleep 1; st=$(sudo awk '{print $3}' "/proc/$rp/stat" 2>/dev/null)
+fi
+f0=$(date +%s)
+wait "$rfp"
+f1=$(date +%s)
+[ -d "$fz" ] && { echo 0 | sudo tee "$fz/cgroup.freeze" >/dev/null; sudo rmdir "$fz"; }
+grep -qx 'rc=125' "$T/rfrz.txt" && grep -q 'network log reader stalled, VM stopped' "$T/rfrz.txt" && [ "$st" != none ] && [ "$st" != T ] \
+  && [ $((f1 - f0)) -le 30 ] && [ -z "$(sudo burner ls | grep -v '^no VMs')" ] && [ -z "$(pgrep -f -- ' __read-netlog$')" ]
+check $? "reload: a reader stuck right after a reload (frozen, state $st) stops its VM by the counters (125, $((f1 - f0))s)" "$(tr '\n' ' ' < "$T/rfrz.txt") state=$st left=$(pgrep -af -- ' __read-netlog$' | tr '\n' ' ')"
+
 # ---- 0.4: the report's network part and the time at net.rate
+
+# a 30M fetch at net.rate (2.5M/s) spends most of its time at the cap: the
+# host's tap counters say so in timing_secs.net_capped, and --report prints
+# its network part once, --log none or not
+sudo burner run --img "$IMG" --net web --report --log none --json-fd 2 -- "$PRE"'curl -s -o /dev/null "https://speed.cloudflare.com/__down?bytes=30000000"; echo done' \
+  </dev/null > "$T/cap.out" 2> "$T/cap.err"; rc=$?
+capped=$(tail -n 1 "$T/cap.err" | python3 -I -c 'import json, sys; print(int(json.load(sys.stdin)["result"]["timing_secs"]["net_capped"] or 0))' 2>/dev/null)
+[ "$rc" = 0 ] && [ "${capped:-0}" -ge 5 ] && grep -q '^burner: report on burner-' "$T/cap.err" \
+  && [ "$(grep -c '^burner:   net web: ' "$T/cap.err")" = 1 ] && grep -q "s of the run at the network's rate cap" "$T/cap.err"
+check $? "--report: time at the network cap from the tap's counters (${capped}s), the network part once with --log none" "rc=$rc capped=$capped $(grep -c 'net web' "$T/cap.err")"
 
 # ---- 0.4: debian-systemd
 

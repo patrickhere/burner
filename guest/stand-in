@@ -1,6 +1,6 @@
 #!/bin/sh
-# burner's systemctl and service stand-in, at /usr/local/bin/systemctl and
-# /usr/local/sbin/service in the images whose pid 1 is guest init. nothing
+# burner's systemctl and service stand-in, /usr/lib/burner/stand-in in the
+# images whose pid 1 is guest init, on PATH for protocol 2 only. nothing
 # here starts anything: it says yes, keeps a pretend state so the checks an
 # installer makes after enable --now agree with it, and writes down every
 # call. burner shows the calls after the run, so an install that "worked"
@@ -14,6 +14,12 @@ LC_ALL=C
 export LC_ALL
 dir=/run/burner
 units=$dir/units
+# an image booted as protocol 1 (its init copy missing) never set this up:
+# it answers as an image without systemctl did before 0.4, never with a yes
+if [ ! -f "$dir/services" ]; then
+    echo "${0##*/}: not found (burner's stand-in, not set up in this VM)" >&2
+    exit 127
+fi
 
 hex() {
     if [ -z "$1" ]; then
@@ -23,14 +29,17 @@ hex() {
     fi
 }
 
-# the call as given, before anything is decided
+# the call as given, before anything is decided. one that can't be written
+# down fails: a stand-in that says yes is never silent about it
 record() {
     states=$1; shift
-    [ -d "$dir" ] && [ -w "$dir" ] || return 0
     up=$(cut -d ' ' -f 1 /proc/uptime 2>/dev/null)
     line="S ${up:--} $(id -u 2>/dev/null || echo -) stand-in $states $tool"
     for a in "$@"; do line="$line $(hex "$a")"; done
-    printf '%s\n' "$line" >> "$dir/services" 2>/dev/null
+    if ! printf '%s\n' "$line" >> "$dir/services" 2>/dev/null; then
+        echo "burner's $tool stand-in: nothing runs here, and this call couldn't be written down" >&2
+        exit 1
+    fi
 }
 
 # a unit's file name: the name with .service when it has no type, and only
@@ -42,8 +51,26 @@ unit_of() {
     printf '%s' "$u"
 }
 
-set_flag() { mkdir -p "$units" 2>/dev/null && : > "$units/$(unit_of "$1").$2" 2>/dev/null; }
-clear_flag() { rm -f "$units/$(unit_of "$1").$2" 2>/dev/null; }
+# the pretend state. a change that doesn't take fails the call, so what the
+# next question gets is never older than what was said
+set_flag() {
+    f="$units/$(unit_of "$1").$2"
+    # whoever makes a flag makes it 0666; the next caller only rewrites it
+    if [ -e "$f" ]; then
+        { : > "$f"; } 2>/dev/null || state_failed
+    else
+        { : > "$f" && chmod 0666 "$f"; } 2>/dev/null || state_failed
+    fi
+}
+clear_flag() {
+    f="$units/$(unit_of "$1").$2"
+    rm -f "$f" 2>/dev/null
+    [ ! -e "$f" ] || state_failed
+}
+state_failed() {
+    echo "burner's $tool stand-in: couldn't keep the state of this call" >&2
+    exit 1
+}
 has_flag() { [ -e "$units/$(unit_of "$1").$2" ]; }
 
 case ${0##*/} in
