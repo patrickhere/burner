@@ -248,6 +248,15 @@ pub fn reread(b: &[u8]) -> Option<GuestReport> {
 /// the json warning's words (burner's only: the calls are guest text)
 pub fn stand_in_line(r: &GuestReport) -> Option<(String, String)> {
     let n = r.services_calls;
+    // records it couldn't read are no proof of no calls
+    if n == 0 && (r.services_bad > 0 || r.services_cut) {
+        let w = format!(
+            "the systemctl stand-in's log had {} records burner couldn't read{}",
+            r.services_bad,
+            if r.services_cut { ", and was cut" } else { "" }
+        );
+        return Some((format!("{w} (--report shows what it could)"), w));
+    }
     if n == 0 {
         return None;
     }
@@ -272,6 +281,11 @@ pub fn stand_in_line(r: &GuestReport) -> Option<(String, String)> {
         })
         .collect();
     let more = n.saturating_sub(shown.len() as u64);
+    let warning = if r.services_bad > 0 || r.services_cut {
+        format!("{warning}, and its log had records burner couldn't read")
+    } else {
+        warning
+    };
     let mut line = format!("{warning}: {}", shown.join(", "));
     if more > 0 {
         line += &format!(", +{more} more");
@@ -499,8 +513,13 @@ fn services_lines(p: Option<&serde_json::Value>, out: &mut Vec<String>) {
         .cloned()
         .unwrap_or_default();
     out.push("  services, the systemctl stand-in (nothing was started):".into());
+    let whole = p.and_then(|p| p.get("complete")).and_then(|c| c.as_bool()) == Some(true);
     if calls.is_empty() {
-        out.push("    none were called".into());
+        out.push(if whole || p.is_none() {
+            "    none were called".into()
+        } else {
+            "    none that burner could read (the log may be missing some)".into()
+        });
         return;
     }
     for c in calls.iter().take(SERVICE_LINES) {
@@ -815,6 +834,10 @@ mod tests {
         assert_eq!(reread(&serde_json::to_vec(&forged).unwrap()), None);
         assert_eq!(reread(br#"{"services":[],"services_calls":0,"services_cut":false,"services_bad":0,"x":1}"#), None);
         assert_eq!(reread(b""), Some(GuestReport::default()));
+        // records it couldn't read still get the end line
+        let (line, _) = stand_in_line(&services(b"S nope\n", None, false)).unwrap();
+        assert!(line.contains("1 records burner couldn't read"), "{line}");
+        assert!(stand_in_line(&services(b"", None, false)).is_none());
     }
 
     fn head<'a>(outcome: &'a str) -> Head<'a> {

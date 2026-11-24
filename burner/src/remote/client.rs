@@ -1046,7 +1046,7 @@ pub(super) fn private_dir() -> std::io::Result<std::path::PathBuf> {
 /// looked at because the far end didn't say how it went
 impl Drop for Spool {
     fn drop(&mut self) {
-        for ext in ["tar", "clean", "log"] {
+        for ext in ["tar", "clean", "log", "err", "report"] {
             let _ = std::fs::remove_file(self.path.with_extension(ext));
         }
     }
@@ -1118,8 +1118,9 @@ impl Spool {
         let f = std::fs::File::open(&self.path).map_err(|e| e.to_string())?;
         // err.txt comes only from a far end on remote protocol 2, which the
         // check takes then, and it goes on into your tar
-        let err = self.dir.join("err.bin");
-        let report = self.dir.join("report.bin");
+        // this spool's own, next to it: the dir is every run's
+        let err = self.path.with_extension("err");
+        let report = self.path.with_extension("report");
         let sinks = crate::result::Sinks {
             log,
             err: &err,

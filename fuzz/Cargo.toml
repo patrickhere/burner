@@ -148,3 +148,10 @@ path = "fuzz_targets/guest_procs.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "result_clean2"
+path = "fuzz_targets/result_clean2.rs"
+test = false
+doc = false
+bench = false

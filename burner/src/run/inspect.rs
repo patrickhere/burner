@@ -30,9 +30,10 @@ use crate::sys;
 
 /// the inspector's result disk: the manifest's 32M and the tar around it
 const RESULT_SIZE: u64 = 48 << 20;
-/// what guest init gives the walk, and the host's limit with the boot on top
-const GUEST_SECS: u32 = 90;
-const HOST_SECS: u64 = 120;
+/// what guest init gives the walk, and the host's hard limit, boot and all:
+/// a stuck or compromised inspector is stopped at 90s whatever it does
+const GUEST_SECS: u32 = 80;
+const HOST_SECS: u64 = 90;
 /// the inspector's memory: what the walk needs, never more than the run had
 const MEM_MIB: u32 = 256;
 
@@ -384,7 +385,7 @@ mod tests {
     #[test]
     fn boot_lines() {
         let l = boot_line("ttyS0", "abc", " burner.dns=1.1.1.1");
-        assert!(l.contains(" burner.inspect=files burner.limit=90 burner.dns=1.1.1.1"));
+        assert!(l.contains(" burner.inspect=files burner.limit=80 burner.dns=1.1.1.1"));
         assert!(l.contains("burner.proto=2") && !l.contains("burner.report"));
         assert!(boot_line("hvc0", "abc", "").contains(" root=/dev/vda ro init="));
     }

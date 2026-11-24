@@ -23,14 +23,17 @@ hex() {
     fi
 }
 
-# the call as given, before anything is decided
+# the call as given, before anything is decided. one that can't be written
+# down fails: a stand-in that says yes is never silent about it
 record() {
     states=$1; shift
-    [ -d "$dir" ] && [ -w "$dir" ] || return 0
     up=$(cut -d ' ' -f 1 /proc/uptime 2>/dev/null)
     line="S ${up:--} $(id -u 2>/dev/null || echo -) stand-in $states $tool"
     for a in "$@"; do line="$line $(hex "$a")"; done
-    printf '%s\n' "$line" >> "$dir/services" 2>/dev/null
+    if ! printf '%s\n' "$line" >> "$dir/services" 2>/dev/null; then
+        echo "burner's $tool stand-in: nothing runs here, and this call couldn't be written down" >&2
+        exit 1
+    fi
 }
 
 # a unit's file name: the name with .service when it has no type, and only

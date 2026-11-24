@@ -398,6 +398,11 @@ start_result() {
         # stand-in) instead of skipping the start
         mkdir -p /run/burner /run/systemd/system
         mount -t tmpfs -o size=1m,mode=1777 tmpfs /run/burner 2>/dev/null
+        # root's calls and the burner user's (--user) go in the one log
+        : > /run/burner/services
+        chmod 0666 /run/burner/services
+        mkdir -p /run/burner/units
+        chmod 1777 /run/burner/units
     fi
 
     # raw console: no \n -> \r\n, so the live bytes match the log exactly
@@ -473,30 +478,16 @@ capture_err() {
     echo "$etotal $en" > /result/errtotal
 }
 
-# stderr's live lines as frames on the console, BURNER-token-FD2:LINE, each
-# in one printf so no stdout byte lands inside one. a line past 900 bytes
-# goes in pieces (a printf that long can take two writes), each but the
-# last FD2N:, which says no newline follows. so does a last line without one.
-# the frames are only the live view: err.txt is what's kept
+# stderr's live view on the console: the helper's frames, byte for byte and
+# as they come (burner-guest frame). an image without the helper shows no
+# stderr live, and burner prints all of err.txt after the run. the frames
+# are only the live view: err.txt is what's kept
 frame() {
-    LC_ALL=C
-    while IFS= read -r l; do frame_line FD2; done
-    if [ -n "$l" ]; then frame_line FD2N; fi
-}
-
-frame_line() {
-    if [ "${#l}" -le 900 ] || ! command -v fold >/dev/null 2>&1; then
-        printf 'BURNER-%s-%s:%s\n' "$token" "$1" "$l"
-        return
+    if [ -x "$GUEST" ]; then
+        "$GUEST" frame "$token"
+    else
+        cat > /dev/null
     fi
-    printf '%s\n' "$l" | fold -b -w 900 | {
-        have=""
-        while IFS= read -r c; do
-            [ -n "$have" ] && printf 'BURNER-%s-FD2N:%s\n' "$token" "$prev"
-            prev=$c; have=1
-        done
-        printf 'BURNER-%s-%s:%s\n' "$token" "$1" "$prev"
-    }
 }
 
 # the session id of pid $1 in $s, from /proc/PID/stat. comm is the

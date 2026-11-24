@@ -884,7 +884,10 @@ fn run_vm(
             let until = Instant::now() + DELIVER_TIMEOUT;
             print_rest(&meta, &log, &live, &diag, until);
             if let Some(e) = &err_live {
-                let from = if shown.capped {
+                // no helper: nothing of stderr was shown live
+                let from = if !meta.helper {
+                    0
+                } else if shown.capped {
                     shown.stderr_shown
                 } else {
                     u64::MAX

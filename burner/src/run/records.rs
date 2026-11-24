@@ -705,7 +705,19 @@ fn fit_files(f: &mut Files) {
 
 /// the child: result/files and result/files.end into the files object.
 /// end is None when files.end wasn't there
+/// why the inspector listed nothing, from its error word: guest init says
+/// mount when the scratch disk didn't mount, helper when the image has none
+fn inspector_why(end: Option<&[u8]>) -> &'static str {
+    let w = end.map(|e| e.strip_suffix(b"\n").unwrap_or(e));
+    match w {
+        Some(b"END error=mount") => "scratch_unreadable",
+        Some(b"END error=helper") => "no_helper",
+        _ => "inspector_failed",
+    }
+}
+
 pub fn files(manifest: &[u8], end: Option<&[u8]>) -> Files {
+    let end_raw = end;
     let end = end.map(files_end);
     let (lines, cut) = lines(&manifest[..manifest.len().min(FILES_INPUT)]);
     let mut listed: Vec<Listed> = Vec::new();
@@ -721,7 +733,7 @@ pub fn files(manifest: &[u8], end: Option<&[u8]>) -> Files {
         }
     }
     if matches!(end, Some(Some(End::Error))) && listed.is_empty() {
-        return files_not_seen("inspector_failed");
+        return files_not_seen(inspector_why(end_raw));
     }
     let came = listed.len() as u64 + dropped + past;
     let (end_not_listed, end_ok) = match end {
@@ -1824,6 +1836,23 @@ mod tests {
         assert_eq!(
             (f.listed, f.not_listed, f.complete),
             (Some(0), Some(0), false)
+        );
+    }
+
+    #[test]
+    fn inspector_errors() {
+        let f = files(b"", Some(b"END error=mount\n"));
+        assert_eq!(
+            (f.seen, f.why.as_deref()),
+            (false, Some("scratch_unreadable"))
+        );
+        assert_eq!(
+            files(b"", Some(b"END error=helper")).why.as_deref(),
+            Some("no_helper")
+        );
+        assert_eq!(
+            files(b"", Some(b"END error=upper")).why.as_deref(),
+            Some("inspector_failed")
         );
     }
 

@@ -9,6 +9,7 @@ pub const TARGETS: &[(&str, Check)] = &[
     ("guest_text", guest_text),
     ("console_frames", console_frames),
     ("guest_report", guest_report),
+    ("result_clean2", result_clean2),
     ("inspect_manifest", inspect_manifest),
     ("guest_procs", guest_procs),
 ];
@@ -97,4 +98,33 @@ pub fn guest_procs(data: &[u8]) {
     assert_eq!(records::reread_processes(p.clone()).as_ref(), Some(&p));
     let back: Processes = serde_json::from_slice(&b).unwrap();
     assert!(records::reread_processes(back).is_some());
+}
+
+/// a clean tar from a far end on remote protocol 2, err.txt and all: what
+/// the check passes, it writes out in a shape that passes again unchanged,
+/// and stderr's log is the same both times
+pub fn result_clean2(data: &[u8]) {
+    use crate::result::{Layout, Logs, Meta, prescan, walk_layout};
+    use std::io::Cursor;
+    let once = |d: &[u8]| -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let mut src = Cursor::new(d);
+        prescan(&mut src, d.len() as u64).ok()?;
+        let (mut log, mut err, mut meta) = (Vec::new(), Vec::new(), Meta::default());
+        let mut b = tar::Builder::new(Vec::new());
+        let logs = Logs {
+            log: &mut log,
+            err: &mut err,
+            tar_err: true,
+        };
+        walk_layout(src, logs, Some(&mut b), &mut meta, Layout::Clean2).ok()?;
+        if meta.fatal {
+            return None;
+        }
+        Some((b.into_inner().ok()?, log, err))
+    };
+    if let Some((tar, log, err)) = once(data) {
+        let (tar2, log2, err2) = once(&tar).expect("a tar the check wrote passes again");
+        assert_eq!((log2, err2), (log, err));
+        assert_eq!(tar2, tar);
+    }
 }
