@@ -67,11 +67,13 @@ class Burner < Formula
     man1.install Dir[buildpath/"man/*.1"]
     resource("guest-kernel").stage { pkgshare.install "vmlinux-aarch64" }
     resource("alpine-image").stage { pkgshare.install "alpine-aarch64.ext4.gz" }
-    # the debian image isn't fetched here, so brew install doesn't download it
-    # for everyone. it's pinned all the same: burner setup debian fetches it
-    # from the release and checks it against this
+    # the debian images aren't fetched here, so brew install doesn't download
+    # them for everyone. they're pinned all the same: burner setup debian (or
+    # debian-systemd) fetches one from the release and checks it against this
     (pkgshare/"pins").write "fe80f8060075006c33b48b757d9e7efd4971b39581aab5a39da385362825d0a7  " \
-                            "debian-aarch64.ext4.gz\n"
+                            "debian-aarch64.ext4.gz\n" \
+                            "0000000000000000000000000000000000000000000000000000000000000000  " \
+                            "debian-systemd-aarch64.ext4.gz\n"
   end
 
   def caveats
@@ -79,10 +81,13 @@ class Burner < Formula
       burner needs a guest kernel and an image before it can boot anything.
       this formula fetched the kernel and the alpine image, install them once:
         burner setup
-      burner setup debian fetches the debian image too.
+      burner setup debian fetches the debian image too, and
+      burner setup debian-systemd debian with systemd as pid 1, for installers
+      that need real systemd.
       then burner doctor checks the rest. VMs run as you, no sudo.
       after every brew upgrade burner, run burner setup again (and burner
-      setup debian if you have it): the images go with the burner they came with.
+      setup debian or debian-systemd for the ones you have): the images go
+      with the burner they came with.
       to remove it all: burner setup --remove, then brew uninstall burner.
     EOS
   end
@@ -98,12 +103,15 @@ class Burner < Formula
     assert_path_exists man1/"burner-run.1"
     assert_path_exists pkgshare/"vmlinux-aarch64"
     assert_path_exists pkgshare/"alpine-aarch64.ext4.gz"
-    pin = (pkgshare/"pins").read
-    assert_match(/\A\h{64}  debian-aarch64\.ext4\.gz\n\z/, pin)
+    pins = (pkgshare/"pins").read
+    assert_match(/\A\h{64}  debian-aarch64\.ext4\.gz\n\h{64}  debian-systemd-aarch64\.ext4\.gz\n\z/, pins)
     # all zeros is the placeholder until a release fills the pin in: burner
     # takes it as no pin and says so, before it fetches anything
-    if pin.start_with?("0" * 64)
-      assert_match "all-zero placeholder", shell_output("#{bin}/burner setup debian 2>&1", 1)
+    pins.each_line do |l|
+      next unless l.start_with?("0" * 64)
+
+      img = l.split.last.delete_suffix("-aarch64.ext4.gz")
+      assert_match "all-zero placeholder", shell_output("#{bin}/burner setup #{img} 2>&1", 1)
     end
   end
 end

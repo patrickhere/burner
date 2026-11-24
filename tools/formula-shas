@@ -32,7 +32,7 @@ trap 'rm -rf "$work"' EXIT
 
 base="https://github.com/$repo/releases/download/$tag"
 mac="burner-$tag-aarch64-macos"
-for f in "$mac.tar.gz" vmlinux-aarch64 alpine-aarch64.ext4.gz debian-aarch64.ext4.gz; do
+for f in "$mac.tar.gz" vmlinux-aarch64 alpine-aarch64.ext4.gz debian-aarch64.ext4.gz debian-systemd-aarch64.ext4.gz; do
     get "$base/$f" "$work/$f"
     gh attestation verify "$work/$f" -R "$repo" \
         --signer-workflow "$repo/.github/workflows/release.yml" \
@@ -57,6 +57,8 @@ echo
 echo "resource \"alpine-image\""
 echo "url     $base/alpine-aarch64.ext4.gz"
 echo "sha256  $(sha "$work/alpine-aarch64.ext4.gz")"
-echo
-echo "pin \"debian-aarch64.ext4.gz\" (the pins line in install, not fetched)"
-echo "sha256  $(sha "$work/debian-aarch64.ext4.gz")"
+for img in debian debian-systemd; do
+    echo
+    echo "pin \"$img-aarch64.ext4.gz\" (a pins line in install, not fetched)"
+    echo "sha256  $(sha "$work/$img-aarch64.ext4.gz")"
+done
