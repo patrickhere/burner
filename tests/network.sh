@@ -686,18 +686,19 @@ else
     bad "burner's dns process" "uid=$guid vm=$vmuid $gfilt gw=$ggw host=$hostq"
 fi
 # stopped (SIGSTOP), it answers nothing and the VM still reaches out by
-# address; killed, it takes the VM with it: no dns nobody logged
+# address; killed, it takes the VM with it: no dns nobody logged. the
+# pattern's [ ] keeps pkill off its own sudo, whose command line has it too
 ( sudo burner run --img "$IMG" --net web --ttl 2m --tag gwstop -- "$PRE"'sleep 6; timeout 6 nslookup github.com >/dev/null 2>&1 && echo dns-answered || echo dns-nothing; timeout 5 tcp 1.1.1.1 443 && echo out-ok || echo out-blocked' </dev/null > "$T/gwstop.txt" 2>&1; echo "rc=$?" >> "$T/gwstop.txt" ) &
 gp=$!
 for _ in $(seq 120); do sudo burner ls | awk '$2 == "gwstop" && /running/ {f = 1} END {exit !f}' && break; sleep 0.25; done
-sudo pkill -STOP -f -- ' __gateway '
+sudo pkill -STOP -f -- '[ ]__gateway '
 wait "$gp"
 grep -qx dns-nothing "$T/gwstop.txt" && grep -qx out-ok "$T/gwstop.txt" && grep -qx 'rc=0' "$T/gwstop.txt"
 check $? "a stopped burner dns answers nothing, and nothing else changes" "$(tr '\n' ' ' < "$T/gwstop.txt")"
 ( sudo burner run --img "$IMG" --net web --ttl 2m --tag gwkill -- 'sleep 60' </dev/null > "$T/gwkill.txt" 2>&1; echo "rc=$?" >> "$T/gwkill.txt" ) &
 gp=$!
 for _ in $(seq 120); do sudo burner ls | awk '$2 == "gwkill" && /running/ {f = 1} END {exit !f}' && break; sleep 0.25; done
-sudo pkill -KILL -f -- ' __gateway '
+sudo pkill -KILL -f -- '[ ]__gateway '
 wait "$gp"
 grep -qx 'rc=125' "$T/gwkill.txt" && grep -q "burner's dns stopped, VM stopped" "$T/gwkill.txt" && [ -z "$(sudo burner ls | grep -v '^no VMs')" ] \
   && [ -z "$(pgrep -f -- ' __gateway ')" ]
