@@ -11,6 +11,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# cargo fuzz builds with --cfg fuzzing, see src/fuzzcheck.rs
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [[bin]]
 name = "burner"
 path = "src/main.rs"

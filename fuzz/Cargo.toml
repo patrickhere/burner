@@ -1,0 +1,25 @@
+# the fuzz targets, for cargo fuzz on a nightly toolchain. a crate of its own
+# with its own lock, outside the workspace, so nothing here reaches a release
+# or the main Cargo.lock. cargo test in the workspace replays fuzz/seeds and
+# fuzz/regressions through burner/src/fuzzcheck.rs on stable
+[package]
+name = "burnervm-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+burnervm = { path = "../burner" }
+libfuzzer-sys = "0.4.12"
+
+[workspace]
+
+[[bin]]
+name = "meta_json"
+path = "fuzz_targets/meta_json.rs"
+test = false
+doc = false
+bench = false

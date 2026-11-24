@@ -1,5 +1,7 @@
 [workspace]
 members = ["burner", "burner-tui"]
+# its own crate and lock, see fuzz/Cargo.toml
+exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]
