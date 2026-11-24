@@ -131,7 +131,9 @@ gate() {
         die "$state/install.lock isn't a plain file"
     fi
     exec 8<> "$state/install.lock"
-    flock -n 8 || die "another install.sh is running"
+    # a burner run checking it holds a shared lock for a moment, another
+    # install.sh holds it for good
+    flock -w 10 8 || die "another install.sh is running"
 }
 services_back() {
     systemctl enable --now burner-net.service burner-reap.timer >/dev/null 2>&1 || true
