@@ -135,9 +135,10 @@ impl Http {
     /// the request is whole: keep it, and get ready for the next
     fn finish(&mut self, out: &mut Read) {
         let Some(mut r) = self.req.take() else { return };
-        let (kept, cut) = cut_bytes(&self.body_kept, BODY_KEPT);
-        r.body_start = escape(kept);
-        r.cut |= cut;
+        // body_kept never holds more than BODY_KEPT: a body longer than
+        // that is what says its start was cut
+        r.body_start = escape(&self.body_kept);
+        r.cut |= r.body_bytes > BODY_KEPT as u64;
         self.body_kept.clear();
         fit(&mut r);
         let host = r
@@ -538,6 +539,38 @@ mod tests {
         let (done, _) = all(&long);
         let r = &done[0].0;
         assert!(r.cut && serde_json::to_string(r).unwrap().len() <= LINE_CAP - 1536);
+    }
+
+    #[test]
+    fn a_body_past_what_is_kept_is_cut() {
+        let req = |n: usize, chunked: bool| {
+            let mut b = if chunked {
+                format!("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{n:x}\r\n")
+                    .into_bytes()
+            } else {
+                format!("POST / HTTP/1.1\r\nContent-Length: {n}\r\n\r\n").into_bytes()
+            };
+            b.extend(vec![b'a'; n]);
+            if chunked {
+                b.extend(b"\r\n0\r\n\r\n");
+            }
+            b
+        };
+        for chunked in [false, true] {
+            for (n, cut) in [(512, false), (513, true)] {
+                let b = req(n, chunked);
+                for at in [0, b.len() / 2, b.len() - 1] {
+                    let mut h = Http::default();
+                    let mut done = h.feed(&b[..at]).done;
+                    done.extend(h.feed(&b[at..]).done);
+                    let r = &done[0].0;
+                    assert_eq!(
+                        (r.body_bytes, r.body_start.len(), r.cut),
+                        (n as u64, 512, cut)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
