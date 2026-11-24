@@ -733,10 +733,13 @@ run_job() {
             kill -TERM "$procs_pid" 2>/dev/null
             wait "$procs_pid" 2>/dev/null
         fi
-        # what the job asked the stand-in for, the first 256K of it
+        # what the job asked the stand-in for, the first 256K of it. the job
+        # can write that file too, so a line in it that claims systemd's word
+        # is turned into one burner can't read (counted, never a quiet row):
+        # only init writes systemd's rows, straight into /result
         if [ "$proto" = 2 ] && [ -s /run/burner/services ]; then
-            head -c 262144 /run/burner/services > /result/services
-            [ "$(wc -c < /run/burner/services)" -gt 262144 ] && : > /result/services_cut
+            sed 's/^S [^ ]* [^ ]* systemd /X /' /run/burner/services | head -c 262144 > /result/services
+            [ "$(sed 's/^S [^ ]* [^ ]* systemd /X /' /run/burner/services | wc -c)" -gt 262144 ] && : > /result/services_cut
         fi
         # every stderr frame is out before the end marker
         [ -n "${err_pid:-}" ] && wait "$err_pid"
