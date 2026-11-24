@@ -1469,7 +1469,13 @@ fn take_slot(cfg: &Config, p: &Plan, id: &str, diag: &Out) -> Result<(Option<u32
             }
             let busy = led.all();
             let used: u32 = busy.iter().map(|v| v.mem_mib).sum();
-            if (busy.len() as u32) < l.max_vms && used + p.mem_mib <= l.total_mem_mib {
+            // install.sh holds it from the swap to its exit, so no VM starts
+            // on a release that's about to be taken back. checked with the
+            // ledger lock held, which install.sh takes before it
+            let installing = sys::lock_held(&cfg.paths.state.join("install.lock"))
+                .context("couldn't check install.lock")?;
+            if !installing && (busy.len() as u32) < l.max_vms && used + p.mem_mib <= l.total_mem_mib
+            {
                 let mut vm = vm.clone();
                 vm.deadline_boot = Some(sys::boottime() + f64::from(PREP_SECS));
                 if p.net != net::Mode::None {
@@ -1498,19 +1504,24 @@ fn take_slot(cfg: &Config, p: &Plan, id: &str, diag: &Out) -> Result<(Option<u32
             }
             if p.no_wait {
                 record::set_outcome(RunOutcome::Busy, None, None);
-                return Err(exit(
-                    EXIT_SANDBOX,
-                    Kind::Busy,
-                    format!("no free slot ({} running) and --no-wait", busy.len()),
-                ));
+                let msg = if installing {
+                    "burner is being installed, and --no-wait".to_string()
+                } else {
+                    format!("no free slot ({} running) and --no-wait", busy.len())
+                };
+                return Err(exit(EXIT_SANDBOX, Kind::Busy, msg));
             }
             if !waited {
                 // queued, never written while the ledger lock is held
-                let msg = format!(
-                    "waiting for a slot ({} running, {used} of {} MiB in use)",
-                    busy.len(),
-                    l.total_mem_mib
-                );
+                let msg = if installing {
+                    "waiting for a slot (burner is being installed)".to_string()
+                } else {
+                    format!(
+                        "waiting for a slot ({} running, {used} of {} MiB in use)",
+                        busy.len(),
+                        l.total_mem_mib
+                    )
+                };
                 json::note_warning(Kind::Queued, &msg, false);
                 diag.put(format!("burner: {msg}\n").as_bytes(), None);
                 waited = true;

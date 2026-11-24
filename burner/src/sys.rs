@@ -1017,3 +1017,73 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 }
+
+/// whether someone holds an flock on path (install.sh's install.lock). one
+/// that isn't there isn't held. one that's there and can't be opened, or
+/// isn't a plain file, is an error, never "not held"
+pub fn lock_held(path: &std::path::Path) -> io::Result<bool> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other(format!(
+            "{} isn't a plain file",
+            path.display()
+        )));
+    }
+    // a shared lock is only refused while someone holds it exclusively
+    // SAFETY: valid fd for the life of the call
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        // SAFETY: the same fd
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        return Ok(false);
+    }
+    let e = io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(true)
+    } else {
+        Err(e)
+    }
+}
+
+#[cfg(test)]
+mod lock_held_tests {
+    use super::*;
+
+    #[test]
+    fn held_by_another_fd() {
+        let base = std::env::temp_dir().join(format!("burner-held-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&base).unwrap();
+        let p = base.join("install.lock");
+        assert!(!lock_held(&p).unwrap(), "not there isn't held");
+        let f = File::create(&p).unwrap();
+        assert!(!lock_held(&p).unwrap(), "nobody holds it");
+        // SAFETY: valid fd. flock locks are per open file, so this one
+        // conflicts with lock_held's own open in the same process
+        assert_eq!(
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert!(lock_held(&p).unwrap());
+        assert!(lock_held(&p).unwrap(), "checking takes nothing away");
+        drop(f);
+        assert!(!lock_held(&p).unwrap(), "let go with its fd");
+        let other = base.join("other");
+        fs::write(&other, "").unwrap();
+        std::os::unix::fs::symlink(&other, base.join("link")).unwrap();
+        assert!(
+            lock_held(&base.join("link")).is_err(),
+            "a symlink isn't followed"
+        );
+        fs::create_dir(base.join("dir")).unwrap();
+        assert!(lock_held(&base.join("dir")).is_err(), "a dir is an error");
+        fs::remove_dir_all(&base).unwrap();
+    }
+}
