@@ -62,6 +62,13 @@ pub(super) fn stream(
         let mut raw_total = 0u64;
         let mut next_check = Instant::now();
         let mut chunk = vec![0u8; 65536];
+        // a job with no pid namespace around it (debian-systemd) can halt the
+        // guest kernel with reboot(2), and on x86 firecracker keeps running
+        // after that. the kernel's halt line last on the console only counts
+        // once the vCPUs have stopped too, as for a shell (relay). then the
+        // VM is stopped here and the run ends with no result, not at the ttl
+        let mut tail: Vec<u8> = Vec::new();
+        let mut still: Option<(u64, Instant)> = None;
         loop {
             if deadline.passed() {
                 break 'run Outcome::Timeout;
@@ -88,6 +95,22 @@ pub(super) fn stream(
                 if matches!(child.try_wait(), Ok(Some(_))) {
                     break;
                 }
+                let halt_last = tail
+                    .iter()
+                    .rposition(|&c| c == b'[')
+                    .is_some_and(|i| halt_match(&tail[i..]) == Halt::Whole);
+                if halt_last {
+                    match (vcpus_asleep(child.id()), still) {
+                        (Some(r), Some((s, _))) if r == s => {}
+                        (Some(r), _) => still = Some((r, Instant::now())),
+                        (None, _) => still = None,
+                    }
+                    if still.is_some_and(|(_, at)| at.elapsed() >= HALT_CHECK) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
                 continue;
             }
             let n = match stdout.read(&mut chunk) {
@@ -101,6 +124,9 @@ pub(super) fn stream(
                 }
                 Err(_) => break,
             };
+            tail.extend_from_slice(&chunk[..n]);
+            tail.drain(..tail.len().saturating_sub(128));
+            still = None;
             // the part of this read still under the console cap
             let take = n.min(SERIAL_CAP.saturating_sub(raw_total) as usize);
             raw_total += n as u64;
