@@ -54,6 +54,14 @@ const MAX_UNPACKED: u64 = 4 << 30;
 const STAGE_PREFIX: &str = ".setup-";
 /// the images burner's own release publishes, for each arch
 const IMAGES: [&str; 2] = ["alpine", "debian"];
+/// what setup takes as an image name: those, and the ones not built yet
+const NAMES: [&str; 3] = ["alpine", "debian", "debian-systemd"];
+
+/// an image setup knows the name of but can't install yet
+fn unbuilt(images: &[String]) -> Option<String> {
+    let i = images.iter().find(|i| !IMAGES.contains(&i.as_str()))?;
+    Some(format!("burner setup {i}: not yet"))
+}
 // what tools/build-image puts next to each image
 const ALPINE_DEFAULTS: &str = include_str!("../alpine-defaults.toml");
 const DEBIAN_DEFAULTS: &str = include_str!("../debian-defaults.toml");
@@ -74,7 +82,7 @@ const NOT_IN_RELEASE: &str = "releases before 0.3.1 have no alpine image and no 
 #[derive(Args)]
 pub struct SetupArgs {
     /// the images to install, alpine when none are named
-    #[arg(value_name = "IMAGE", value_parser = IMAGES)]
+    #[arg(value_name = "IMAGE", value_parser = NAMES)]
     images: Vec<String>,
     /// fetch from a github release (like v0.2.0) instead of the copy homebrew
     /// installed or this burner's own release. with no tag, the latest release
@@ -158,6 +166,14 @@ fn and_list(names: &[String]) -> String {
 }
 
 pub fn main(cfg: &Config, a: SetupArgs) -> Result<ExitCode> {
+    if let Some(why) = unbuilt(&a.images) {
+        return Ok(json::fail(
+            "setup",
+            crate::run::EXIT_USAGE,
+            Kind::Usage,
+            why,
+        ));
+    }
     // ctrl-c sets a flag instead of killing burner, so the stage dir goes and
     // curl or gzip with it
     crate::run::interrupted();
@@ -1061,6 +1077,15 @@ mod tests {
             .unwrap()
             .a;
         assert_eq!(a.images, ["alpine", "debian"]);
+        assert_eq!(unbuilt(&a.images), None);
+        // a name setup knows, refused until its image is in the release
+        let a = Cli::try_parse_from(["setup", "alpine", "debian-systemd"])
+            .unwrap()
+            .a;
+        assert_eq!(
+            unbuilt(&a.images).as_deref(),
+            Some("burner setup debian-systemd: not yet")
+        );
         for bad in ["ubuntu", "../alpine", "Debian"] {
             let e = Cli::try_parse_from(["setup", bad]).err().unwrap();
             assert_eq!(e.exit_code(), 2, "{bad}");

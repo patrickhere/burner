@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 
 use super::{
-    IMAGES, MAX_SUMS, SUMS, SWAPPING, Stage, asset, defaults, download_listed, fetch_sums, go_on,
+    MAX_SUMS, NAMES, SUMS, SWAPPING, Stage, asset, defaults, download_listed, fetch_sums, go_on,
     gunzip, idle, own_release, package_list, real_dir, recover, recover_all, replaceable, say,
     sum_for, swap_dir, sweep, wanted,
 };
@@ -28,7 +28,7 @@ use crate::sys;
 #[derive(Args)]
 pub struct SetupArgs {
     /// the images to install, alpine when none are named
-    #[arg(value_name = "IMAGE", value_parser = IMAGES)]
+    #[arg(value_name = "IMAGE", value_parser = NAMES)]
     pub(super) images: Vec<String>,
 }
 
