@@ -217,7 +217,11 @@ fn last_words(
     while more(&mut reads) {
         let Some((fd, sa)) = accept(TCP) else { break };
         reads += 1;
-        if from_guest(&sa) && streams.len() < STREAMS {
+        if from_guest(&sa) && streams.len() >= STREAMS {
+            // SAFETY: closing the fd accept just gave us
+            unsafe { libc::close(fd) };
+            lines.push(Line::Lost { n: 1 });
+        } else if from_guest(&sa) {
             streams.push(Stream {
                 fd,
                 from: From {
@@ -501,7 +505,9 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
     // exec made it dumpable again: nothing else may attach to it or read
     // its memory, the CA's key in it
     // SAFETY: prctl with plain integer arguments
-    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return ExitCode::from(2);
+    }
     let ca = if with_ca {
         let secret = read_key();
         // SAFETY: closing the key's pipe, which is ours
@@ -630,11 +636,14 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
                 )
             };
             if fd >= 0 {
-                if streams.len() >= STREAMS
-                    || Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)) != guest
-                {
+                let from_guest = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)) == guest;
+                if streams.len() >= STREAMS || !from_guest {
                     // SAFETY: closing the fd accept just gave us
                     unsafe { libc::close(fd) };
+                    // the guest's questions on it go unread: a record lost
+                    if from_guest && !log(&[crate::netlog::Line::Lost { n: 1 }]) {
+                        return ExitCode::SUCCESS;
+                    }
                 } else {
                     streams.push(Stream {
                         fd,
@@ -897,7 +906,7 @@ mod tests {
                     for fd in [TCP, FAKE] {
                         let t = sock(libc::SOCK_STREAM)?;
                         libc::bind(t, (&lo as *const libc::sockaddr_in).cast(), sl);
-                        libc::listen(t, 4);
+                        libc::listen(t, 16);
                         libc::dup2(t, fd);
                     }
                     // a question from the "guest" (127.0.0.1) to udp 3
@@ -924,6 +933,14 @@ mod tests {
                         (&at as *const libc::sockaddr_in).cast(),
                         sl,
                     );
+                    // one dns stream more than the gateway keeps
+                    let mut tat: libc::sockaddr_in = std::mem::zeroed();
+                    let mut tl = sl;
+                    libc::getsockname(TCP, (&mut tat as *mut libc::sockaddr_in).cast(), &mut tl);
+                    for _ in 0..=STREAMS {
+                        let t = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+                        libc::connect(t, (&tat as *const libc::sockaddr_in).cast(), sl);
+                    }
                     // a caught connection with half a request waiting
                     let mut sp = [0; 2];
                     libc::socketpair(
@@ -966,10 +983,16 @@ mod tests {
                         |l| matches!(l, Line::Http { req, .. } if req.path == "/queued" && req.cut),
                     );
                     let dns = lines.iter().any(|l| matches!(l, Line::Dns { dns, .. } if dns.name.as_deref() == Some("queued.example")));
-                    let bytes = matches!(
-                        &lines[lines.len().saturating_sub(2)..],
-                        [Line::Bytes { .. }, Line::End]
-                    );
+                    let refused = lines
+                        .iter()
+                        .filter(|l| matches!(l, Line::Lost { .. }))
+                        .count()
+                        == 1;
+                    let bytes = refused
+                        && matches!(
+                            &lines[lines.len().saturating_sub(2)..],
+                            [Line::Bytes { .. }, Line::End]
+                        );
                     Some(http && dns && bytes)
                 })();
                 libc::_exit(if ok == Some(true) { 0 } else { 5 });
