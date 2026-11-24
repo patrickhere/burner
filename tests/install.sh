@@ -284,10 +284,12 @@ check "  and said nothing went wrong" sh -c "! grep -q 'putting' /tmp/inst.log"
 # install.sh would be. an old ls, or a run with -H (its VM is elsewhere),
 # doesn't count
 cp /usr/local/bin/burner /tmp/burner-script
-cp "$(command -v tail)" /usr/local/bin/burner
-/usr/local/bin/burner -f /dev/null run 2>/dev/null & w=$!
-/usr/local/bin/burner -f /dev/null ls 2>/dev/null & w2=$!
-/usr/local/bin/burner -f /dev/null -H box run 2>/dev/null & w3=$!
+# dash as the binary: argv is what follows -c's script, which keeps it
+# running (no exec of a last command) and parses no options
+cp "$(command -v dash)" /usr/local/bin/burner
+/usr/local/bin/burner -c 'sleep 300; :' run & w=$!
+/usr/local/bin/burner -c 'sleep 300; :' ls & w2=$!
+/usr/local/bin/burner -c 'sleep 300; :' -H box run & w3=$!
 cp /tmp/burner-script /usr/local/bin/burner.new && mv -f /usr/local/bin/burner.new /usr/local/bin/burner
 sleep 1
 check "  the stand-ins run the replaced binary" sh -c "for p in $w $w2 $w3; do readlink /proc/\$p/exe | grep -qx '/usr/local/bin/burner (deleted)' || exit 1; done"
