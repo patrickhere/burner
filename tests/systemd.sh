@@ -40,11 +40,14 @@ e=$(date +%s)
   && ok "a unit the job starts is active, and doesn't hold the run ($((e - s))s)" \
   || bad "unit" "rc=$rc out=$out secs=$((e - s)) $(one "$T/unit.err")"
 
-# 4 poweroff and reboot through systemd end the run with their outcome and
-# 125, -ff gets no result, and a job that stops burner's own unit is a
-# sandbox error
-for c in poweroff:poweroff 'systemctl reboot:reboot' 'poweroff -f:poweroff' 'reboot -f:reboot' \
-    'poweroff -ff:sandbox_error' 'systemctl stop burner.service:sandbox_error'; do
+# 4 poweroff, reboot and halt through systemd end the run with their outcome
+# and 125, queued or forced through systemd-shutdown (systemctl -f). the
+# sysv tools' -f and systemctl's -ff call reboot(2) themselves, and with no
+# pid namespace around the job that ends the VM with no result, as does a
+# job that stops burner's own unit
+for c in poweroff:poweroff 'systemctl reboot:reboot' halt:poweroff 'systemctl poweroff -f:poweroff' \
+    'systemctl reboot -f:reboot' 'poweroff -f:sandbox_error' 'reboot -f:sandbox_error' \
+    'systemctl poweroff -ff:sandbox_error' 'systemctl stop burner.service:sandbox_error'; do
     cmd=${c%:*} want=${c##*:}
     s=$(date +%s)
     run --ttl 60s --status-fd 2 -- "echo before; $cmd; sleep 30; echo after" > "$T/off.out" 2>"$T/off.err"; rc=$?
@@ -114,19 +117,21 @@ grep -q 'with systemd' "$T/sh-x.out"; banner=$?
 # 11 boot time against debian's: five runs of true each, the medians. the
 # budget is debian's + 1.5s. only a gate where the numbers are steady (the ci
 # box, the mac kit), printed anywhere else
-median() { sort -n | sed -n 3p; }
+# the median of five runs, or "failed" when any of them did
 times() { # image
+    t=""
     for _ in 1 2 3 4 5; do
         s=$(date +%s%N)
-        sudo burner run --img "$1" -- true </dev/null >/dev/null 2>&1
-        echo $(( ($(date +%s%N) - s) / 1000000 ))
-    done | median
+        sudo burner run --img "$1" -- true </dev/null >/dev/null 2>&1 || { echo failed; return; }
+        t="$t $(( ($(date +%s%N) - s) / 1000000 ))"
+    done
+    echo "$t" | tr ' ' '\n' | sed '/^$/d' | sort -n | sed -n 3p
 }
 if sudo test -d /var/lib/burner/images/debian; then
     d=$(times debian); y=$(times "$IMG")
     echo "timing: run -- true, median of 5: debian ${d}ms, $IMG ${y}ms"
     if [ -n "${BURNER_TIMING_GATE:-}" ]; then
-        [ "$y" -le $((d + 1500)) ] && ok "$IMG boots within debian + 1.5s (${d}ms, ${y}ms)" \
+        [[ "$d$y" =~ ^[0-9]+$ ]] && [ "$y" -le $((d + 1500)) ] && ok "$IMG boots within debian + 1.5s (${d}ms, ${y}ms)" \
           || bad "boot time" "debian ${d}ms, $IMG ${y}ms, over debian + 1500ms"
     fi
 else
