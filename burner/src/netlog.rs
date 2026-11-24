@@ -540,6 +540,28 @@ impl Collector {
         }
     }
 
+    /// a raw line from linux's gateway process, which only ever speaks for
+    /// what it served: dns at the VM's gateway, and in fake mode the
+    /// connections it caught. a line of any other kind (the reader's
+    /// packets, losses, counts) would be a gateway faking the reader's
+    /// witness, so it's dropped as invalid and never counted
+    pub fn take_gateway(&mut self, raw: &str, now: Instant) {
+        let ok = |c: &Collector, l: &Line| match l {
+            Line::Dns { dst, .. } | Line::Answer { dst, .. } => Some(*dst) == c.model.gateway,
+            Line::Caught { .. } | Line::Http { .. } | Line::Tls { .. } | Line::First { .. } => {
+                c.model.mode.fake()
+            }
+            Line::Bytes {
+                sport, dst, port, ..
+            } => c.caught.contains_key(&(*sport, *dst, *port)),
+            _ => false,
+        };
+        match accept_line(raw) {
+            Some(l) if ok(self, &l) => self.line(l, now),
+            _ => self.invalid += 1,
+        }
+    }
+
     pub fn line(&mut self, l: Line, now: Instant) {
         match l {
             Line::Pkt {
@@ -1862,6 +1884,49 @@ mod tests {
             .unwrap();
         assert_eq!(host.reason, Some(Reason::Host));
         assert!(log.complete);
+    }
+
+    #[test]
+    fn the_gateway_speaks_only_for_itself() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        let mut c = Collector::new(model(Mode::Web).with_gateway(gw), GUEST, t0);
+        // what only the reader may say: packets, losses, counts, and dns
+        // rows for anywhere but the gateway
+        for l in [
+            r#"{"k":"pkt","p":"t","hook":2,"proto":6,"src":"172.29.217.2","dst":"1.1.1.1","sport":1,"dport":443,"flags":2,"dns":null,"seq":9}"#,
+            r#"{"k":"lost","n":5}"#,
+            r#"{"k":"counts","blocked":0,"not_itemized":0}"#,
+            r#"{"k":"dns","dst":"8.8.8.8","sport":1,"verdict":"allowed","reason":null,"dns":{"id":1,"name":"a","qtype":1,"rcode":null}}"#,
+            r#"{"k":"caught","sport":1,"dst":"1.2.3.4","port":80}"#,
+            r#"{"k":"bytes","sport":1,"dst":"1.2.3.4","port":80,"up":1,"down":1}"#,
+        ] {
+            c.take_gateway(l, t0);
+        }
+        assert_eq!(
+            (
+                c.invalid,
+                c.tries_seen,
+                c.lost,
+                c.summary.dns,
+                c.summary.faked
+            ),
+            (6, 0, 0, 0, 0)
+        );
+        // its own: dns at the gateway
+        c.take_gateway(
+            r#"{"k":"dns","dst":"172.29.217.1","sport":1,"verdict":"allowed","reason":null,"dns":{"id":1,"name":"a","qtype":1,"rcode":null}}"#,
+            t0,
+        );
+        assert_eq!((c.invalid, c.summary.dns), (6, 1));
+        // and in fake mode what it caught
+        let mut f = Collector::new(model(Mode::Fake).with_gateway(gw), GUEST, t0);
+        f.take_gateway(r#"{"k":"caught","sport":1,"dst":"1.2.3.4","port":80}"#, t0);
+        f.take_gateway(
+            r#"{"k":"bytes","sport":1,"dst":"1.2.3.4","port":80,"up":1,"down":1}"#,
+            t0,
+        );
+        assert_eq!((f.invalid, f.summary.faked), (0, 1));
     }
 
     #[test]

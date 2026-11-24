@@ -107,6 +107,20 @@ fn pump(
     ready: Arc<AtomicBool>,
     on_eof: impl FnOnce(),
 ) {
+    pump_as(src, coll, said, last, ready, on_eof, false)
+}
+
+/// pump, for the gateway process when `gateway`: only its own kinds of
+/// line count, see Collector::take_gateway
+fn pump_as(
+    src: impl Read,
+    coll: Arc<Mutex<Option<Collector>>>,
+    said: Arc<AtomicU64>,
+    last: Arc<Mutex<Instant>>,
+    ready: Arc<AtomicBool>,
+    on_eof: impl FnOnce(),
+    gateway: bool,
+) {
     let mut r = BufReader::with_capacity(64 << 10, src);
     let mut buf = Vec::with_capacity(LINE_CAP + 1);
     loop {
@@ -144,6 +158,10 @@ fn pump(
         match std::str::from_utf8(&buf[..buf.len() - 1]) {
             Ok(s) => {
                 let lost = c.lost;
+                if gateway {
+                    c.take_gateway(s, now);
+                    continue;
+                }
                 c.take(s, now);
                 // what the producer says itself was lost, kept apart from
                 // the gaps in nflog's numbering, under the collector's lock
@@ -631,13 +649,21 @@ pub(super) fn start_gateway(
         );
         let said = Arc::new(AtomicU64::new(0));
         std::thread::spawn(move || {
-            pump(out, coll, said, last, ready, || {
-                if !stopping.load(Ordering::SeqCst) {
-                    died.store(true, Ordering::SeqCst);
-                    crate::cgroup::kill(&id);
-                    super::admin::log_line(&format!("{id}: {GATEWAY_DIED}"));
-                }
-            })
+            pump_as(
+                out,
+                coll,
+                said,
+                last,
+                ready,
+                || {
+                    if !stopping.load(Ordering::SeqCst) {
+                        died.store(true, Ordering::SeqCst);
+                        crate::cgroup::kill(&id);
+                        super::admin::log_line(&format!("{id}: {GATEWAY_DIED}"));
+                    }
+                },
+                true,
+            )
         })
     };
     let until = Instant::now() + READY_WAIT;
