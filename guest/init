@@ -512,30 +512,36 @@ run_job() {
             { setsid /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; exec /bin/sh /job/run.sh' sh "$user" < "$stdin"; echo $? > /result/rc; strays; } 2>&1 | capture
         fi
         [ -n "${watchdog:-}" ] && kill "$watchdog" 2>/dev/null
-        live=$(wc -c < /result/head 2>/dev/null || echo 0)
-        read -r total n < /result/total 2>/dev/null || { total=0; n=0; }
-        last=""
-        [ "$live" -gt 0 ] && last=$(tail -c 1 /result/head | od -An -tx1 | tr -d ' \n')
-        if [ "$live" -gt 0 ] && [ "$last" != 0a ]; then
-            printf '\nBURNER-%s-ENDN\n' "$token"     # N: the newline before the marker is ours, not output
-        else
-            printf 'BURNER-%s-END\n' "$token"
-        fi
-        # the surviving chunks in order, after the head only if nothing between them
-        # was dropped, cut to the last 16M
-        i=$((n > 5 ? n - 5 : 0)); parts=""
-        [ "$i" = 0 ] && parts=/result/head
-        while [ "$i" -lt "$n" ]; do parts="$parts $C/$i"; i=$((i + 1)); done
-        # shellcheck disable=SC2086,SC3040
-        (set -o pipefail; cat $parts | tail -c 16777216 > /result/log.txt) || echo "log assembly failed" > /result/error
-        kept=$(wc -c < /result/log.txt 2>/dev/null || echo 0)
-        [ "$total" -gt "$kept" ] && echo $((total - kept)) > /result/log_skipped
-        rm -rf "$C" /result/head /result/total
-        # the command ran, so a result/fail now can only be one it wrote itself.
-        # in protocol 2 the job can't write one
-        [ "$proto" = 2 ] || rm -f /result/fail
-        [ -f /result/rc ] || echo 125 > /result/rc
+        end_job
     fi
+}
+
+# once the job's output has stopped: the end marker, the log out of what
+# capture kept, and rc
+end_job() {
+    live=$(wc -c < /result/head 2>/dev/null || echo 0)
+    read -r total n < /result/total 2>/dev/null || { total=$live; n=0; }
+    last=""
+    [ "$live" -gt 0 ] && last=$(tail -c 1 /result/head | od -An -tx1 | tr -d ' \n')
+    if [ "$live" -gt 0 ] && [ "$last" != 0a ]; then
+        printf '\nBURNER-%s-ENDN\n' "$token"     # N: the newline before the marker is ours, not output
+    else
+        printf 'BURNER-%s-END\n' "$token"
+    fi
+    # the surviving chunks in order, after the head only if nothing between them
+    # was dropped, cut to the last 16M
+    i=$((n > 5 ? n - 5 : 0)); parts=""
+    [ "$i" = 0 ] && parts=/result/head
+    while [ "$i" -lt "$n" ]; do parts="$parts $C/$i"; i=$((i + 1)); done
+    # shellcheck disable=SC2086,SC3040
+    (set -o pipefail; cat $parts | tail -c 16777216 > /result/log.txt) || echo "log assembly failed" > /result/error
+    kept=$(wc -c < /result/log.txt 2>/dev/null || echo 0)
+    [ "$total" -gt "$kept" ] && echo $((total - kept)) > /result/log_skipped
+    rm -rf "$C" /result/head /result/total
+    # the command ran, so a result/fail now can only be one it wrote itself.
+    # in protocol 2 the job can't write one
+    [ "$proto" = 2 ] || rm -f /result/fail
+    [ -f /result/rc ] || echo 125 > /result/rc
 }
 
 # result + /out onto the raw result disk
