@@ -30,14 +30,7 @@ RULE=/etc/sudoers.d/burner
 # the first line of a rule this script wrote, so it knows to keep it current
 MARK="# written by burner's install.sh"
 
-# an uninstall that stopped burner-net and the reaper and then can't go on
-# brings them back on its way out
-svc_down=""
-die() {
-    echo "install: $*" >&2
-    if [ -n "$svc_down" ]; then services_back; fi
-    exit 1
-}
+die() { echo "install: $*" >&2; exit 1; }
 
 # dirs root writes into must not be writable by anyone else: every dir above
 # the real path, so a symlink can't lead past a dir someone else can write
@@ -170,10 +163,12 @@ waiters() {
 # install.lock. fails when a live process can't be looked at, so that's
 # never taken for none
 old_runs() { # exe
-    # each VM's burner as "pid start", the start /proc/PID/stat's 22nd
-    # field, so a pid a dead one left and a new run got isn't taken for it
-    owners=$(cat "$state"/vms/* 2>/dev/null | grep -o '"pid": *[0-9]*, *"start": *[0-9]*' \
-        | sed 's/^[^0-9]*\([0-9]*\)[^0-9]*\([0-9]*\)$/\1 \2/') || owners=""
+    # each VM's burner as "pid start boot", the start /proc/PID/stat's 22nd
+    # field, as burner checks it: a pid a dead one left, this boot or an
+    # earlier one, isn't taken for a new run that got it
+    boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || boot=""
+    owners=$(cat "$state"/vms/* 2>/dev/null | grep -o '"pid": *[0-9]*, *"start": *[0-9]*, *"boot": *"[^"]*"' \
+        | sed 's/^[^0-9]*\([0-9]*\)[^0-9]*\([0-9]*\)[^"]*"boot": *"\([^"]*\)"$/\1 \2 \3/') || owners=""
     for d in /proc/[0-9]*; do
         p=${d#/proc/}
         if ! x=$(readlink "$d/exe" 2>/dev/null); then
@@ -192,7 +187,7 @@ old_runs() { # exe
             [ -e "$d" ] || continue
         fi
         st=$(sed 's/.*) //' "$d/stat" 2>/dev/null | cut -d' ' -f20) || st=""
-        printf '%s\n' "$owners" | grep -qx "$p $st" && continue
+        [ -n "$boot" ] && printf '%s\n' "$owners" | grep -qxF "$p $st $boot" && continue
         echo "$p"
     done
 }
@@ -227,7 +222,12 @@ uninstall() {
         other_root=$("$BIN" config 2>/dev/null | sed -n '/^\[paths\]/,/^\[/s/^root = "\(.*\)"$/\1/p')
     fi
     [ "$other_root" != "$ROOT" ] && [ -d "$other_root" ] || other_root=""
-    svc_down=1
+    # from here until it's locked, any way out (a die, set -e, a signal)
+    # lets the ledger go and brings burner-net and the reaper back
+    trap 'exec 9>&- 8>&-; services_back' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
     systemctl disable --now burner-reap.timer burner-net.service 2>/dev/null || true
     if [ -x "$BIN" ]; then "$BIN" net down >/dev/null 2>&1 || true; fi
     # checked again with the ledger locked: nothing may start from here on. a
@@ -235,7 +235,7 @@ uninstall() {
     # burner goes first, so nothing can start a VM once the lock file goes
     lock_vms services_back
     gate
-    svc_down=""
+    trap - EXIT
     rm -f /etc/systemd/system/burner-net.service /etc/systemd/system/burner-reap.service \
         /etc/systemd/system/burner-reap.timer
     systemctl daemon-reload
