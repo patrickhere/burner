@@ -730,10 +730,17 @@ pub fn reap(cfg: &Config) -> Result<ExitCode> {
             .filter_map(|e| e.ok())
         {
             let name = e.file_name().to_string_lossy().into_owned();
-            if !valid_id(&name) || known.contains(&name) || !old(&e.path(), 120) {
+            // an inspector's ID-i is its run's: swept with it, once the run
+            // is gone from the ledger (release takes both)
+            let id = name
+                .strip_suffix("-i")
+                .filter(|b| valid_id(b))
+                .unwrap_or(&name)
+                .to_string();
+            if !valid_id(&id) || known.contains(&id) || !old(&e.path(), 120) {
                 continue;
             }
-            if release(cfg, &name, Slot::Swept, Duration::ZERO) == Released::Done {
+            if release(cfg, &id, Slot::Swept, Duration::ZERO) == Released::Done {
                 log_line(&format!("reap orphan {name}"));
             }
         }
