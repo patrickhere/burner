@@ -46,7 +46,7 @@ const RX_BATCH: usize = 256;
 const TX_HARD: usize = TX_QUEUE + RX_BATCH;
 
 /// guest port, destination, destination port
-type Key = (u16, Ipv4Addr, u16);
+pub(crate) type Key = (u16, Ipv4Addr, u16);
 
 struct Dev {
     rx: VecDeque<Vec<u8>>,
@@ -318,6 +318,55 @@ impl Events {
     }
 }
 
+/// what reaches smoltcp at all: arp, tcp of connections already let through,
+/// new syns (which go through the policy first) and udp to port 53. ipv6,
+/// fragments, icmp, other udp and anything not from the guest's own address
+/// are dropped here. `known` says whether a flow was let through already
+pub(crate) fn classify(frame: &[u8], guest: Ipv4Addr, known: impl Fn(&Key) -> bool) -> Verdict {
+    let Ok(eth) = EthernetFrame::new_checked(frame) else {
+        return Verdict::Drop;
+    };
+    match eth.ethertype() {
+        EthernetProtocol::Arp => return Verdict::Arp,
+        EthernetProtocol::Ipv4 => {}
+        _ => return Verdict::Drop,
+    }
+    let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) else {
+        return Verdict::Drop;
+    };
+    // smoltcp 0.12 doesn't refuse a header length under 20 itself
+    if ip.header_len() < 20 || ip.src_addr() != guest || ip.more_frags() || ip.frag_offset() != 0 {
+        return Verdict::Drop;
+    }
+    match ip.next_header() {
+        IpProtocol::Tcp => {
+            let Ok(t) = TcpPacket::new_checked(ip.payload()) else {
+                return Verdict::Drop;
+            };
+            let key = (t.src_port(), ip.dst_addr(), t.dst_port());
+            if known(&key) {
+                Verdict::Pass
+            } else if t.syn() && !t.ack() && !t.rst() && !t.fin() {
+                Verdict::Syn(key)
+            } else {
+                Verdict::Drop
+            }
+        }
+        IpProtocol::Udp => match UdpPacket::new_checked(ip.payload()) {
+            Ok(u) if u.dst_port() == 53 => Verdict::Pass,
+            Ok(u) => Verdict::Refuse(Proto::Udp, ip.dst_addr(), u.src_port(), u.dst_port()),
+            _ => Verdict::Drop,
+        },
+        // ping included: macnet carries tcp and dns only. the guest's own
+        // errors (a port unreachable for a late dns answer) are only
+        // dropped, as on linux, where they're no new connection either
+        IpProtocol::Icmp if ip.payload().first() == Some(&8) => {
+            Verdict::Refuse(Proto::Icmp, ip.dst_addr(), 0, 0)
+        }
+        _ => Verdict::Drop,
+    }
+}
+
 fn outcome_of(e: &io::Error) -> Outcome {
     match e.kind() {
         ErrorKind::TimedOut => Outcome::Timeout,
@@ -326,7 +375,8 @@ fn outcome_of(e: &io::Error) -> Outcome {
     }
 }
 
-enum Verdict {
+#[derive(Debug, PartialEq)]
+pub(crate) enum Verdict {
     Pass,
     Arp,
     Drop,
@@ -648,7 +698,7 @@ impl Gw<'_> {
     }
 
     fn ingress(&mut self, frame: &[u8]) {
-        match self.classify(frame) {
+        match classify(frame, self.args.guest, |k| self.conns.contains_key(k)) {
             Verdict::Pass => self.dev.rx.push_back(frame.to_vec()),
             Verdict::Arp if self.arp_rate.take() => self.dev.rx.push_back(frame.to_vec()),
             Verdict::Arp | Verdict::Drop => {}
@@ -661,59 +711,6 @@ impl Gw<'_> {
                 reason: Some(Reason::Proto),
             }),
             Verdict::Syn(key) => self.syn(key, frame),
-        }
-    }
-
-    /// what reaches smoltcp at all: arp, tcp of connections already let through,
-    /// new syns (which go through the policy first) and udp to port 53. ipv6,
-    /// fragments, icmp, other udp and anything not from the guest's own address
-    /// are dropped here
-    fn classify(&self, frame: &[u8]) -> Verdict {
-        let Ok(eth) = EthernetFrame::new_checked(frame) else {
-            return Verdict::Drop;
-        };
-        match eth.ethertype() {
-            EthernetProtocol::Arp => return Verdict::Arp,
-            EthernetProtocol::Ipv4 => {}
-            _ => return Verdict::Drop,
-        }
-        let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) else {
-            return Verdict::Drop;
-        };
-        // smoltcp 0.12 doesn't refuse a header length under 20 itself
-        if ip.header_len() < 20
-            || ip.src_addr() != self.args.guest
-            || ip.more_frags()
-            || ip.frag_offset() != 0
-        {
-            return Verdict::Drop;
-        }
-        match ip.next_header() {
-            IpProtocol::Tcp => {
-                let Ok(t) = TcpPacket::new_checked(ip.payload()) else {
-                    return Verdict::Drop;
-                };
-                let key = (t.src_port(), ip.dst_addr(), t.dst_port());
-                if self.conns.contains_key(&key) {
-                    Verdict::Pass
-                } else if t.syn() && !t.ack() && !t.rst() && !t.fin() {
-                    Verdict::Syn(key)
-                } else {
-                    Verdict::Drop
-                }
-            }
-            IpProtocol::Udp => match UdpPacket::new_checked(ip.payload()) {
-                Ok(u) if u.dst_port() == 53 => Verdict::Pass,
-                Ok(u) => Verdict::Refuse(Proto::Udp, ip.dst_addr(), u.src_port(), u.dst_port()),
-                _ => Verdict::Drop,
-            },
-            // ping included: macnet carries tcp and dns only. the guest's own
-            // errors (a port unreachable for a late dns answer) are only
-            // dropped, as on linux, where they're no new connection either
-            IpProtocol::Icmp if ip.payload().first() == Some(&8) => {
-                Verdict::Refuse(Proto::Icmp, ip.dst_addr(), 0, 0)
-            }
-            _ => Verdict::Drop,
         }
     }
 
