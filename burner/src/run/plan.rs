@@ -252,7 +252,7 @@ impl RunArgs {
 
     /// what burner answers itself, instead of the internet
     fn unbuilt_net(&self) -> Option<&'static str> {
-        matches!(self.net(), "fake" | "fake=sni").then_some("--net fake")
+        None
     }
 
     /// what burner -H checks here before it connects: everything that needs
@@ -265,7 +265,10 @@ impl RunArgs {
             parse_wait(w).map_err(|e| e.to_string())?;
         }
         if net::Mode::parse(self.net()).is_none() {
-            return Err(format!("--net {:?}: use none, web or open", self.net()));
+            return Err(format!(
+                "--net {:?}: use none, fake, fake=sni, web or open",
+                self.net()
+            ));
         }
         if !valid_name(&self.img) {
             return Err(format!("unknown image {:?} (burner images)", self.img));
@@ -783,8 +786,12 @@ pub(super) fn plan(cfg: &Config, a: &RunArgs) -> Result<Plan> {
         None if a.shell => 3600.min(max_ttl),
         None => d.ttl_secs.unwrap_or(600).clamp(10, max_ttl),
     };
-    let mut net = net::Mode::parse(a.net())
-        .ok_or_else(|| usage(format!("--net {:?}: use none, web or open", a.net())))?;
+    let mut net = net::Mode::parse(a.net()).ok_or_else(|| {
+        usage(format!(
+            "--net {:?}: use none, fake, fake=sni, web or open",
+            a.net()
+        ))
+    })?;
     let ceiling = net::Mode::parse(&cfg.limits.net).unwrap_or(net::Mode::None);
     if net > ceiling {
         if !a.net_default() {
@@ -1074,13 +1081,14 @@ mod tests {
             &["--net", "fake", "--", "x"][..],
             &["--net", "fake=sni", "--", "x"],
         ] {
-            assert_eq!(parse(args).unbuilt(), Some("--net fake"), "{args:?}");
+            assert_eq!(parse(args).unbuilt(), None, "{args:?}");
+            assert!(parse(args).check_local().is_ok(), "{args:?}");
         }
         // anything else after fake= is a bad --net, as before
         let bad = parse(&["--net", "fake=all", "--", "x"]);
         assert_eq!(bad.unbuilt(), None);
         assert!(bad.check_local().is_err());
-        assert_eq!(shell_unbuilt(&["--net", "fake"]), Some("--net fake"));
+        assert_eq!(shell_unbuilt(&["--net", "fake"]), None);
     }
 
     #[test]

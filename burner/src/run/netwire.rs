@@ -86,6 +86,8 @@ struct Live {
     gw_died: Arc<AtomicBool>,
     /// how the VM's dns goes, for the log
     dns_use: Option<crate::netlog::DnsUse>,
+    /// --net fake: how https is answered
+    fake_use: Option<crate::netlog::FakeUse>,
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
@@ -548,24 +550,29 @@ pub(super) fn start_gateway(
             format!("burner's dns didn't start, no network without it ({why})"),
         )
     };
-    let ups = crate::net::dns_upstreams(cfg).map_err(|e| {
-        super::exit(
-            crate::exit::EXIT_SANDBOX,
-            crate::json::Kind::Net,
-            format!("{e:#}"),
-        )
-    })?;
+    // fake mode asks nobody
+    let ups = if mode.fake() {
+        Vec::new()
+    } else {
+        crate::net::dns_upstreams(cfg).map_err(|e| {
+            super::exit(
+                crate::exit::EXIT_SANDBOX,
+                crate::json::Kind::Net,
+                format!("{e:#}"),
+            )
+        })?
+    };
     let gu = cfg
         .helper_uid(vm_uid, crate::config::Helper::Gateway)
         .context("the VM's uid is outside jail.uid_base's range")?;
-    let socks = gateway_sockets(s, &ups).map_err(|e| no_dns(e.to_string()))?;
-    // staged above 10 so moving them to 3, 4 and 6.. can't clobber each other
-    let staged: Vec<std::os::fd::OwnedFd> = socks
+    let socks = gateway_sockets(s, &ups, mode.fake()).map_err(|e| no_dns(e.to_string()))?;
+    // staged above 10 so moving them to 3 to 8 can't clobber each other
+    let staged: Vec<(std::os::fd::OwnedFd, i32)> = socks
         .iter()
-        .map(|f| crate::sys::dup_above(f.as_raw_fd(), 10))
+        .map(|(f, to)| crate::sys::dup_above(f.as_raw_fd(), 10).map(|f| (f, *to)))
         .collect::<std::io::Result<_>>()
         .map_err(|e| no_dns(e.to_string()))?;
-    let raw: Vec<i32> = staged.iter().map(|f| f.as_raw_fd()).collect();
+    let raw: Vec<(i32, i32)> = staged.iter().map(|(f, to)| (f.as_raw_fd(), *to)).collect();
     let parent = std::process::id() as libc::pid_t;
     let mut cmd = Command::new(crate::sys::self_exe());
     cmd.arg(crate::gateway::GATEWAY_ARG)
@@ -583,13 +590,8 @@ pub(super) fn start_gateway(
     // SAFETY: dup2, setrlimit, prctl and getppid only, all async-signal-safe
     unsafe {
         cmd.pre_exec(move || {
-            // udp 53, the tcp listener, then the upstreams from 6
-            for (k, &fd) in raw.iter().enumerate() {
-                let to = match k {
-                    0 => 3,
-                    1 => 4,
-                    k => 4 + k as i32,
-                };
+            // udp 53 at 3, its tcp listener 4, fake mode's at 5, upstreams from 6
+            for &(fd, to) in &raw {
                 crate::sys::dup_to(fd, to)?;
             }
             crate::sys::limit_child(&[
@@ -650,8 +652,16 @@ pub(super) fn start_gateway(
             l.gw_died = died;
             l.dns_use = Some(crate::netlog::DnsUse {
                 via: "burner".into(),
-                source: crate::net::dns_source(cfg).into(),
+                source: if mode.fake() {
+                    "fake".into()
+                } else {
+                    crate::net::dns_source(cfg).into()
+                },
                 upstreams: ups.iter().map(|u| u.to_string()).collect(),
+            });
+            l.fake_use = mode.fake().then(|| crate::netlog::FakeUse {
+                tls: "sni".into(),
+                ca_sha256: None,
             });
         }
     });
@@ -668,7 +678,8 @@ pub(super) fn start_gateway(
 fn gateway_sockets(
     s: &crate::net::Slot,
     ups: &[std::net::IpAddr],
-) -> std::io::Result<Vec<std::os::fd::OwnedFd>> {
+    fake: bool,
+) -> std::io::Result<Vec<(std::os::fd::OwnedFd, i32)>> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let sock = |family: i32, ty: i32| -> std::io::Result<OwnedFd> {
         // SAFETY: socket returns a fresh fd we then own
@@ -686,16 +697,21 @@ fn gateway_sockets(
         }
         Ok(())
     };
-    let gw = libc::sockaddr_in {
+    let gw = |port: u16| libc::sockaddr_in {
         sin_family: libc::AF_INET as libc::sa_family_t,
-        sin_port: 53u16.to_be(),
+        sin_port: port.to_be(),
         sin_addr: libc::in_addr {
             s_addr: u32::from_ne_bytes(s.host.octets()),
         },
         sin_zero: [0; 8],
     };
     let mut v = Vec::new();
-    for ty in [libc::SOCK_DGRAM, libc::SOCK_STREAM] {
+    let mut listen = vec![(libc::SOCK_DGRAM, 53, 3), (libc::SOCK_STREAM, 53, 4)];
+    if fake {
+        listen.push((libc::SOCK_STREAM, crate::net::FAKE_PORT, 5));
+    }
+    for (ty, port, to) in listen {
+        let gw = gw(port);
         let f = sock(libc::AF_INET, ty)?;
         let one: libc::c_int = 1;
         // SAFETY: setsockopt and bind with live locals of the right sizes
@@ -729,10 +745,10 @@ fn gateway_sockets(
                 "binding the gateway's port 53",
             )?;
             if ty == libc::SOCK_STREAM {
-                check(libc::listen(f.as_raw_fd(), 16), "listening")?;
+                check(libc::listen(f.as_raw_fd(), 64), "listening")?;
             }
         }
-        v.push(f);
+        v.push((f, to));
     }
     for ip in ups {
         let r = match ip {
@@ -775,7 +791,8 @@ fn gateway_sockets(
             }
         };
         check(r.0, &format!("connecting to {ip}:53"))?;
-        v.push(r.1);
+        let to = 6 + v.iter().filter(|(_, t)| *t >= 6).count() as i32;
+        v.push((r.1, to));
     }
     Ok(v)
 }
@@ -910,6 +927,7 @@ pub(super) fn start_linux(
             gw_thread: None,
             gw_died: Arc::new(AtomicBool::new(false)),
             dns_use: None,
+            fake_use: None,
         })
     });
     Ok(())
@@ -929,13 +947,25 @@ pub(super) fn start_mac(
     // the slot's gateway is the address just below the guest's
     let gateway = Ipv4Addr::from(u32::from(guest).wrapping_sub(1));
     let model = Model::new(cfg, mode, Platform::Mac, blocked).with_gateway(gateway);
-    let dns_use = crate::macnet::upstreams(cfg)
-        .ok()
-        .map(|u| crate::netlog::DnsUse {
+    let dns_use = if mode.fake() {
+        Some(crate::netlog::DnsUse {
             via: "burner".into(),
-            source: crate::net::dns_source(cfg).into(),
-            upstreams: u.iter().map(|u| u.to_string()).collect(),
-        });
+            source: "fake".into(),
+            upstreams: Vec::new(),
+        })
+    } else {
+        crate::macnet::upstreams(cfg)
+            .ok()
+            .map(|u| crate::netlog::DnsUse {
+                via: "burner".into(),
+                source: crate::net::dns_source(cfg).into(),
+                upstreams: u.iter().map(|u| u.to_string()).collect(),
+            })
+    };
+    let fake_use = mode.fake().then(|| crate::netlog::FakeUse {
+        tls: "sni".into(),
+        ca_sha256: None,
+    });
     let coll = Arc::new(Mutex::new(Some(Collector::new(
         model,
         guest,
@@ -968,6 +998,7 @@ pub(super) fn start_mac(
             gw_thread: None,
             gw_died: Arc::new(AtomicBool::new(false)),
             dns_use,
+            fake_use,
         })
     });
 }
@@ -1106,6 +1137,7 @@ pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
         check,
     );
     log.dns = l.dns_use.take();
+    log.fake = l.fake_use.take();
     Some(log)
 }
 

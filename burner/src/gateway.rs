@@ -7,8 +7,10 @@
 //! wire and send dns to the resolvers root picked.
 //!
 //! fds: 0 /dev/null, 1 the pipe its log lines go down, 3 udp bound to the
-//! gateway's port 53 on the VM's tap, 4 a tcp listener the same, 6.. one udp
-//! socket connected to each upstream's port 53. log lines are written
+//! gateway's port 53 on the VM's tap, 4 a tcp listener the same, 5 in fake
+//! mode a tcp listener on the gateway's FAKE_PORT that every tcp connection
+//! from the tap is redirected to, 6.. one udp socket connected to each
+//! upstream's port 53 (none in fake mode, which asks nobody). log lines are written
 //! blocking, before what they say goes anywhere: a run that stops reading
 //! them stops its dns, never gets a lookup it didn't log
 
@@ -25,6 +27,44 @@ pub const GATEWAY_ARG: &str = "__gateway";
 const UDP: i32 = 3;
 /// the guest's tcp dns
 const TCP: i32 = 4;
+/// fake mode's caught connections
+const FAKE: i32 = 5;
+/// caught connections open at once: what the fd limit leaves
+const CAUGHT: usize = 32;
+/// linux's getsockopt for a redirected connection's destination
+const SO_ORIGINAL_DST: libc::c_int = 80;
+
+/// one connection fake mode caught
+struct Caught {
+    fd: i32,
+    s: crate::fakenet::Session,
+    out: Vec<u8>,
+    /// done once out is sent
+    closing: bool,
+}
+
+/// where a redirected connection was headed
+fn original_dst(fd: i32) -> Option<(Ipv4Addr, u16)> {
+    // SAFETY: a zeroed sockaddr_in is valid
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    // SAFETY: getsockopt into a live sockaddr_in of its size
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_IP,
+            SO_ORIGINAL_DST,
+            (&mut sa as *mut libc::sockaddr_in).cast(),
+            &mut len,
+        )
+    };
+    (r == 0).then(|| {
+        (
+            Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)),
+            u16::from_be(sa.sin_port),
+        )
+    })
+}
 /// the first upstream; the rest follow
 const UP0: i32 = 6;
 /// tcp streams from the guest at once, and how long one may idle
@@ -47,7 +87,16 @@ pub fn allow_list(pid: u32) -> Vec<libc::sock_filter> {
     #[cfg(target_arch = "x86_64")]
     let f = f.plain(&[libc::SYS_poll]);
     f.arg_in(libc::SYS_write, 0, &[1, 2])
-        .arg_in(libc::SYS_accept4, 0, &[TCP as u32])
+        .arg_in(libc::SYS_accept4, 0, &[TCP as u32, FAKE as u32])
+        // a caught connection's destination before the redirect:
+        // SO_ORIGINAL_DST, nothing else
+        .any_of(
+            libc::SYS_getsockopt,
+            &[&[
+                Cond::In(1, vec![libc::SOL_IP as u32]),
+                Cond::In(2, vec![SO_ORIGINAL_DST as u32]),
+            ]],
+        )
         .any_of(
             libc::SYS_sendto,
             &[&[Cond::In(0, vec![UDP as u32])], &[Cond::Null(4)]],
@@ -201,8 +250,10 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
         eprintln!("burner: {GATEWAY_ARG} is internal and never runs as root");
         return ExitCode::from(2);
     }
+    let fake = matches!(mode, "fake" | "fake=sni");
     let policy = match mode {
         "web" | "open" => Policy::Forward { upstreams },
+        _ if fake => Policy::Fake { gateway },
         _ => return ExitCode::from(2),
     };
     let ups: Vec<i32> = (0..upstreams.min(crate::resolver::UPSTREAMS) as i32)
@@ -210,6 +261,7 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
         .collect();
     if !sock_is(UDP, libc::SOCK_DGRAM)
         || !sock_is(TCP, libc::SOCK_STREAM)
+        || (fake && (!sock_is(FAKE, libc::SOCK_STREAM) || upstreams != 0))
         || !ups.iter().all(|&u| sock_is(u, libc::SOCK_DGRAM))
         || upstreams > crate::resolver::UPSTREAMS
     {
@@ -231,6 +283,7 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
     let mut r = Resolver::new(policy, gateway, u16::from_ne_bytes(seed), now);
     let mut buf = vec![0u8; 65536];
     let mut streams: Vec<Stream> = Vec::with_capacity(STREAMS);
+    let mut caught: Vec<Caught> = Vec::with_capacity(CAUGHT);
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(8 + STREAMS);
     let mut prog = allow_list(std::process::id());
     if crate::seccomp::install(&mut prog).is_err() {
@@ -258,6 +311,16 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
             }
             fds.push(p);
         }
+        if fake {
+            fds.push(ev(FAKE, false));
+        }
+        for c in &caught {
+            let mut p = ev(c.fd, !c.out.is_empty());
+            if c.closing {
+                p.events &= !libc::POLLIN;
+            }
+            fds.push(p);
+        }
         // SAFETY: poll over a live array of pollfds
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 250) };
         if n < 0 && errno() != libc::EINTR {
@@ -265,6 +328,8 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
         }
         let now = Instant::now();
         let ready = |i: usize| fds[i].revents != 0;
+        // streams accepted below have no poll entry until the next round
+        let polled = streams.len();
         let mut outs: Vec<Out> = Vec::new();
         // the guest over udp: from its own address only
         if ready(0) {
@@ -347,7 +412,7 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
         let base = 2 + ups.len();
         let mut gone: Vec<usize> = Vec::new();
         for (j, s) in streams.iter_mut().enumerate() {
-            let rev = fds[base + j].revents;
+            let rev = if j < polled { fds[base + j].revents } else { 0 };
             if rev & libc::POLLOUT != 0 && !s.out.is_empty() {
                 let n = send(s.fd, &s.out);
                 if n > 0 {
@@ -390,6 +455,103 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
             }
             if now.saturating_duration_since(s.last) >= STREAM_IDLE {
                 gone.push(j);
+            }
+        }
+        // fake mode: a new caught connection, what caught ones sent, what
+        // goes back, and the ones that are done
+        if fake {
+            let base = 2 + ups.len() + polled;
+            if fds[base].revents != 0 {
+                for _ in 0..16 {
+                    // SAFETY: a zeroed sockaddr_in is valid
+                    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                    let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                    // SAFETY: accept4 into a live address
+                    let fd = unsafe {
+                        libc::accept4(
+                            FAKE,
+                            (&mut sa as *mut libc::sockaddr_in).cast(),
+                            &mut len,
+                            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                        )
+                    };
+                    if fd < 0 {
+                        break;
+                    }
+                    let dst = original_dst(fd);
+                    let from_guest = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)) == guest;
+                    let Some((dst, port)) = dst.filter(|_| caught.len() < CAUGHT && from_guest)
+                    else {
+                        // SAFETY: closing the fd accept just gave us
+                        unsafe { libc::close(fd) };
+                        continue;
+                    };
+                    let (s, line) =
+                        crate::fakenet::Session::new(u16::from_be(sa.sin_port), dst, port, now);
+                    if !log(std::slice::from_ref(&line)) {
+                        return ExitCode::SUCCESS;
+                    }
+                    caught.push(Caught {
+                        fd,
+                        s,
+                        out: Vec::new(),
+                        closing: false,
+                    });
+                }
+            }
+            let known = fds.len() - base - 1;
+            for (j, c) in caught.iter_mut().enumerate() {
+                // one accepted just now has no poll entry yet
+                let rev = if j < known {
+                    fds[base + 1 + j].revents
+                } else {
+                    0
+                };
+                let mut step = c.s.tick(now);
+                if rev & libc::POLLOUT != 0 && !c.out.is_empty() {
+                    let n = send(c.fd, &c.out);
+                    if n > 0 {
+                        c.out.drain(..n as usize);
+                    } else if n < 0 && !matches!(errno(), libc::EAGAIN | libc::EINTR) {
+                        c.closing = true;
+                        c.out.clear();
+                    }
+                }
+                if !c.closing && rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                    match recv(c.fd, &mut buf, None) {
+                        Got::Bytes(len) => {
+                            let st = c.s.input(&buf[..len], now);
+                            step.out.extend(st.out);
+                            step.lines.extend(st.lines);
+                            step.close |= st.close;
+                        }
+                        Got::Again => {}
+                        Got::End => {
+                            let st = c.s.eof(now);
+                            step.out.extend(st.out);
+                            step.lines.extend(st.lines);
+                            step.close = true;
+                        }
+                    }
+                }
+                if !log(&step.lines) {
+                    return ExitCode::SUCCESS;
+                }
+                c.out.extend(step.out);
+                c.closing |= step.close;
+            }
+            let mut j = 0;
+            while j < caught.len() {
+                if caught[j].closing && caught[j].out.is_empty() {
+                    let c = caught.remove(j);
+                    if !log(std::slice::from_ref(&c.s.bytes_line())) {
+                        return ExitCode::SUCCESS;
+                    }
+                    // SAFETY: closing a caught connection's fd we own
+                    unsafe { libc::close(c.fd) };
+                } else {
+                    j += 1;
+                }
             }
         }
         let (o, lines) = r.tick(now);

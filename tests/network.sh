@@ -703,6 +703,74 @@ grep -qx 'rc=125' "$T/gwkill.txt" && grep -q "burner's dns stopped, VM stopped" 
   && [ -z "$(pgrep -f -- ' __gateway ')" ]
 check $? "a dead burner dns stops its VM (125)" "$(tr '\n' ' ' < "$T/gwkill.txt") left=$(pgrep -af -- ' __gateway ' | tr '\n' ' ')"
 
+# --net fake: burner answers every name with the VM's gateway and every tcp
+# connection itself, to any address and port, and logs what came: http
+# requests whole, the name a tls hello asked for. nothing leaves: a
+# witness counter after burner's forward chain sees no packet from the VM
+# subnet. ping and udp stay blocked, with rows
+nft_wit() { sudo nft -f - <<'NFT'
+table inet burner_fakewit {
+    chain fwd {
+        type filter hook forward priority 10; policy accept;
+        ip saddr 172.29.217.0/24 counter
+    }
+}
+NFT
+}
+sudo nft delete table inet burner_fakewit 2>/dev/null
+nft_wit
+lan=${gw:-192.168.1.1}
+sudo burner run --img "$IMG" --net fake --json-fd 3 -- "$PRE"'for t in "198.51.100.7 4444" "'"$lan"' 22" "1.1.1.1 443"; do set -- $t; timeout 6 tcp $1 $2 && echo "OPEN $1:$2" || echo "BLOCKED $1:$2"; done
+a=$(nslookup anything.example 2>/dev/null | sed -n "s/^Address[ 0-9]*: //p" | tail -n 1); echo "DNS $a"
+echo "GW $(sed -n s/^nameserver.//p /etc/resolv.conf | head -n 1)"
+echo "HTTP $(curl -s -m 8 -o /dev/null -w "%{http_code}" -d @/etc/os-release http://203.0.113.9:8080/collect)"
+curl -s -m 8 -o /dev/null https://github.com; echo "HTTPS $?"
+ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 && echo "PING open" || echo "PING blocked"
+printf x | udp 1.1.1.1 123; echo done' </dev/null > "$T/fake.txt" 2> "$T/fake.err" 3> "$T/fake.json"; frc=$?
+wit=$(sudo nft list table inet burner_fakewit 2>/dev/null | sed -n 's/.*counter packets \([0-9]*\).*/\1/p')
+sudo nft delete table inet burner_fakewit 2>/dev/null
+python3 -I - "$T/fake.json" "$T/fake.txt" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))["result"]
+n = r["network"]
+out = open(sys.argv[2]).read().split("\n")
+gw = [l.split()[1] for l in out if l.startswith("GW ")][0]
+ev = n["events"]
+fail = []
+for want in ["OPEN 198.51.100.7:4444", "OPEN 1.1.1.1:443", "DNS " + gw, "HTTP 200", "PING blocked"]:
+    if want not in out: fail.append(want)
+if not any(l.startswith("OPEN ") and l.endswith(":22") for l in out): fail.append("lan 22 caught")
+if [l for l in out if l.startswith("HTTPS ")] == ["HTTPS 0"]: fail.append("https should fail without the CA")
+http = [e for e in ev if e["kind"] == "http" and e["dst"] == "203.0.113.9" and e["port"] == 8080 and e["verdict"] == "faked"]
+if not http or http[0]["requests"][0]["method"] != "POST" or "ID=" not in http[0]["requests"][0]["body_start"]: fail.append("http row")
+tls = [e for e in ev if e["kind"] == "tls" and (e.get("tls") or {}).get("sni") == "github.com" and not e["tls"]["decrypted"]]
+if not tls: fail.append("tls row")
+if not any(e["kind"] == "conn" and e["dst"] == "198.51.100.7" and e["port"] == 4444 and e["verdict"] == "faked" for e in ev): fail.append("conn row")
+if not any(e["kind"] == "dns" and e["verdict"] == "faked" and e.get("name") == "anything.example" for e in ev): fail.append("dns row")
+if not any(e["verdict"] == "blocked" and e["proto"] == "icmp" for e in ev): fail.append("ping row")
+if not any(e["verdict"] == "blocked" and e["proto"] == "udp" and e["port"] == 123 for e in ev): fail.append("udp row")
+if any(e["verdict"] == "allowed" for e in ev): fail.append("an allowed row")
+if (n.get("fake") or {}).get("tls") != "sni" or (n.get("dns") or {}).get("source") != "fake": fail.append("fake/dns fields")
+if n["summary"].get("faked", 0) < 4: fail.append("faked count")
+print("; ".join(fail))
+sys.exit(1 if fail else 0)
+PY
+r=$?
+[ "$frc" = 0 ] && [ "$r" = 0 ] && [ "${wit:-x}" = 0 ] && grep -q '^burner: net fake: nothing left this machine' "$T/fake.err" \
+  && grep -q '^burner:   caught: ' "$T/fake.err"
+check $? "fake: every name and tcp connection answered by burner, http and tls logged, ping and udp blocked, nothing left (witness ${wit:-unread})" "rc=$frc witness=$wit $(tr '\n' ' ' < "$T/fake.txt" | head -c 300) $(grep '^burner: ' "$T/fake.err" | tr '\n' ' ' | head -c 300)"
+# fake=sni says so in the log
+sudo burner run --img "$IMG" --net fake=sni --json-fd 3 -- 'curl -s -m 8 -o /dev/null https://example.com; echo "HTTPS $?"' </dev/null > "$T/sni.txt" 2>/dev/null 3> "$T/sni.json"
+python3 -I - "$T/sni.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))["result"]
+n = r["network"]
+ok = r["vm"]["net"] == "fake=sni" and n["net"] == "fake=sni" and n["fake"]["tls"] == "sni" and any(
+    e["kind"] == "tls" and e["tls"]["sni"] == "example.com" for e in n["events"])
+sys.exit(0 if ok else 1)
+PY
+check $? "fake=sni: the tls row has the name, the run says fake=sni" "$(head -c 300 "$T/sni.json")"
+
 # ---- 0.4: the report's network part and the time at net.rate
 
 # ---- 0.4: debian-systemd

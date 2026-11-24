@@ -109,8 +109,9 @@ sudo closes fds above 2, so through sudo use `--json-fd 2`. the fd is checked be
 | `lost` | the gaps known of |
 | `not_itemized` | blocked attempts counted but not listed (past 100 a second, or past 10,000 rows) |
 | `invalid` | lines from the log's producer that weren't valid and were dropped |
-| `summary` | `allowed` connection attempts, `blocked` destinations, `blocked_attempts` in all, `dns` questions, `unknown` attempts with no verdict |
+| `summary` | `allowed` connection attempts, `blocked` destinations, `blocked_attempts` in all, `dns` questions, `unknown` attempts with no verdict, `faked` connections `--net fake` caught |
 | `events` | one row per destination and verdict, attempts folded together |
+| `fake` | `--net fake` only, else null: `tls` is `sni` (https shows the server name only) or `ca` (the run's own CA, the requests inside read), `ca_sha256` the CA's, null for `sni` |
 | `dns` | how the VM's dns went, null without a network and in logs from before 0.4: `via` is `burner` (the VM asks its gateway, burner asks again in its own words), `source` is `host` (this host's resolvers) or `resolvers` (`net.resolvers`), `upstreams` the resolvers burner asked |
 
 an event:
@@ -120,10 +121,10 @@ an event:
 | `t`, `last` | seconds since the run's network came up, first and last time seen, host clock |
 | `count` | attempts folded into the row |
 | `dir` | `out`. `in` is kept for inbound ports later |
-| `kind` | `conn` or `dns`. skip kinds you don't know, later ones (`http`, `tls`) will come |
+| `kind` | `conn`, `dns`, and with `--net fake` `http` and `tls`. skip kinds you don't know |
 | `proto` | `tcp`, `udp`, `icmp` or `other` |
 | `port` | null for icmp and protocols without ports |
-| `verdict` | `allowed`, `blocked`, or `unknown`: the filter decided but what it decided never reached the log (a lost message), and nothing else on the host says. then `detail` has the model's guess and the log isn't complete. treat a value you don't know as unknown |
+| `verdict` | `allowed`, `blocked`, `faked` (`--net fake`: burner answered it, nothing left the machine), or `unknown`: the filter decided but what it decided never reached the log (a lost message), and nothing else on the host says. then `detail` has the model's guess and the log isn't complete. treat a value you don't know as unknown |
 | `reason` | for blocked: `host`, `route`, `special`, `config`, `public_ip`, `vm_subnet`, `port`, `mail`, `not_resolver`, `rate`, `flows` (macOS: too many open), `proto`, `unknown` |
 | `detail` | which range, interface or rule, in burner's words |
 | `outcome` | allowed connections: `answered`, `refused`, `no_answer`, and on macOS `timeout` |
@@ -131,6 +132,9 @@ an event:
 | `bytes_up`, `bytes_down` | macOS fills them, null on linux |
 | `name`, `qtype`, `rcode`, `answers` | dns: the question and what came back, at most 16 answers |
 | `malformed` | dns: the message didn't parse, so there's no name |
+| `tls` | `--net fake`, else null: `sni` and `alpn` from the client's hello, `decrypted` whether burner read what came inside |
+| `requests` | `--net fake`: the http requests on the row, at most 16, each `method`, `path`, `headers` (pairs, names lowercase, at most 32), `body_bytes`, `body_start` (its first 512 bytes) and `cut` (something didn't fit). the guest's words, escaped like file names in the report |
+| `first_bytes` | `--net fake`: what a connection that was neither http nor tls sent first, escaped, at most 512 bytes; empty when it sent nothing |
 
 a dns row whose `dst` is the VM's gateway is one burner answered itself: on linux its gateway process writes those rows, on a mac macnet. on linux every other verdict is the kernel's and the reason is burner's explanation of it, from the same model `explain` uses. on macOS both are macnet's own. `name`, `names` and `answers` come from dns the guest asked, and a server the guest runs can answer anything: every byte outside letters, digits, `-` and `_` is escaped as `\DDD`, but they're still the guest's words. the address and the verdict are the facts.
 

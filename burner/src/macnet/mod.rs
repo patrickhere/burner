@@ -92,7 +92,7 @@ fn start(a: MacnetArgs) -> io::Result<()> {
     // 256 open files by default: fewer than the flows and dns sockets allowed
     nofile(1024);
     let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidInput, what.to_string());
-    let mode = Mode::parse(&a.mode).ok_or_else(|| bad("--mode must be web or open"))?;
+    let mode = Mode::parse(&a.mode).ok_or_else(|| bad("--mode must be web, open or fake"))?;
     let mut block = Vec::new();
     for b in &a.block {
         block.push(policy::parse_cidr(b).ok_or_else(|| bad("bad --block"))?);
@@ -104,7 +104,16 @@ fn start(a: MacnetArgs) -> io::Result<()> {
         ));
     }
     let pol = Policy::new(mode, a.resolver, &block, a.public_ip, (ip, prefix));
-    sandbox::enter()?;
+    // fake mode opens nothing on the host at all, so its sandbox allows
+    // nothing past the fds it has: no network either
+    if mode == Mode::Fake {
+        if !a.upstream.is_empty() {
+            return Err(bad("fake mode asks no --upstream"));
+        }
+        sandbox::apply(sandbox::NOTHING)?;
+    } else {
+        sandbox::enter()?;
+    }
     if a.upstream.len() > crate::resolver::UPSTREAMS {
         return Err(bad("at most 3 --upstream"));
     }
@@ -174,8 +183,10 @@ pub fn spawn(
     for r in &cfg.net.resolvers {
         cmd.args(["--resolver", &r.to_string()]);
     }
-    for u in upstreams(cfg)? {
-        cmd.args(["--upstream", &u.to_string()]);
+    if !mode.fake() {
+        for u in upstreams(cfg)? {
+            cmd.args(["--upstream", &u.to_string()]);
+        }
     }
     if let Some(e) = ev {
         cmd.args(["--events", &e.to_string()]);
