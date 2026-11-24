@@ -21,6 +21,9 @@ pub mod explain;
 #[cfg(any(test, fuzzing))]
 pub mod fuzzcheck;
 #[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub mod gateway;
+#[doc(hidden)]
 pub mod guesttext;
 #[doc(hidden)]
 pub mod json;

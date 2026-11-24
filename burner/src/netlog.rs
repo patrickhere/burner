@@ -125,6 +125,21 @@ pub struct NetLog {
     pub invalid: u64,
     pub summary: Summary,
     pub events: Vec<Event>,
+    /// how the VM's dns went: through burner, asking which resolvers. null
+    /// without a network, and in a log from before 0.4
+    #[serde(default)]
+    pub dns: Option<DnsUse>,
+}
+
+/// a run's dns: `via` burner (the VM asked its gateway, burner asked again
+/// in its own words), `source` host (this host's resolvers) or resolvers
+/// (net.resolvers), and the `upstreams` burner asked
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsUse {
+    pub via: String,
+    pub source: String,
+    pub upstreams: Vec<String>,
 }
 
 /// a dns message as a producer reports it
@@ -836,6 +851,11 @@ impl Collector {
         let port = has_ports(proto).then_some(dport);
         let e = self.model.expect(dst, proto, dport);
         let (reason, detail) = match (e.reason, t.hook) {
+            // the gateway's own dns, which burner serves: what the filter
+            // dropped there went over its rate limit
+            (None, 1) if Some(dst) == self.model.gateway && dport == 53 => {
+                (Reason::Rate, Some("past burner's dns rate limit".into()))
+            }
             (Some(r), _) => (r, e.detail),
             // into the host itself (input), whatever the address says
             (None, 1) => (Reason::Host, Some("this host".into())),
@@ -848,7 +868,8 @@ impl Collector {
                 (r, Some(d.into()))
             }
         };
-        let (reason, detail) = if t.hook == 1 && reason != Reason::Host {
+        let gw_rate = reason == Reason::Rate && Some(dst) == self.model.gateway;
+        let (reason, detail) = if t.hook == 1 && reason != Reason::Host && !gw_rate {
             (Reason::Host, Some(format!("this host, {dst}")))
         } else {
             (reason, detail)
@@ -951,6 +972,7 @@ impl Collector {
             invalid: self.invalid,
             summary: self.summary,
             events: self.rows,
+            dns: None,
         };
         cut_to(&mut log, FILE_CAP);
         log
@@ -1076,6 +1098,7 @@ impl NetLog {
             invalid: 0,
             summary: Summary::default(),
             events: Vec::new(),
+            dns: None,
         };
         let (top, sum, ev) = (
             keys_of(&sample),
@@ -1399,6 +1422,66 @@ mod tests {
     use crate::netmodel::Platform;
 
     const GUEST: Ipv4Addr = Ipv4Addr::new(172, 29, 217, 2);
+
+    #[test]
+    fn burners_dns_rows() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        let mut c = Collector::new(model(Mode::Web).with_gateway(gw), GUEST, t0);
+        // what the gateway process writes: the query, then its answer
+        let q = dns::tests::query(0x21, "github.com", 1);
+        let r = dns::tests::response(0x21, "github.com", &[[140, 82, 112, 3]]);
+        c.line(
+            Line::Dns {
+                dst: gw,
+                sport: 4000,
+                verdict: Verdict::Allowed,
+                reason: None,
+                dns: DnsInfo::query(&q, 0),
+            },
+            t0,
+        );
+        c.line(
+            Line::Answer {
+                dst: gw,
+                sport: 4000,
+                dns: DnsInfo::response(&r),
+            },
+            t0,
+        );
+        // past the gateway's dns meter the filter dropped one: rate, not host
+        let mut over = pkt("t", 17, "172.29.217.2", "172.29.217.1", 4001, 53, 0);
+        if let Line::Pkt { hook, .. } = &mut over {
+            *hook = 1;
+        }
+        c.line(with_dns(over, DnsInfo::query(&q, 0)), t0);
+        // and ssh to the gateway is the host as ever
+        let mut ssh = pkt("t", 6, "172.29.217.2", "172.29.217.1", 4002, 22, 2);
+        if let Line::Pkt { hook, .. } = &mut ssh {
+            *hook = 1;
+        }
+        c.line(ssh, t0);
+        let log = finish(c, t0);
+        let dns_rows: Vec<&Event> = log.events.iter().filter(|e| e.kind == Kind::Dns).collect();
+        let ok = dns_rows
+            .iter()
+            .find(|e| e.verdict == Verdict::Allowed)
+            .unwrap();
+        assert_eq!((ok.dst, ok.name.as_deref()), (gw, Some("github.com")));
+        assert_eq!(ok.answers, ["cdn.github.com", "140.82.112.3"]);
+        let rated = dns_rows
+            .iter()
+            .find(|e| e.verdict == Verdict::Blocked)
+            .unwrap();
+        assert_eq!(rated.reason, Some(Reason::Rate));
+        let host = log
+            .events
+            .iter()
+            .find(|e| e.kind == Kind::Conn && e.port == Some(22))
+            .unwrap();
+        assert_eq!(host.reason, Some(Reason::Host));
+        assert!(log.complete);
+    }
 
     #[test]
     fn words_stay_on_one_line() {

@@ -50,10 +50,11 @@ fn guest_words(p: &Plan) -> String {
     format!(" burner.proto={}", p.proto)
 }
 
-/// the resolvers guest init writes into the VM's resolv.conf
-fn dns_word(cfg: &Config) -> String {
-    let dns: Vec<String> = cfg.net.resolvers.iter().map(|r| r.to_string()).collect();
-    format!(" burner.dns={}", dns.join(","))
+/// what guest init writes into the VM's resolv.conf: the VM's own gateway,
+/// where burner answers its dns (the gateway process on linux, macnet on a
+/// mac). every image since 0.3 takes it as it is
+fn dns_word(gateway: std::net::Ipv4Addr) -> String {
+    format!(" burner.dns={gateway}")
 }
 
 /// how long the guest lets the job run: a little under the VM's limit, so a job
@@ -964,6 +965,8 @@ fn launch(
         let s = net::tap_up(cfg, i, p.net, uid)?;
         // and its watch, from a starting point before the VM can send
         super::netwire::watch_linux(&s.tap)?;
+        // burner's dns at the VM's gateway, also before the VM can ask
+        super::netwire::start_gateway(cfg, id, &s, p.net, uid)?;
         let rate = json!({"bandwidth": {"size": cfg.net.rate, "refill_time": 1000}});
         ifaces.push(json!({"iface_id": "eth0", "host_dev_name": s.tap, "guest_mac": format!("06:00:ac:1d:{:02x}:{:02x}", i >> 8, i & 0xff),
                            "rx_rate_limiter": rate, "tx_rate_limiter": rate}));
@@ -971,7 +974,7 @@ fn launch(
             " ip={}::{}:255.255.255.252:burner:eth0:off{}",
             s.guest,
             s.host,
-            dns_word(cfg)
+            dns_word(s.host)
         );
     }
     if p.shell {
@@ -1156,7 +1159,7 @@ fn launch(
                 " ip={}::{}:255.255.255.252:burner:eth0:off{}",
                 s.guest,
                 s.host,
-                dns_word(cfg)
+                dns_word(s.host)
             );
             let (vm_end, net_end) = crate::macnet::pair().context("the VM's network socket")?;
             // the connection log: macnet writes its decisions, a thread here reads them

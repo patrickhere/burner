@@ -143,6 +143,7 @@ fn log_json(k: &Kept, net: Option<NetLog>) -> Value {
         invalid: 0,
         summary: Summary::default(),
         events: Vec::new(),
+        dns: None,
     });
     let mut v = serde_json::to_value(&log).unwrap_or(Value::Null);
     if v.is_object() {

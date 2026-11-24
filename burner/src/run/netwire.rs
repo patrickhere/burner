@@ -29,6 +29,9 @@ const READY_WAIT: Duration = Duration::from_secs(10);
 pub const READER_DIED: &str =
     "the network log reader stopped, VM stopped so nothing goes unrecorded";
 
+/// what the run says when burner's dns went away under a running VM
+pub const GATEWAY_DIED: &str = "burner's dns stopped, VM stopped so nothing goes unrecorded";
+
 /// and when it was there but stopped passing messages on
 #[cfg(target_os = "linux")]
 const READER_STALLED: &str =
@@ -76,6 +79,13 @@ struct Live {
     thread: Option<JoinHandle<()>>,
     /// linux: the stall watchdog
     watch: Option<JoinHandle<()>>,
+    /// linux: burner's dns for the VM, its log lines' thread, and whether it
+    /// went away under a running VM
+    gw: Option<Child>,
+    gw_thread: Option<JoinHandle<()>>,
+    gw_died: Arc<AtomicBool>,
+    /// how the VM's dns goes, for the log
+    dns_use: Option<crate::netlog::DnsUse>,
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
@@ -511,6 +521,265 @@ pub(super) fn watch_linux(tap: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// linux, as root, with the slot's tap up and its watch on, before the VM
+/// starts: burner's dns for the VM. root makes its sockets (bound to the
+/// slot's gateway address and the tap, and one connected to each upstream)
+/// and starts `burner __gateway` on them under the VM's gateway uid, its
+/// lines folded into the same log as the reader's. one that never says it's
+/// ready ends the run here; one that dies later stops the VM
+#[cfg(target_os = "linux")]
+pub(super) fn start_gateway(
+    cfg: &Config,
+    id: &str,
+    s: &crate::net::Slot,
+    mode: Mode,
+    vm_uid: u32,
+) -> anyhow::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    use anyhow::Context;
+
+    let no_dns = |why: String| {
+        super::exit(
+            crate::exit::EXIT_SANDBOX,
+            crate::json::Kind::Net,
+            format!("burner's dns didn't start, no network without it ({why})"),
+        )
+    };
+    let ups = crate::net::dns_upstreams(cfg).map_err(|e| {
+        super::exit(
+            crate::exit::EXIT_SANDBOX,
+            crate::json::Kind::Net,
+            format!("{e:#}"),
+        )
+    })?;
+    let gu = cfg
+        .helper_uid(vm_uid, crate::config::Helper::Gateway)
+        .context("the VM's uid is outside jail.uid_base's range")?;
+    let socks = gateway_sockets(s, &ups).map_err(|e| no_dns(e.to_string()))?;
+    // staged above 10 so moving them to 3, 4 and 6.. can't clobber each other
+    let staged: Vec<std::os::fd::OwnedFd> = socks
+        .iter()
+        .map(|f| crate::sys::dup_above(f.as_raw_fd(), 10))
+        .collect::<std::io::Result<_>>()
+        .map_err(|e| no_dns(e.to_string()))?;
+    let raw: Vec<i32> = staged.iter().map(|f| f.as_raw_fd()).collect();
+    let parent = std::process::id() as libc::pid_t;
+    let mut cmd = Command::new(crate::sys::self_exe());
+    cmd.arg(crate::gateway::GATEWAY_ARG)
+        .arg(s.guest.to_string())
+        .arg(s.host.to_string())
+        .arg(ups.len().to_string())
+        .arg(mode.name())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_clear()
+        .current_dir("/")
+        .uid(gu)
+        .gid(gu);
+    // SAFETY: dup2, setrlimit, prctl and getppid only, all async-signal-safe
+    unsafe {
+        cmd.pre_exec(move || {
+            // udp 53, the tcp listener, then the upstreams from 6
+            for (k, &fd) in raw.iter().enumerate() {
+                let to = match k {
+                    0 => 3,
+                    1 => 4,
+                    k => 4 + k as i32,
+                };
+                crate::sys::dup_to(fd, to)?;
+            }
+            crate::sys::limit_child(&[
+                (libc::RLIMIT_AS, 256 << 20),
+                (libc::RLIMIT_NOFILE, 64),
+                (libc::RLIMIT_NPROC, 0),
+                (libc::RLIMIT_CORE, 0),
+                (libc::RLIMIT_FSIZE, 0),
+            ])?;
+            // never outlives the run, even one killed with SIGKILL
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 || libc::getppid() != parent
+            {
+                return Err(std::io::Error::other("parent gone"));
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| no_dns(e.to_string()))?;
+    drop((socks, staged));
+    let out = child.stdout.take().context("the gateway's pipe")?;
+    let Some((coll, last, stopping)) = live(|l| {
+        l.as_ref()
+            .map(|l| (l.coll.clone(), l.last.clone(), l.stopping.clone()))
+    }) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!("the network log isn't running");
+    };
+    let died = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let (died, ready, stopping, id) = (
+            died.clone(),
+            ready.clone(),
+            stopping.clone(),
+            id.to_string(),
+        );
+        let said = Arc::new(AtomicU64::new(0));
+        std::thread::spawn(move || {
+            pump(out, coll, said, last, ready, || {
+                if !stopping.load(Ordering::SeqCst) {
+                    died.store(true, Ordering::SeqCst);
+                    crate::cgroup::kill(&id);
+                    super::admin::log_line(&format!("{id}: {GATEWAY_DIED}"));
+                }
+            })
+        })
+    };
+    let until = Instant::now() + READY_WAIT;
+    while !ready.load(Ordering::SeqCst) && !died.load(Ordering::SeqCst) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ok = ready.load(Ordering::SeqCst) && !died.load(Ordering::SeqCst);
+    live(|l| {
+        if let Some(l) = l.as_mut() {
+            l.gw = Some(child);
+            l.gw_thread = Some(thread);
+            l.gw_died = died;
+            l.dns_use = Some(crate::netlog::DnsUse {
+                via: "burner".into(),
+                source: crate::net::dns_source(cfg).into(),
+                upstreams: ups.iter().map(|u| u.to_string()).collect(),
+            });
+        }
+    });
+    if !ok {
+        return Err(no_dns("it never said it was ready".into()));
+    }
+    Ok(())
+}
+
+/// the gateway's sockets: udp and a tcp listener on the slot's gateway
+/// address port 53, each bound to the slot's tap so nothing that didn't come
+/// in on it reaches them, then a udp socket connected to each upstream's 53
+#[cfg(target_os = "linux")]
+fn gateway_sockets(
+    s: &crate::net::Slot,
+    ups: &[std::net::IpAddr],
+) -> std::io::Result<Vec<std::os::fd::OwnedFd>> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let sock = |family: i32, ty: i32| -> std::io::Result<OwnedFd> {
+        // SAFETY: socket returns a fresh fd we then own
+        let fd = unsafe { libc::socket(family, ty | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: fd is ours alone
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    let check = |r: libc::c_int, what: &str| -> std::io::Result<()> {
+        if r != 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(std::io::Error::new(e.kind(), format!("{what}: {e}")));
+        }
+        Ok(())
+    };
+    let gw = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: 53u16.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(s.host.octets()),
+        },
+        sin_zero: [0; 8],
+    };
+    let mut v = Vec::new();
+    for ty in [libc::SOCK_DGRAM, libc::SOCK_STREAM] {
+        let f = sock(libc::AF_INET, ty)?;
+        let one: libc::c_int = 1;
+        // SAFETY: setsockopt and bind with live locals of the right sizes
+        unsafe {
+            check(
+                libc::setsockopt(
+                    f.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_BINDTODEVICE,
+                    s.tap.as_ptr().cast(),
+                    s.tap.len() as u32,
+                ),
+                "binding to the tap",
+            )?;
+            check(
+                libc::setsockopt(
+                    f.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    (&one as *const libc::c_int).cast(),
+                    size_of::<libc::c_int>() as u32,
+                ),
+                "SO_REUSEADDR",
+            )?;
+            check(
+                libc::bind(
+                    f.as_raw_fd(),
+                    (&gw as *const libc::sockaddr_in).cast(),
+                    size_of::<libc::sockaddr_in>() as u32,
+                ),
+                "binding the gateway's port 53",
+            )?;
+            if ty == libc::SOCK_STREAM {
+                check(libc::listen(f.as_raw_fd(), 16), "listening")?;
+            }
+        }
+        v.push(f);
+    }
+    for ip in ups {
+        let r = match ip {
+            std::net::IpAddr::V4(a) => {
+                let f = sock(libc::AF_INET, libc::SOCK_DGRAM)?;
+                let sa = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: 53u16.to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(a.octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                // SAFETY: connect with a live address of its size
+                let r = unsafe {
+                    libc::connect(
+                        f.as_raw_fd(),
+                        (&sa as *const libc::sockaddr_in).cast(),
+                        size_of::<libc::sockaddr_in>() as u32,
+                    )
+                };
+                (r, f)
+            }
+            std::net::IpAddr::V6(a) => {
+                let f = sock(libc::AF_INET6, libc::SOCK_DGRAM)?;
+                // SAFETY: a zeroed sockaddr_in6 is valid, then filled in
+                let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+                sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                sa.sin6_port = 53u16.to_be();
+                sa.sin6_addr.s6_addr = a.octets();
+                // SAFETY: connect with a live address of its size
+                let r = unsafe {
+                    libc::connect(
+                        f.as_raw_fd(),
+                        (&sa as *const libc::sockaddr_in6).cast(),
+                        size_of::<libc::sockaddr_in6>() as u32,
+                    )
+                };
+                (r, f)
+            }
+        };
+        check(r.0, &format!("connecting to {ip}:53"))?;
+        v.push(r.1);
+    }
+    Ok(v)
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -539,7 +808,8 @@ pub(super) fn start_linux(
         mode,
         Platform::Linux,
         crate::net::blocked_sources(cfg).context("the network log's view of this host")?,
-    );
+    )
+    .with_gateway(s.host);
     let ru = cfg
         .helper_uid(vm_uid, crate::config::Helper::Reader)
         .context("the VM's uid is outside jail.uid_base's range")?;
@@ -636,6 +906,10 @@ pub(super) fn start_linux(
             child: Some(child),
             thread: Some(thread),
             watch: None,
+            gw: None,
+            gw_thread: None,
+            gw_died: Arc::new(AtomicBool::new(false)),
+            dns_use: None,
         })
     });
     Ok(())
@@ -652,7 +926,16 @@ pub(super) fn start_mac(
     events: std::os::fd::OwnedFd,
     blocked: Vec<crate::net::Blocked>,
 ) {
-    let model = Model::new(cfg, mode, Platform::Mac, blocked);
+    // the slot's gateway is the address just below the guest's
+    let gateway = Ipv4Addr::from(u32::from(guest).wrapping_sub(1));
+    let model = Model::new(cfg, mode, Platform::Mac, blocked).with_gateway(gateway);
+    let dns_use = crate::macnet::upstreams(cfg)
+        .ok()
+        .map(|u| crate::netlog::DnsUse {
+            via: "burner".into(),
+            source: crate::net::dns_source(cfg).into(),
+            upstreams: u.iter().map(|u| u.to_string()).collect(),
+        });
     let coll = Arc::new(Mutex::new(Some(Collector::new(
         model,
         guest,
@@ -681,6 +964,10 @@ pub(super) fn start_mac(
             child: None,
             thread: Some(thread),
             watch: None,
+            gw: None,
+            gw_thread: None,
+            gw_died: Arc::new(AtomicBool::new(false)),
+            dns_use,
         })
     });
 }
@@ -721,7 +1008,8 @@ pub(super) fn stop() {
         std::thread::sleep(Duration::from_millis(10));
     }
     live(|l| {
-        if let Some(c) = l.as_mut().and_then(|l| l.child.as_mut()) {
+        let Some(l) = l.as_mut() else { return };
+        for c in [l.child.as_mut(), l.gw.as_mut()].into_iter().flatten() {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -749,6 +1037,8 @@ pub(super) fn died() -> Option<&'static str> {
         let l = l.as_ref()?;
         if l.died.load(Ordering::SeqCst) {
             Some(READER_DIED)
+        } else if l.gw_died.load(Ordering::SeqCst) {
+            Some(GATEWAY_DIED)
         } else {
             *l.stalled.lock().unwrap_or_else(|e| e.into_inner())
         }
@@ -790,7 +1080,10 @@ fn counts(cfg: &Config, id: &str) -> Option<crate::netlog::NetCounts> {
 pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
     stop();
     let mut l = live(|l| l.take())?;
-    for t in [l.thread.take(), l.watch.take()].into_iter().flatten() {
+    for t in [l.thread.take(), l.watch.take(), l.gw_thread.take()]
+        .into_iter()
+        .flatten()
+    {
         let _ = t.join();
     }
     let c = l.coll.lock().unwrap_or_else(|e| e.into_inner()).take()?;
@@ -803,7 +1096,7 @@ pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
         Platform::Linux => "linux",
         Platform::Mac => "macos",
     };
-    Some(c.finish(
+    let mut log = c.finish(
         &l.id,
         l.mode.name(),
         platform,
@@ -811,7 +1104,9 @@ pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
         l.started_unix,
         Instant::now(),
         check,
-    ))
+    );
+    log.dns = l.dns_use.take();
+    Some(log)
 }
 
 #[cfg(test)]

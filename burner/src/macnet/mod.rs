@@ -38,6 +38,11 @@ pub struct MacnetArgs {
     /// a dns server the guest may use (udp and tcp 53), repeatable
     #[arg(long)]
     resolver: Vec<Ipv4Addr>,
+    /// a resolver burner's own dns asks for the guest's questions to the
+    /// gateway, repeatable, at most 3. reached the way the mac's own
+    /// lookups go, never as a guest destination
+    #[arg(long)]
+    upstream: Vec<Ipv4Addr>,
     /// an extra range the guest must never reach, repeatable
     #[arg(long)]
     block: Vec<String>,
@@ -64,6 +69,7 @@ pub struct MacnetArgs {
 
 pub struct Link {
     pub fd: i32,
+    pub upstreams: Vec<Ipv4Addr>,
     pub guest: Ipv4Addr,
     pub prefix: u8,
     pub gateway: Ipv4Addr,
@@ -99,8 +105,12 @@ fn start(a: MacnetArgs) -> io::Result<()> {
     }
     let pol = Policy::new(mode, a.resolver, &block, a.public_ip, (ip, prefix));
     sandbox::enter()?;
+    if a.upstream.len() > crate::resolver::UPSTREAMS {
+        return Err(bad("at most 3 --upstream"));
+    }
     let args = Link {
         fd: a.fd,
+        upstreams: a.upstream,
         guest: ip,
         prefix,
         gateway: a.gateway,
@@ -164,6 +174,9 @@ pub fn spawn(
     for r in &cfg.net.resolvers {
         cmd.args(["--resolver", &r.to_string()]);
     }
+    for u in upstreams(cfg)? {
+        cmd.args(["--upstream", &u.to_string()]);
+    }
     if let Some(e) = ev {
         cmd.args(["--events", &e.to_string()]);
     }
@@ -203,6 +216,26 @@ pub fn spawn(
     // macnet holds the write end now: the reader sees it close when macnet goes
     drop(events);
     Ok(Proc(child))
+}
+
+/// the resolvers macnet's own dns asks: net.dns's, ipv4 only, since the
+/// guest's network has no ipv6 and macnet binds them to an interface the
+/// ipv4 way
+pub fn upstreams(cfg: &Config) -> io::Result<Vec<Ipv4Addr>> {
+    let all = crate::net::dns_upstreams(cfg).map_err(|e| io::Error::other(format!("{e:#}")))?;
+    let v4: Vec<Ipv4Addr> = all
+        .iter()
+        .filter_map(|a| match a {
+            std::net::IpAddr::V4(a) => Some(*a),
+            std::net::IpAddr::V6(_) => None,
+        })
+        .collect();
+    if v4.is_empty() {
+        return Err(io::Error::other(
+            "this mac's resolvers are all ipv6, which burner's dns doesn't ask yet. set net.dns = \"resolvers\" in the config",
+        ));
+    }
+    Ok(v4)
 }
 
 /// for doctor: start macnet the way burner run does, on a socket whose other

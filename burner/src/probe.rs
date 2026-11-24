@@ -1434,6 +1434,7 @@ mod tests {
                     Verdict::Blocked,
                 ),
             ],
+            dns: None,
         };
         let get = |n: &str| ts.iter().find(|t| t.name == n).unwrap();
         assert_eq!(host_saw(get("gateway-80"), &log, &m), "blocked");
@@ -1533,6 +1534,7 @@ mod tests {
                 Some(80),
                 Verdict::Unknown,
             )],
+            dns: None,
         };
         assert_eq!(host_saw(get("gateway-80"), &log, &m), "inconclusive");
         assert_eq!(host_saw(get("gateway-443"), &log, &m), "inconclusive");

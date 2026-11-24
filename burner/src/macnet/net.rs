@@ -410,6 +410,10 @@ struct Gw<'a> {
     conns: HashMap<Key, Conn>,
     pending: HashMap<Key, Pending>,
     dns: Vec<Dns>,
+    /// burner's own dns, for what the guest asks its gateway
+    res: crate::resolver::Resolver,
+    /// a socket per upstream, made when it's first asked
+    ups: Vec<Option<(UdpSocket, u16)>>,
     // the linux table's meters: new connections at 20 a second, burst 40 in
     // web mode and 50, burst 100 in open mode, and 20 dns packets a second, burst 50
     new_conns: Bucket,
@@ -493,6 +497,15 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
         conns: HashMap::new(),
         pending: HashMap::new(),
         dns: Vec::new(),
+        res: crate::resolver::Resolver::new(
+            crate::resolver::Policy::Forward {
+                upstreams: args.upstreams.len(),
+            },
+            args.gateway,
+            seed() as u16,
+            StdInstant::now(),
+        ),
+        ups: args.upstreams.iter().map(|_| None).collect(),
         new_conns,
         dns_rate: Bucket::new(20.0, 50.0),
         arp_rate: Bucket::new(20.0, 50.0),
@@ -551,6 +564,7 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
         gw.pump();
         gw.dns_out();
         gw.dns_in();
+        gw.res_in();
         gw.poll();
         gw.reap();
         gw.events.flush();
@@ -626,6 +640,10 @@ impl Gw<'_> {
             fds.push(pfd(d.host.as_raw_fd(), libc::POLLIN));
             who.push(Who::Dns);
         }
+        for (u, _) in self.ups.iter().flatten() {
+            fds.push(pfd(u.as_raw_fd(), libc::POLLIN));
+            who.push(Who::Dns);
+        }
         (fds, who)
     }
 
@@ -639,6 +657,10 @@ impl Gw<'_> {
             .poll_delay(Instant::now(), &self.sockets)
             .map_or(1000, |d| d.total_millis())
             .min(1000);
+        // burner's dns moves on to the next upstream on time
+        if self.res.in_flight() > 0 {
+            ms = ms.min(250);
+        }
         if self.tx_blocked {
             ms = ms.min(1);
         }
@@ -934,6 +956,20 @@ impl Gw<'_> {
                 continue;
             };
             let gport = meta.endpoint.port;
+            // the guest's own gateway: burner answers, asking upstream in
+            // its own words
+            if dst == self.args.gateway {
+                let from = crate::resolver::From {
+                    port: gport,
+                    tcp: false,
+                };
+                let (outs, lines) = self.res.guest_query(from, &data, StdInstant::now());
+                for l in &lines {
+                    self.events.send(l);
+                }
+                self.res_out(outs);
+                continue;
+            }
             let ev = |verdict, reason| Line::Dns {
                 dst,
                 sport: gport,
@@ -1001,6 +1037,79 @@ impl Gw<'_> {
             let _ = d.host.send(&data);
             self.log(format_args!("dns {dst} query"));
         }
+    }
+
+    /// what burner's dns has to send: answers to the guest from the
+    /// gateway, queries to an upstream on a socket made the first time it's
+    /// asked, bound to the interface the mac's own route to it uses
+    fn res_out(&mut self, outs: Vec<crate::resolver::Out>) {
+        use crate::resolver::Out;
+        for o in outs {
+            match o {
+                Out::Guest { to, bytes } => {
+                    let s = self.sockets.get_mut::<udp::Socket>(self.udp53);
+                    let mut meta = udp::UdpMetadata::from(IpEndpoint::new(
+                        IpAddress::Ipv4(self.args.guest),
+                        to.port,
+                    ));
+                    meta.local_address = Some(IpAddress::Ipv4(self.args.gateway));
+                    let _ = s.send_slice(&bytes, meta);
+                }
+                Out::Upstream { upstream, bytes } => {
+                    let Some(&addr) = self.args.upstreams.get(upstream) else {
+                        continue;
+                    };
+                    let index = match super::route::lookup(addr, false) {
+                        Ok(r) if r.index != 0 => r.index,
+                        _ => {
+                            self.log(format_args!("dns upstream {addr}: no route"));
+                            continue;
+                        }
+                    };
+                    // the route moved: a new socket the new way
+                    if self.ups[upstream]
+                        .as_ref()
+                        .is_some_and(|(_, i)| *i != index)
+                    {
+                        self.ups[upstream] = None;
+                    }
+                    if self.ups[upstream].is_none() {
+                        match dns_socket(addr, index) {
+                            Ok(u) => self.ups[upstream] = Some((u, index)),
+                            Err(e) => {
+                                self.log(format_args!("dns upstream {addr} failed: {e}"));
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some((u, _)) = &self.ups[upstream] {
+                        let _ = u.send(&bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    /// upstreams' answers to burner's dns, and its time limits
+    fn res_in(&mut self) {
+        let mut buf = [0u8; 4096];
+        let now = StdInstant::now();
+        let mut outs = Vec::new();
+        for k in 0..self.ups.len() {
+            while let Some((u, _)) = &self.ups[k] {
+                let Ok(n) = u.recv(&mut buf) else { break };
+                if let Some((o, line)) = self.res.upstream_answer(k, &buf[..n], now) {
+                    self.events.send(&line);
+                    outs.push(o);
+                }
+            }
+        }
+        let (o, lines) = self.res.tick(now);
+        for l in &lines {
+            self.events.send(l);
+        }
+        outs.extend(o);
+        self.res_out(outs);
     }
 
     /// resolver answers back to the guest, from the resolver's address

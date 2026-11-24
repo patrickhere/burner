@@ -260,6 +260,11 @@ impl Resolver {
         (out, lines)
     }
 
+    /// whether a query from there is still waiting for its answer
+    pub fn waiting(&self, from: From) -> bool {
+        self.pending.values().any(|p| p.from == from)
+    }
+
     /// a guest's tcp stream closed: what it still waits for is dropped
     pub fn closed(&mut self, from: From) {
         self.pending.retain(|_, p| p.from != from);

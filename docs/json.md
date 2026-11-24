@@ -89,7 +89,7 @@ sudo closes fds above 2, so through sudo use `--json-fd 2`. the fd is checked be
  "complete":true,"lost":0,"not_itemized":0,"invalid":0,
  "summary":{"allowed":2,"blocked":5,"blocked_attempts":10,"dns":8},
  "events":[
-  {"t":1.506,"last":1.539,"count":2,"dir":"out","kind":"dns","proto":"udp","dst":"9.9.9.9","port":53,"verdict":"allowed",
+  {"t":1.506,"last":1.539,"count":2,"dir":"out","kind":"dns","proto":"udp","dst":"172.29.217.1","port":53,"verdict":"allowed",
    "reason":null,"detail":null,"outcome":null,"names":[],"bytes_up":null,"bytes_down":null,
    "name":"github.com","qtype":"A","rcode":"NOERROR","answers":["140.82.114.3"],"malformed":false},
   {"t":1.539,"last":1.539,"count":1,"dir":"out","kind":"conn","proto":"tcp","dst":"140.82.114.3","port":443,"verdict":"allowed",
@@ -97,7 +97,8 @@ sudo closes fds above 2, so through sudo use `--json-fd 2`. the fd is checked be
    "name":null,"qtype":null,"rcode":null,"answers":[],"malformed":false},
   {"t":3.843,"last":4.859,"count":2,"dir":"out","kind":"conn","proto":"tcp","dst":"169.254.169.254","port":80,"verdict":"blocked",
    "reason":"special","detail":"cloud metadata and link-local (169.254.0.0/16)","outcome":null,"names":[],"bytes_up":null,"bytes_down":null,
-   "name":null,"qtype":null,"rcode":null,"answers":[],"malformed":false}]}
+   "name":null,"qtype":null,"rcode":null,"answers":[],"malformed":false}],
+ "dns":{"via":"burner","source":"host","upstreams":["192.168.1.2"]}}
 ```
 
 | field | what |
@@ -110,6 +111,7 @@ sudo closes fds above 2, so through sudo use `--json-fd 2`. the fd is checked be
 | `invalid` | lines from the log's producer that weren't valid and were dropped |
 | `summary` | `allowed` connection attempts, `blocked` destinations, `blocked_attempts` in all, `dns` questions, `unknown` attempts with no verdict |
 | `events` | one row per destination and verdict, attempts folded together |
+| `dns` | how the VM's dns went, null without a network and in logs from before 0.4: `via` is `burner` (the VM asks its gateway, burner asks again in its own words), `source` is `host` (this host's resolvers) or `resolvers` (`net.resolvers`), `upstreams` the resolvers burner asked |
 
 an event:
 
@@ -130,7 +132,7 @@ an event:
 | `name`, `qtype`, `rcode`, `answers` | dns: the question and what came back, at most 16 answers |
 | `malformed` | dns: the message didn't parse, so there's no name |
 
-on linux the verdict is the kernel's and the reason is burner's explanation of it, from the same model `explain` uses. on macOS both are macnet's own. `name`, `names` and `answers` come from dns the guest asked, and a server the guest runs can answer anything: every byte outside letters, digits, `-` and `_` is escaped as `\DDD`, but they're still the guest's words. the address and the verdict are the facts.
+a dns row whose `dst` is the VM's gateway is one burner answered itself: on linux its gateway process writes those rows, on a mac macnet. on linux every other verdict is the kernel's and the reason is burner's explanation of it, from the same model `explain` uses. on macOS both are macnet's own. `name`, `names` and `answers` come from dns the guest asked, and a server the guest runs can answer anything: every byte outside letters, digits, `-` and `_` is escaped as `\DDD`, but they're still the guest's words. the address and the verdict are the facts.
 
 ## the run log
 
