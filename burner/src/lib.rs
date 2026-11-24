@@ -53,6 +53,9 @@ pub mod run;
 #[doc(hidden)]
 pub mod runlog;
 #[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub mod seccomp;
+#[doc(hidden)]
 pub mod setup;
 #[doc(hidden)]
 pub mod sys;

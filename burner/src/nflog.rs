@@ -318,116 +318,18 @@ mod sock {
     /// the reader's syscalls, all of them: receive on fd 0, write to fd 1
     /// and 2, memory that's never executable, its own exit and abort.
     /// anything else kills it, which stops its VM: no files, no sockets, no
-    /// signals or ptrace to another process (another run's parser runs as
-    /// the same user), no new programs
+    /// signals or ptrace to another process, no new programs
     pub fn allow_list(pid: u32) -> Vec<libc::sock_filter> {
-        #[cfg(target_arch = "x86_64")]
-        const ARCH: u32 = 0xc000_003e;
-        #[cfg(target_arch = "aarch64")]
-        const ARCH: u32 = 0xc000_00b7;
-        // seccomp_data: nr at 0, arch at 4, the arguments' low words from 16
-        let arg = |k: u32| 16 + 8 * k;
-        let ld = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
-        let ret = (libc::BPF_RET | libc::BPF_K) as u16;
-        let jeq = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
-        let and = (libc::BPF_ALU | libc::BPF_AND | libc::BPF_K) as u16;
-        let st = |code: u16, k: u32| libc::sock_filter {
-            code,
-            jt: 0,
-            jf: 0,
-            k,
-        };
-        let j = |k: u32, jt: u8, jf: u8| libc::sock_filter {
-            code: jeq,
-            jt,
-            jf,
-            k,
-        };
-        let allow = st(ret, libc::SECCOMP_RET_ALLOW);
-        let kill = st(ret, libc::SECCOMP_RET_KILL_PROCESS);
-        let mut p = vec![st(ld, 4), j(ARCH, 1, 0), kill, st(ld, 0)];
-        // x32 calls carry the same arch with a high bit set in the number
-        #[cfg(target_arch = "x86_64")]
-        p.extend([
-            libc::sock_filter {
-                code: (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K) as u16,
-                jt: 0,
-                jf: 1,
-                k: 0x4000_0000,
-            },
-            kill,
-        ]);
-        // a syscall with no limit on its arguments
-        let plain: &[libc::c_long] = &[
-            libc::SYS_brk,
-            libc::SYS_munmap,
-            libc::SYS_mremap,
-            libc::SYS_madvise,
-            libc::SYS_futex,
-            libc::SYS_rt_sigreturn,
-            libc::SYS_rt_sigprocmask,
-            libc::SYS_rt_sigaction,
-            libc::SYS_sigaltstack,
-            libc::SYS_getpid,
-            libc::SYS_gettid,
-            libc::SYS_getrandom,
-            libc::SYS_clock_gettime,
-            libc::SYS_sched_yield,
-            libc::SYS_restart_syscall,
-            libc::SYS_exit,
-            libc::SYS_exit_group,
-        ];
-        for &nr in plain {
-            p.extend([j(nr as u32, 0, 1), allow]);
-        }
-        // one argument that must be one of these values
-        let one_of = |p: &mut Vec<libc::sock_filter>, nr: libc::c_long, a: u32, ok: &[u32]| {
-            let n = ok.len() as u8;
-            p.push(j(nr as u32, 0, n + 3));
-            p.push(st(ld, arg(a)));
-            for (i, &v) in ok.iter().enumerate() {
-                p.push(j(v, n - i as u8, 0));
-            }
-            p.extend([kill, allow]);
-        };
-        one_of(&mut p, libc::SYS_recvfrom, 0, &[0]);
-        one_of(&mut p, libc::SYS_write, 0, &[1, 2]);
-        one_of(&mut p, libc::SYS_writev, 0, &[1, 2]);
-        // abort signals itself, and only itself
-        one_of(&mut p, libc::SYS_tgkill, 0, &[pid]);
-        // memory, never executable
-        for nr in [libc::SYS_mmap, libc::SYS_mprotect] {
-            p.extend([
-                j(nr as u32, 0, 5),
-                st(ld, arg(2)),
-                st(and, libc::PROT_EXEC as u32),
-                j(0, 1, 0),
-                kill,
-            ]);
-            p.push(allow);
-        }
-        p.push(kill);
-        p
-    }
-
-    pub(super) fn install(prog: &mut [libc::sock_filter]) -> io::Result<()> {
-        let fprog = libc::sock_fprog {
-            len: prog.len() as u16,
-            filter: prog.as_mut_ptr(),
-        };
-        // SAFETY: prctl with a filter that lives through the call
-        unsafe {
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-                || libc::prctl(
-                    libc::PR_SET_SECCOMP,
-                    libc::SECCOMP_MODE_FILTER,
-                    &fprog as *const libc::sock_fprog,
-                ) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
+        use crate::seccomp::{BASE, Filter};
+        Filter::new()
+            .plain(BASE)
+            .arg_in(libc::SYS_recvfrom, 0, &[0])
+            .arg_in(libc::SYS_write, 0, &[1, 2])
+            .arg_in(libc::SYS_writev, 0, &[1, 2])
+            // abort signals itself, and only itself
+            .arg_in(libc::SYS_tgkill, 0, &[pid])
+            .no_exec_memory()
+            .build()
     }
 
     /// child side: fd 0 is the bound socket, fd 1 a pipe to the run. refuses
@@ -463,7 +365,7 @@ mod sock {
         let mut lines = Vec::with_capacity(1024);
         let mut out = io::stdout().lock();
         let mut prog = allow_list(std::process::id());
-        if install(&mut prog).is_err() {
+        if crate::seccomp::install(&mut prog).is_err() {
             return ExitCode::from(2);
         }
         // the run waits for this before the VM gets a tap
@@ -511,7 +413,7 @@ mod sock {
 }
 
 #[cfg(target_os = "linux")]
-pub use sock::READ_ARG;
+pub use sock::{READ_ARG, allow_list};
 
 #[cfg(test)]
 mod tests {
@@ -672,7 +574,7 @@ mod tests {
                 assert!(pid >= 0, "fork");
                 if pid == 0 {
                     let mut prog = super::sock::allow_list(libc::getpid() as u32);
-                    if super::sock::install(&mut prog).is_err() {
+                    if crate::seccomp::install(&mut prog).is_err() {
                         libc::_exit(3);
                     }
                     f();
