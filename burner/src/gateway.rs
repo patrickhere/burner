@@ -197,11 +197,15 @@ fn last_words(
     while more(&mut reads) {
         // SAFETY: a zeroed sockaddr_in is valid
         let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        let Got::Bytes(len) = recv(UDP, buf, Some(&mut sa)) else {
-            break;
+        // a datagram of nothing reads as 0, which isn't an end here: the
+        // next one may be a question
+        let len = match recv(UDP, buf, Some(&mut sa)) {
+            Got::Bytes(len) => len,
+            Got::End => 0,
+            Got::Again => break,
         };
         reads += 1;
-        if from_guest(&sa) {
+        if len > 0 && from_guest(&sa) {
             let from = From {
                 port: u16::from_be(sa.sin_port),
                 tcp: false,
@@ -896,6 +900,15 @@ mod tests {
                     let q =
                         crate::dns::build_query(7, &[b"queued".to_vec(), b"example".to_vec()], 1);
                     let c = sock(libc::SOCK_DGRAM)?;
+                    // an empty datagram first: it mustn't end the drain
+                    libc::sendto(
+                        c,
+                        q.as_ptr().cast(),
+                        0,
+                        0,
+                        (&at as *const libc::sockaddr_in).cast(),
+                        sl,
+                    );
                     libc::sendto(
                         c,
                         q.as_ptr().cast(),
