@@ -876,7 +876,8 @@ impl Collector {
 
     /// messages the kernel sent that never arrived, by the counters. None
     /// when the counters can't be the ones these messages were counted in:
-    /// fewer than arrived, as after a filter reload set them back to zero
+    /// fewer than arrived, as when the table was made again under the VM
+    /// (a reload keeps them, it goes in place)
     fn gap(&self, c: &NetCounts) -> Option<u64> {
         let sent = c
             .tries
