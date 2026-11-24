@@ -85,6 +85,26 @@ fn id_ok(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'@')
 }
 
+/// no core file of this process from here on, which is about to hold a
+/// CA's key: a crash mustn't put it on a disk. on linux nothing may attach
+/// to it either. for good: the limit can't be raised again
+pub fn no_dumps() -> std::io::Result<()> {
+    let r = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: setrlimit reads a live local
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &r) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl with plain integer arguments
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// a CA for the run `id`, good for its time limit `ttl_secs` and an hour
 /// either side
 pub fn make(id: &str, ttl_secs: u32) -> anyhow::Result<Made> {

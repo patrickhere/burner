@@ -105,13 +105,16 @@ pub(super) fn make_ca(
     if mode != Mode::Fake || shell {
         return Ok(None);
     }
-    let m = crate::fakenet::ca::make(id, ttl).map_err(|e| {
-        super::exit(
-            crate::exit::EXIT_SANDBOX,
-            crate::json::Kind::Net,
-            format!("the run's CA couldn't be made: {e:#}"),
-        )
-    })?;
+    let m = crate::fakenet::ca::no_dumps()
+        .map_err(anyhow::Error::from)
+        .and_then(|()| crate::fakenet::ca::make(id, ttl))
+        .map_err(|e| {
+            super::exit(
+                crate::exit::EXIT_SANDBOX,
+                crate::json::Kind::Net,
+                format!("the run's CA couldn't be made: {e:#}"),
+            )
+        })?;
     let pem = m.pem.clone();
     crate::fakenet::ca::hold(m);
     Ok(Some(pem))

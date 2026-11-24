@@ -114,6 +114,8 @@ fn start(a: MacnetArgs) -> io::Result<()> {
     let ca = match a.ca_key_fd {
         Some(_) if mode != Mode::Fake => return Err(bad("--ca-key-fd is for fake mode")),
         Some(fd) => {
+            // no core file once the key is in here
+            crate::fakenet::ca::no_dumps()?;
             let secret = read_key(fd);
             // SAFETY: closing the pipe we were handed
             unsafe { libc::close(fd) };
