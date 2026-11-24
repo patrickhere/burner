@@ -29,24 +29,30 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../fuzz")
     }
 
-    /// the files in fuzz/<kind>/<target>. a dir that isn't there is empty,
-    /// one that won't read fails the test: a crash input must never go
-    /// unreplayed
-    fn inputs(kind: &str, target: &str) -> Vec<PathBuf> {
-        let dir = fuzz_dir().join(kind).join(target);
-        let entries = match fs::read_dir(&dir) {
+    /// what's in a dir, sorted. one that isn't there is empty, one that
+    /// won't read fails the test: a crash input must never go unreplayed
+    fn entries(dir: &Path) -> Vec<PathBuf> {
+        let rd = match fs::read_dir(dir) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
             Err(e) => panic!("{}: {e}", dir.display()),
         };
-        let mut v: Vec<PathBuf> = entries
+        let mut v: Vec<PathBuf> = rd
             .map(|e| {
                 e.unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
                     .path()
             })
-            .filter(|p| !p.is_dir())
             .collect();
         v.sort();
+        v
+    }
+
+    /// the saved inputs in fuzz/<kind>/<target>
+    fn inputs(kind: &str, target: &str) -> Vec<PathBuf> {
+        let v = entries(&fuzz_dir().join(kind).join(target));
+        for p in &v {
+            assert!(p.is_file(), "{} isn't a file", p.display());
+        }
         v
     }
 
@@ -64,18 +70,21 @@ mod tests {
         known.sort();
         // each target's file, its [[bin]] in fuzz/Cargo.toml, and the check it calls
         let mut files: Vec<String> = Vec::new();
-        for e in fs::read_dir(fuzz_dir().join("fuzz_targets")).unwrap() {
-            let p = e.unwrap().path();
+        for p in entries(&fuzz_dir().join("fuzz_targets")) {
             let name = p.file_stem().unwrap().to_str().unwrap().to_string();
-            let src = fs::read_to_string(&p).unwrap();
             let side = if host::TARGETS.iter().any(|(n, _)| *n == name) {
                 "host"
             } else {
                 "guest"
             };
-            assert!(
-                src.contains(&format!("burnervm::fuzzcheck::{side}::{name}(")),
-                "{} doesn't call fuzzcheck::{side}::{name}",
+            // the whole target is the one call, so what libFuzzer runs is
+            // what this test replays
+            assert_eq!(
+                fs::read_to_string(&p).unwrap(),
+                format!(
+                    "#![no_main]\nlibfuzzer_sys::fuzz_target!(|d: &[u8]| burnervm::fuzzcheck::{side}::{name}(d));\n"
+                ),
+                "{}",
                 p.display()
             );
             files.push(name);
@@ -103,8 +112,8 @@ mod tests {
             "fuzz/Cargo.toml's [[bin]]s and the TARGETS lists differ"
         );
         for kind in ["seeds", "regressions"] {
-            for e in fs::read_dir(fuzz_dir().join(kind)).into_iter().flatten() {
-                let n = e.unwrap().file_name().into_string().unwrap();
+            for p in entries(&fuzz_dir().join(kind)) {
+                let n = p.file_name().unwrap().to_str().unwrap().to_string();
                 assert!(known.contains(&n), "fuzz/{kind}/{n} has no target");
             }
         }
