@@ -190,6 +190,7 @@ case $scen in
     osc) printf 'a\033]52;c;cHduZWQ=\007b\033]0;title\007c\n'; status 0 exited 0; exit 0 ;;
     flood) head -c 10485760 /dev/zero | tr '\0' x; status 0 exited 0; exit 0 ;;
     argv) shift; printf '%s\0' "$@"; status 0 exited 0; exit 0 ;;
+    seen) echo "$all"; status 0 exited 0; exit 0 ;;
     stdin) cat; status 0 exited 0; exit 0 ;;
     sleep) rec "start {\"id\":\"$id\"}"; sleep 300 ;;
     tarevil) cat "$T/evil.tar"; status 0 exited 0 "$tarred"; exit 0 ;;
@@ -668,6 +669,21 @@ BURNER_HOST=fake "$B" -H local log --list --from fake2 >"$T/lg3" 2>&1; rlo=$?
 
 # ---- 0.4: protocol 2 over -H, split output, the report's copies
 
+# Y1 the far end's version decides the protocol: one from before 0.4 gets
+# 1:NONCE and no --merge-output, and --report or --user stop before burner
+# runs there; a 0.4 one (it says remote_proto in version --json) keeps 2:
+# and gets --merge-output and --report
+"$B" -H fake run --merge-output -- seen >"$T/p1" 2>"$T/p1.e"; r1=$?
+"$B" -H fake run --report -- seen >"$T/p2" 2>"$T/p2.e"; r2=$?
+: > "$T/fake-v2"
+"$B" -H fake run --merge-output --report -- seen >"$T/p3" 2>"$T/p3.e"; r3=$?
+rm -f "$T/fake-v2"
+[ "$r1" = 0 ] && grep -q -- '--remote 1:' "$T/p1" && ! grep -q -- '--merge-output' "$T/p1" \
+  && [ "$r2" = 125 ] && grep -q -- "--report and --user need burner 0.4.0 or later on fake, it has $VERSION" "$T/p2.e" && [ ! -s "$T/p2" ] \
+  && [ "$r3" = 0 ] && grep -q -- '--remote 2:' "$T/p3" && grep -q -- '--merge-output' "$T/p3" && grep -q -- '--report' "$T/p3" \
+  && ok "protocol 2 over -H: an old far end gets 1: and no merge, --report stops there; a 0.4 one keeps 2:" \
+  || bad "protocol 2 over -H" "r1=$r1 r2=$r2 r3=$r3 $(short "$T/p1") / $(short "$T/p2.e") / $(short "$T/p3")"
+
 if [ "$FAKE_ONLY" = 1 ]; then
     echo "---- $pass passed, $fail failed"
     [ "$fail" = 0 ]
@@ -822,6 +838,18 @@ grep -q "^warn  doctor .*older than burner 0.3.1 and doesn't cover burner doctor
 # ---- 0.4: fake net and burner's dns over -H
 
 # ---- 0.4: protocol 2 over -H, split output, the report's copies
+
+# Y2 a 0.4 far end splits stdout and stderr over ssh, and its report comes
+# back on stderr and in the json, kept in the copy here for log ID --report
+"$B" -H lo run -- 'printf out; printf err >&2' >"$T/sp.out" 2>"$T/sp.err"; rs=$?
+"$B" -H lo run --report --json-fd 2 -- 'touch /var/tmp/x; true' >/dev/null 2>"$T/rp.err"; rr=$?
+rid=$(tail -n 1 "$T/rp.err" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["result"]["id"])' 2>/dev/null)
+"$B" log "$rid" --report >"$T/rp.log" 2>/dev/null; rl=$?
+[ "$rs" = 0 ] && [ "$(cat "$T/sp.out")" = out ] && grep -q '^err' "$T/sp.err" \
+  && [ "$rr" = 0 ] && grep -q '^burner: report on burner-' "$T/rp.err" \
+  && [ "$rl" = 0 ] && grep -q '  files: .* created' "$T/rp.log" && grep -q "report on $rid on lo" "$T/rp.log" \
+  && ok "real: split output over -H, the report there and in the copy here (log ID --report)" \
+  || bad "real protocol 2 over -H" "rs=$rs rr=$rr rl=$rl $(short "$T/sp.err") / $(short "$T/rp.log")"
 
 vms_gone && ok "no VMs left running" || bad "leftovers" "$(sudo -n burner ls)"
 echo "---- $pass passed, $fail failed"
