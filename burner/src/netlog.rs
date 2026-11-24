@@ -492,6 +492,10 @@ pub struct Collector {
     pub allowed_without_try: u64,
     /// macOS: macnet said its final counts
     pub saw_counts: bool,
+    /// linux: records the gateway process couldn't get into the log. kept
+    /// apart from lost, which the reader's watchdog reads: nothing the
+    /// gateway writes may move that
+    pub gateway_lost: u64,
     /// --net fake: caught connections, and the row each landed in
     caught: HashMap<(u16, Ipv4Addr, u16), Option<usize>>,
     seq: Option<u32>,
@@ -527,6 +531,7 @@ impl Collector {
             allowed_without_try: 0,
             saw_counts: false,
             caught: HashMap::new(),
+            gateway_lost: 0,
             seq: None,
             summary: Summary::default(),
         }
@@ -562,7 +567,7 @@ impl Collector {
             // that can't be taken is a record lost
             _ => {
                 self.invalid += 1;
-                self.lost = self.lost.saturating_add(1);
+                self.gateway_lost = self.gateway_lost.saturating_add(1);
             }
         }
     }
@@ -1231,6 +1236,7 @@ impl Collector {
         }
         let complete = counts_ok
             && self.lost == 0
+            && self.gateway_lost == 0
             && self.allowed_not_itemized == 0
             && self.evicted == 0
             && self.summary.unknown == 0;
@@ -1242,7 +1248,7 @@ impl Collector {
             started_unix,
             secs: secs(now.saturating_duration_since(self.start)),
             complete,
-            lost: self.lost,
+            lost: self.lost.saturating_add(self.gateway_lost),
             not_itemized: self.not_itemized,
             invalid: self.invalid,
             summary: self.summary,
@@ -1923,9 +1929,11 @@ mod tests {
                 c.summary.dns,
                 c.summary.faked
             ),
-            // each is a record lost, so the log can't say it's whole
-            (6, 0, 6, 0, 0)
+            // each is a record lost, so the log can't say it's whole, but
+            // none of them moves what the reader's watchdog reads
+            (6, 0, 0, 0, 0)
         );
+        assert_eq!(c.gateway_lost, 6);
         // its own: dns at the gateway
         c.take_gateway(
             r#"{"k":"dns","dst":"172.29.217.1","sport":1,"verdict":"allowed","reason":null,"dns":{"id":1,"name":"a","qtype":1,"rcode":null}}"#,

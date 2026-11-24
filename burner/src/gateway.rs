@@ -484,6 +484,11 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
                     else {
                         // SAFETY: closing the fd accept just gave us
                         unsafe { libc::close(fd) };
+                        // a connection the log has no row for: say it's
+                        // lost, so the log can't say it's whole
+                        if from_guest && !log(&[crate::netlog::Line::Lost { n: 1 }]) {
+                            return ExitCode::SUCCESS;
+                        }
                         continue;
                     };
                     let (s, line) =

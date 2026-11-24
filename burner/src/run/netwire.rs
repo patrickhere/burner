@@ -145,7 +145,7 @@ fn pump_as(
             // the gateway's lines have no counter behind them: one cut off
             // is a record lost
             if gateway {
-                c.lost = c.lost.saturating_add(1);
+                c.gateway_lost = c.gateway_lost.saturating_add(1);
             }
             drop(g);
             // the rest of an overlong line
@@ -617,6 +617,10 @@ pub(super) fn start_gateway(
             for &(fd, to) in &raw {
                 crate::sys::dup_to(fd, to)?;
             }
+            // nothing else gets through: an fd burner run was handed open
+            // without close-on-exec (a connected socket from whoever started
+            // it) would be one more socket a taken-over gateway could send on
+            close_all_but(&raw)?;
             crate::sys::limit_child(&[
                 (libc::RLIMIT_AS, 256 << 20),
                 (libc::RLIMIT_NOFILE, 64),
@@ -698,6 +702,36 @@ pub(super) fn start_gateway(
     });
     if !ok {
         return Err(no_dns("it never said it was ready".into()));
+    }
+    Ok(())
+}
+
+/// in a forked child, after the dup2s: close every fd from 3 up but the
+/// ones `kept` moved there. close_range where the kernel has it (5.9 and
+/// up), else one close per fd up to the fd limit. async-signal-safe
+#[cfg(target_os = "linux")]
+fn close_all_but(kept: &[(i32, i32)]) -> std::io::Result<()> {
+    let top = kept.iter().map(|&(_, to)| to).max().unwrap_or(2);
+    // SAFETY: close and close_range only touch the child's fd table
+    unsafe {
+        for fd in 3..=top {
+            if !kept.iter().any(|&(_, to)| to == fd) {
+                libc::close(fd);
+            }
+        }
+        let from = (top + 1) as libc::c_uint;
+        if libc::syscall(libc::SYS_close_range, from, libc::c_uint::MAX, 0) != 0 {
+            let mut r = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for fd in from as u64..r.rlim_cur.min(1 << 20) {
+                libc::close(fd as i32);
+            }
+        }
     }
     Ok(())
 }
