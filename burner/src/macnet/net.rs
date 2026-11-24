@@ -448,6 +448,10 @@ struct Gw<'a> {
     res: crate::resolver::Resolver,
     /// a socket per upstream, made when it's first asked
     ups: Vec<Option<(UdpSocket, u16)>>,
+    /// room for the biggest datagram an upstream can send, so an answer is
+    /// never cut here without saying so: one too long for the guest goes
+    /// back cut on purpose, with TC set
+    up_buf: Vec<u8>,
     // the linux table's meters: new connections at 20 a second, burst 40 in
     // web mode and 50, burst 100 in open mode, and 20 dns packets a second, burst 50
     new_conns: Bucket,
@@ -548,6 +552,7 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
             StdInstant::now(),
         ),
         ups: args.upstreams.iter().map(|_| None).collect(),
+        up_buf: vec![0u8; UP_BUF],
         new_conns,
         dns_rate: Bucket::new(20.0, 50.0),
         arp_rate: Bucket::new(20.0, 50.0),
@@ -1351,12 +1356,12 @@ impl Gw<'_> {
 
     /// upstreams' answers to burner's dns, and its time limits
     fn res_in(&mut self) {
-        let mut buf = [0u8; 4096];
+        let buf = &mut self.up_buf;
         let now = StdInstant::now();
         let mut outs = Vec::new();
         for k in 0..self.ups.len() {
             while let Some((u, _)) = &self.ups[k] {
-                let Ok(n) = u.recv(&mut buf) else { break };
+                let Ok(n) = u.recv(buf) else { break };
                 if let Some((o, line)) = self.res.upstream_answer(k, &buf[..n], now) {
                     self.events.send(&line);
                     outs.push(o);
@@ -1373,11 +1378,12 @@ impl Gw<'_> {
 
     /// resolver answers back to the guest, from the resolver's address
     fn dns_in(&mut self) {
-        let mut buf = [0u8; 4096];
+        // whole datagrams here too, never a cut one passed on as if whole
+        let buf = &mut self.up_buf;
         let s = self.sockets.get_mut::<udp::Socket>(self.udp53);
         let now = StdInstant::now();
         for d in &mut self.dns {
-            while let Ok(n) = d.host.recv(&mut buf) {
+            while let Ok(n) = d.host.recv(buf) {
                 d.last = now;
                 self.events.send(&Line::Answer {
                     dst: d.resolver,
@@ -1521,6 +1527,9 @@ fn connected(s: &Socket) -> Option<io::Result<()>> {
     }
 }
 
+/// the biggest datagram an upstream can send, and more
+const UP_BUF: usize = 65536;
+
 /// connected without a bind first: the sandbox allows no binds, and connect
 /// picks the local port anyway
 pub fn dns_socket(dst: Ipv4Addr, index: u16) -> io::Result<UdpSocket> {
@@ -1542,4 +1551,32 @@ fn seed() -> u64 {
         return t.as_nanos() as u64 ^ std::process::id() as u64;
     }
     u64::from_ne_bytes(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns;
+
+    /// an upstream's answer longer than what burner offered it is read
+    /// whole, and goes to the guest cut on purpose with TC set, so the
+    /// guest asks again over tcp
+    #[test]
+    fn a_long_upstream_answer_is_read_whole() {
+        let labels = vec![b"big".to_vec(), b"example".to_vec()];
+        let q = dns::parse_question(&dns::build_query(0x1234, &labels, 1)).unwrap();
+        let addrs: Vec<Ipv4Addr> = (0..400u32).map(Ipv4Addr::from).collect();
+        let ans = dns::build_answer(&q, true, 0, &addrs, 60);
+        assert!(ans.len() > 4096);
+        let up = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let us = UdpSocket::bind("127.0.0.1:0").unwrap();
+        up.send_to(&ans, us.local_addr().unwrap()).unwrap();
+        let mut buf = vec![0u8; UP_BUF];
+        let n = us.recv(&mut buf).unwrap();
+        assert_eq!(n, ans.len());
+        let g = dns::answer_for_guest(&buf[..n], 0x1234, &q, 4096).unwrap();
+        assert!(g[2] & 0x02 != 0, "TC");
+        assert_eq!(&g[6..12], &[0; 6]);
+        assert!(g.len() < 64);
+    }
 }
