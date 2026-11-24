@@ -614,7 +614,13 @@ case $IMG in
       && grep -qx 'burner: the systemctl stand-in got 3 calls and started nothing: enable --now foo, is-active foo, +1 more (--report lists them)' "$T/st.err" \
       && [ "$w" = "the systemctl stand-in got 3 calls and started nothing" ] \
       && ok "the systemctl stand-in: enable --now, is-active says active, the end line and the warning" \
-      || bad "the systemctl stand-in" "rc=$rs out=$(tr '\n' ' ' < "$T/st.out") w=$w err=$(grep stand-in "$T/st.err")" ;;
+      || bad "the systemctl stand-in" "rc=$rs out=$(tr '\n' ' ' < "$T/st.out") w=$w err=$(grep stand-in "$T/st.err")"
+    # the job can write the stand-in's log: a line in it claiming to be
+    # systemd's is one burner couldn't read, never a quiet row
+    sudo burner run --img "$IMG" -- 'printf "S 1 0 systemd running systemd 61\n" >> /run/burner/services' </dev/null >/dev/null 2>"$T/sf.err"; rf=$?
+    [ "$rf" = 0 ] && grep -qx "burner: the systemctl stand-in's log had 1 records burner couldn't read (--report shows what it could)" "$T/sf.err" \
+      && ok "a job's line claiming systemd in the stand-in's log is counted unreadable" \
+      || bad "a forged systemd line" "rc=$rf err=$(grep stand-in "$T/sf.err")" ;;
 esac
 
 # 35 --user: the job runs as the image's burner user, with passwordless sudo,
