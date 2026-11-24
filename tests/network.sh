@@ -550,6 +550,17 @@ if [ "$IMG" = debian ]; then
       || bad "apt-get update" "web=$w none=$n"
 fi
 
+# ---- 0.4, one place per part so their blocks never meet: each part adds
+# its blocks under its own line, and only the part named for an existing
+# block changes that block
+
+# ---- 0.4: burner's dns, fake net and the reload (the probe list, the log,
+# hostile dns and the reader blocks are this part's)
+
+# ---- 0.4: the report's network part and the time at net.rate
+
+# ---- 0.4: debian-systemd
+
 # cleanup: no taps, set elements or state left
 sleep 1
 taps=$(ip -br link | grep -c '^bn')

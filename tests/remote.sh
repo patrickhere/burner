@@ -658,6 +658,13 @@ BURNER_HOST=fake "$B" -H local log --list --from fake2 >"$T/lg3" 2>&1; rlo=$?
   && ok "copy: log --list goes over -H and BURNER_HOST, -H local lists the copies here" \
   || bad "log --list over -H" "h=$rl env=$re local=$rlo $(short "$T/lg") $(short "$T/lg3")"
 
+# ---- 0.4 against the stand-in, one place per part: each adds its blocks
+# under its own line. the stand-in itself is the protocol part's to change
+
+# ---- 0.4: fake net and burner's dns rows from the far end
+
+# ---- 0.4: protocol 2 over -H, split output, the report's copies
+
 if [ "$FAKE_ONLY" = 1 ]; then
     echo "---- $pass passed, $fail failed"
     [ "$fail" = 0 ]
@@ -806,6 +813,12 @@ grep -q "^warn  doctor .*older than burner 0.3.1 and doesn't cover burner doctor
   && [ "$rx" = 0 ] && grep -q "^rules (what would load):" "$T/ex.rules" \
   && ok "real: doctor names install.sh --allow for an old rule, explain --rules stays out of sudo" \
   || bad "real old rule, explain --rules" "doctor=$rd sudo-rules=$rs -H-rules=$rx $(short "$T/doc.old") / $(short "$T/e.rules")"
+
+# ---- 0.4 against the real burner, one place per part
+
+# ---- 0.4: fake net and burner's dns over -H
+
+# ---- 0.4: protocol 2 over -H, split output, the report's copies
 
 vms_gone && ok "no VMs left running" || bad "leftovers" "$(sudo -n burner ls)"
 echo "---- $pass passed, $fail failed"

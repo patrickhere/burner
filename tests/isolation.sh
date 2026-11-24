@@ -508,6 +508,16 @@ else
     echo "SKIP  network log reader  (no burner net up)"
 fi
 
+# ---- 0.4, one place per part so their blocks never meet: each part adds
+# its blocks under its own line, and only the part named for an existing
+# block changes that block
+
+# ---- 0.4: the parser's and the reader's sandbox (block 30 is this part's)
+
+# ---- 0.4: guest protocol 2, --user, the stand-in and --report (31 and up)
+
+# ---- 0.4: debian-systemd and the install gate (50 and up)
+
 if clean_state; then ok "no leftover jails, state files or cgroups"; else bad "leftovers" "$(sudo ls /var/lib/burner/jail/firecracker/ /run/burner/vms/)"; fi
 echo "---- $pass passed, $fail failed"
 [ "$fail" = 0 ]
