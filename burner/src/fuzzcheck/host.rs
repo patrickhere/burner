@@ -30,6 +30,7 @@ pub const TARGETS: &[(&str, Check)] = &[
     ("producer_lines", producer_lines),
     ("remote_frames", remote_frames),
     ("remote_envelope", remote_envelope),
+    ("macnet_classify", macnet_classify),
 ];
 
 /// the parser child's answer on stdout, as the parent reads it: at most 64K
@@ -715,6 +716,65 @@ pub fn remote_envelope(data: &[u8]) {
         }
         assert!(!h.command.contains('\n'), "{:?}", h.command);
     }
+}
+
+/// macOS: a frame from the guest as macnet first sorts it, against a
+/// reading of the raw bytes of its own: only ipv4 from the guest's address
+/// with no fragment bits gets anywhere, tcp passes only on a known flow, a
+/// syn is a pure syn, udp passes only to port 53. the first byte picks
+/// which flows count as known. a no-op elsewhere, nightly runs it on macos
+pub fn macnet_classify(data: &[u8]) {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::macnet::net::{Key, Verdict as V, classify};
+        use crate::netmodel::Proto;
+        let Some((&k, frame)) = data.split_first() else {
+            return;
+        };
+        let guest = Ipv4Addr::new(172, 29, 217, 2);
+        let known = |key: &Key| match k % 3 {
+            0 => false,
+            1 => true,
+            _ => key.2 == 443,
+        };
+        let v = classify(frame, guest, known);
+        let be = |b: &[u8], at: usize| -> u16 { u16::from_be_bytes([b[at], b[at + 1]]) };
+        match v {
+            V::Drop => return,
+            V::Arp => {
+                assert_eq!(&frame[12..14], &[8, 6]);
+                return;
+            }
+            _ => {}
+        }
+        assert_eq!(&frame[12..14], &[8, 0], "{v:?} for another ethertype");
+        let ip = &frame[14..];
+        assert!(ip[0] >> 4 == 4 && ip[0] & 15 >= 5, "{v:?}: {:#x}", ip[0]);
+        let ihl = usize::from(ip[0] & 15) * 4;
+        assert_eq!(ip[12..16], guest.octets(), "{v:?} not from the guest");
+        assert_eq!(be(ip, 6) & 0x3fff, 0, "{v:?} for a fragment");
+        let total = usize::from(be(ip, 2));
+        assert!(total >= ihl && total <= ip.len());
+        let l4 = &ip[ihl..total];
+        let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+        match (v, ip[9]) {
+            (V::Pass, 6) => assert!(known(&(be(l4, 0), dst, be(l4, 2)))),
+            (V::Syn(key), 6) => {
+                assert_eq!(key, (be(l4, 0), dst, be(l4, 2)));
+                assert!(!known(&key));
+                assert_eq!(l4[13] & 0x17, 0x02, "flags {:#x}", l4[13]);
+            }
+            (V::Pass, 17) => assert_eq!(be(l4, 2), 53),
+            (V::Refuse(Proto::Udp, d, sp, dp), 17) => {
+                assert_eq!((d, sp, dp), (dst, be(l4, 0), be(l4, 2)));
+                assert_ne!(dp, 53);
+            }
+            (V::Refuse(Proto::Icmp, d, 0, 0), 1) => assert!(d == dst && l4[0] == 8),
+            (v, p) => panic!("{v:?} for protocol {p}"),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = data;
 }
 
 #[cfg(test)]

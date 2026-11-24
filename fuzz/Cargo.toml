@@ -104,6 +104,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "macnet_classify"
+path = "fuzz_targets/macnet_classify.rs"
+test = false
+doc = false
+bench = false
+
 # the guest side's and the report's go under this one, each calling
 # burnervm::fuzzcheck::guest
 
