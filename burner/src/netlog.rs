@@ -1377,9 +1377,18 @@ pub fn table(log: &NetLog) -> String {
 }
 
 /// what's printed passes the terminal filter even though names were
-/// escaped when they were parsed
+/// escaped when they were parsed. it's always one line: a tab or line break
+/// in a far end's words is escaped too, so it can't start a line that looks
+/// like burner's own
 fn sanitize(s: &str) -> String {
-    String::from_utf8_lossy(&crate::output::escape_controls(s.as_bytes())).into_owned()
+    let mut b = Vec::with_capacity(s.len());
+    for c in s.bytes() {
+        match c {
+            b'\n' | b'\r' | b'\t' => b.extend_from_slice(format!("\\x{c:02x}").as_bytes()),
+            c => b.push(c),
+        }
+    }
+    String::from_utf8_lossy(&crate::output::escape_controls(&b)).into_owned()
 }
 
 #[cfg(test)]
@@ -1390,6 +1399,18 @@ mod tests {
     use crate::netmodel::Platform;
 
     const GUEST: Ipv4Addr = Ipv4Addr::new(172, 29, 217, 2);
+
+    #[test]
+    fn words_stay_on_one_line() {
+        assert_eq!(
+            sanitize("a\nburner: b\tc\r\n\x1b[2J"),
+            "a\\x0aburner: b\\x09c\\x0d\\x0a\\x1b[2J"
+        );
+        assert_eq!(
+            sanitize("plain words, 1.2.3.4:443"),
+            "plain words, 1.2.3.4:443"
+        );
+    }
 
     fn model(mode: Mode) -> Model {
         let cfg = Config::default();
