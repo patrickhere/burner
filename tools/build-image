@@ -90,21 +90,59 @@ if [ "$mode" = debian ]; then
         --dpkgopt='path-exclude=/usr/share/lintian/*'
     )
     [ ${#pkgs[@]} -gt 0 ] && opts+=(--include="$(IFS=,; echo "${pkgs[*]}")")
+    # every .deb apt fetched and the lists it fetched them by stay in the
+    # tree, until they're checked below
+    opts+=('--skip=essential/unlink,cleanup/apt/cache,cleanup/apt/lists')
+    # by its full path: sudo's secure_path would lose one that's only on
+    # the caller's PATH
+    mm=$(command -v mmdebstrap)
+    echo "$name: $("$mm" --version)"
     # root mode, in a mount and pid namespace of its own: what mmdebstrap
     # mounts in the tree and anything a package script leaves running go
     # away with it
     sudo unshare --mount --pid --fork --propagation private \
-        env SOURCE_DATE_EPOCH="$epoch" mmdebstrap --quiet --mode=root --variant=apt \
+        env SOURCE_DATE_EPOCH="$epoch" "$mm" --quiet --mode=root --variant=apt \
         --architectures="$darch" --keyring="$work/keys" "${opts[@]}" \
         "$suite" "$r" \
         "deb [$keys] $snap/debian/$stamp $suite main" \
         "deb [$keys] $snap/debian/$stamp $suite-updates main" \
         "deb [$keys] $snap/debian-security/$stamp $suite-security main"
 
-    # the packages and versions have to be the ones in the lock, so a build
-    # from the same base gets the same packages anywhere
-    dpkg-query --admindir="$r/var/lib/dpkg" -W -f '${db:Status-Status} ${Package} ${Version}\n' \
-        | awk '$1 == "installed" { print $2, $3 }' | LC_ALL=C sort > "$work/packages"
+    # the packages, versions and .debs have to be the ones in the lock, so a
+    # build from the same base gets the same bytes anywhere. each line is
+    # package version arch sha256, the sha256 taken here from the .deb apt
+    # fetched, not apt's word for it
+    dpkg-query --admindir="$r/var/lib/dpkg" -W -f '${db:Status-Status} ${Package} ${Version} ${Architecture}\n' \
+        | awk '$1 == "installed" { print $2, $3, $4 }' | LC_ALL=C sort > "$work/installed"
+    : > "$work/debs"
+    for deb in "$r"/var/cache/apt/archives/*.deb; do
+        if [ ! -f "$deb" ] || [ -L "$deb" ]; then continue; fi
+        # shellcheck disable=SC2016 # dpkg-deb's own format
+        echo "$(dpkg-deb -W --showformat='${Package} ${Version} ${Architecture}' "$deb") $(sha256sum < "$deb" | cut -d' ' -f1)" \
+            >> "$work/debs"
+    done
+    LC_ALL=C sort -o "$work/debs" "$work/debs"
+    cut -d' ' -f1-3 "$work/debs" > "$work/debnames"
+    # one .deb for each installed package and nothing else, or what went in
+    # isn't what's hashed
+    if ! cmp -s "$work/debnames" "$work/installed"; then
+        echo "$name: the .debs apt kept aren't one per installed package (- installed, + .deb):" >&2
+        diff "$work/installed" "$work/debnames" | sed -n 's/^< /-/p; s/^> /+/p' >&2
+        exit 1
+    fi
+    # and each .deb the one the snapshot's index names, from the lists apt
+    # checked against keys.asc. so a relock can only write what's in the
+    # signed snapshot
+    sudo sh -c 'cat "$1"/var/lib/apt/lists/*_Packages' sh "$r" | awk '
+        /^Package: / { p = $2 } /^Version: / { v = $2 } /^Architecture: / { a = $2 } /^SHA256: / { h = $2 }
+        /^$/ { if (p != "") print p, v, a, h; p = v = a = h = "" }
+        END { if (p != "") print p, v, a, h }' | LC_ALL=C sort -u > "$work/index"
+    [ -s "$work/index" ] || { echo "$name: no Packages lists from apt to check the .debs against" >&2; exit 1; }
+    notin=$(LC_ALL=C comm -23 "$work/debs" "$work/index")
+    [ -z "$notin" ] || { printf '%s\n' "$name: .debs that aren't the ones the snapshot's index names:" "$notin" >&2; exit 1; }
+    cp "$work/debs" "$work/packages"
+    # what an image built without them would have: the empty dirs and locks
+    sudo find "$r/var/cache/apt/archives" "$r/var/lib/apt/lists" -maxdepth 1 -type f ! -name lock -delete
     lock="$img/lock-$arch"
     if [ "${BURNER_RELOCK:-}" = 1 ]; then
         cp "$work/packages" "$lock"
@@ -118,7 +156,7 @@ if [ "$mode" = debian ]; then
         echo "after bumping images/$name/base on purpose: BURNER_RELOCK=1 tools/build-image $name" >&2
         exit 1
     fi
-    echo "$name: $suite at snapshot $stamp, $(wc -l < "$work/packages") packages, matches images/$name/lock-$arch"
+    echo "$name: $suite at snapshot $stamp, $(wc -l < "$work/packages") packages, every .deb matches images/$name/lock-$arch"
 
     # in a VM apt gets today's packages from debian's own mirrors, checked
     # with the image's own keyring. the snapshot is slow and its security
