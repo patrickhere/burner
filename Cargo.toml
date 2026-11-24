@@ -1,5 +1,5 @@
 [workspace]
-members = ["burner", "burner-tui"]
+members = ["burner", "burner-tui", "burner-guest"]
 # its own crate and lock, see fuzz/Cargo.toml
 exclude = ["fuzz"]
 resolver = "3"

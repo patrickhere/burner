@@ -39,7 +39,8 @@ a command line burner doesn't take, with `--json` before any `--`, is a document
 {"schema":1,"burner":"0.3.0","command":"run","host":null,"exit":7,"ok":true,
  "result":{"id":"burner-aa7db2b00071","outcome":"exited","rc":7,"shell_end":null,"guest_error":null,"secs":0.894,
    "timing_secs":{"queue":0.024,"prepare":0.607,"boot":0.05,"command":0.145,"collect":0.051,"teardown":0.017},
-   "vm":{"img":"alpine","backend":"libkrun","vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600,"net":"none","tag":null},
+   "vm":{"img":"alpine","backend":"libkrun","vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600,"net":"none","tag":null,
+         "guest_proto":2,"user":"root"},
    "output":{"bytes":7,"live_bytes":7,"skipped_bytes":0,"dropped":false},
    "result_tar":null,"network":null,"files":null,"processes":null},
  "errors":[],"warnings":[]}
@@ -72,7 +73,7 @@ sudo closes fds above 2, so through sudo use `--json-fd 2`. the fd is checked be
 | `guest_result` | what was wrong with the result disk the guest left (a name twice, an entry burner drops), in the parser's words, which can quote names the guest chose. guest text too |
 | `secs` | the whole run |
 | `timing_secs` | `queue` (waiting for a slot), `prepare` (input, disks, network), `boot` (to the job starting, for a shell to its prompt), `command`, `collect` (reading the result, delivering output), `teardown`. null for a part the run never got to |
-| `vm` | `img`, `backend` (`firecracker` or `libkrun`), `vcpus`, `mem_mib`, `disk_gib`, `ttl_secs`, `net`, `tag` |
+| `vm` | `img`, `backend` (`firecracker` or `libkrun`), `vcpus`, `mem_mib`, `disk_gib`, `ttl_secs`, `net`, `tag`, `guest_proto` (1 for an image from before 0.4, 2 after), `user` (`root`, or `burner` with `--user`). the last two are null in a record from before 0.4 |
 | `output` | run only. `bytes` the command wrote in all (null when no result came back), `live_bytes` written while it ran, `skipped_bytes` past the log's cap, `dropped` when a slow reader lost some |
 | `result_tar` | with `--result tar`: `bytes` and `delivered` |
 | `network` | the connection log, below. null for `--net none` |
@@ -152,9 +153,15 @@ on linux the verdict is the kernel's and the reason is burner's explanation of i
 | `img`, `net`, `tag` | from `result.vm`, or as asked when the run never got that far |
 | `owner` | the uid that ran it, the sudo caller on linux |
 | `started_unix`, `secs` | when it started and how long it took, this machine's clock |
-| `exit`, `outcome`, `rc` | what burner exited with, `result.outcome`, and the command's exit code when it exited |
+| `exit`, `outcome`, `rc` | what burner exited with, `result.outcome`, and the command's exit code when it exited. `refused` for a run that was refused, see below |
 | `allowed`, `blocked` | the log's `summary.allowed` and `summary.blocked`, null without a log |
-| `result` | the run's `result` as its `--json` had it, without `network` (that's the top level here). null when a `-H` client decided how it ended. for a `-H` copy it's the far end's word, DEL and C1 controls made `?` |
+| `reason` | only on a refused run: `{"kind","message"}`, its `errors[0]` |
+| `report` | only when true: the run asked for `--report` |
+| `result` | the run's `result` as its `--json` had it, without `network` (that's the top level here). null when a `-H` client decided how it ended, and for a refused run. for a `-H` copy it's the far end's word, DEL and C1 controls made `?` |
+
+a refused run is one that got past its flags and was turned down before it had a result: an unknown image, a size or `--net` past `[limits]`, `--user` on an image from before 0.4, `net.block_public_ip` with no address yet, a `--in` spool that went idle or past 10 min or 512M. its record has outcome `refused`, its `reason` and a null `result`. one refused before it had an id gets an id for the record only, which never named a VM; the run's own `--json` is as it always was, with a null `result`. bad flags, the fd checks, not root, a config that didn't load and a shell without a terminal never got that far, and aren't kept.
+
+each owner's store keeps the newest `keep_runs` records, none older than `keep_days`, and the newest ones whose sizes add up to `keep_mib` MiB (100 by default, up to 10240; the newest record always). 0 in any of them keeps none. a record isn't written when the disk has under 1 GiB free (syslog says so).
 
 `burner log --list --json`, newest first, `--limit` of them (50 by default):
 
@@ -178,9 +185,10 @@ each of `runs` is a `run` above without `result`. `this_machine` is false when t
 // kill --tag T and kill --mine: each VM of yours it stopped, the same way. none is exit 0 with an empty list
 {"vms":[{"id":"burner-3f9a1c2b7d10","state":"gone"},{"id":"burner-0c2e4f6a8b1d","state":"gone"}]}
 
-// images
+// images. guest_proto is what the image's init speaks: 1 is an image from before 0.4 (stdout and
+// stderr merged, no --report or --user), 2 has them
 {"images":[{"name":"alpine","rootfs_bytes":96468992,"init_matches":true,
-            "defaults":{"vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600}}]}
+            "defaults":{"vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600},"guest_proto":2}]}
 
 // doctor: a FAIL is exit 1 with kind doctor_failed. detail is for people and can change
 {"root":true,"worst":"warn","checks":[{"name":"kvm","level":"ok","detail":"/dev/kvm usable"}, ...]}
@@ -216,8 +224,8 @@ each of `runs` is a `run` above without `result`. `this_machine` is false when t
 {"source":"release","from":"https://github.com/patrickhere/burner/releases/download/v0.3.1","sums":"install",
  "images":["/var/lib/burner/images/alpine/rootfs.ext4"]}
 
-// version: needs no config
-{"version":"0.3.0","schema":1,"guest_proto":1,"backend":"firecracker","os":"linux","arch":"x86_64"}
+// version: needs no config. guest_protos is every guest protocol it boots
+{"version":"0.4.0","schema":1,"guest_proto":2,"guest_protos":[1,2],"backend":"firecracker","os":"linux","arch":"x86_64"}
 
 // hosts: what ~/.config/burner/hosts.toml has. checks is null without --check
 {"path":"/home/pat/.config/burner/hosts.toml","hosts":[{"name":"mini","addrs":["10.1.0.81","mini.tail1234.ts.net"],
@@ -236,7 +244,7 @@ each of `runs` is a `run` above without `result`. `this_machine` is false when t
 
 ## kinds
 
-errors: `usage`, `not_root`, `root`, `no_tty`, `unknown_image`, `config`, `unsupported` (not on this OS), `busy`, `no_reaper`, `no_public_ip`, `disk_full`, `sandbox`, `guest`, `input`, `timeout`, `interrupted`, `killed`, `poweroff`, `reboot`, `result_lost` (the result tar didn't get to you, or over `-H` didn't check out when it was parsed again here), `not_found`, `not_owner`, `still_stopping`, `doctor_failed`, `net`, `io` (anything else), and over `-H` `unreachable`, `remote_error`, `lost`, the same as the outcomes.
+errors: `usage`, `not_root`, `root`, `no_tty`, `unknown_image`, `config`, `unsupported` (not on this OS), `busy`, `no_reaper`, `no_public_ip`, `disk_full`, `sandbox`, `guest`, `input`, `timeout`, `interrupted`, `killed`, `poweroff`, `reboot`, `result_lost` (the result tar didn't get to you, or over `-H` didn't check out when it was parsed again here), `not_found`, `not_owner`, `old_image` (the image is from before what was asked for: `--user` on one from before 0.4), `still_stopping`, `doctor_failed`, `net`, `io` (anything else), and over `-H` `unreachable`, `remote_error`, `lost`, the same as the outcomes.
 
 warnings: `queued` (waited for a slot), `output` (output cut or dropped), `vmm` (the VMM's own log, or a VM that stopped before the job), `oom`, `image` (an image's guest init or defaults), `result` (something in the result was dropped), `shell` (how a shell ended when that wasn't a failure), `unverified` (setup: what wasn't checked), `no_net` (a run without `--net` whose command exited non-zero: it had no network).
 

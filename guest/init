@@ -3,6 +3,13 @@
 # drives: vda base (ro), vdb scratch ext4 (rw), vdc job tar (raw, ro), vdd result tar (raw, rw)
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
+# how this init talks to the host (console markers, /result layout). burner
+# passes the one it picked off the image's init copy, and this init speaks
+# any from PROTO_MIN to PROTO. protocol 1 is 0.3's, byte for byte, so an
+# image whose copy is missing still boots, without what 2 adds. anything
+# else gets refused
+PROTO=2
+PROTO_MIN=1
 
 # tools/build-image runs this in the image's chroot before it writes the
 # image: what this init needs and the image doesn't have, so an image that
@@ -16,8 +23,8 @@ if [ "${1:-}" = selftest ] && [ "$$" != 1 ]; then
     # set is a special builtin: an option the shell doesn't know ends it
     # shellcheck disable=SC3040
     (set -o pipefail) 2>/dev/null || missing="$missing pipefail(/bin/sh)"
-    command -v unshare >/dev/null 2>&1 \
-        || echo "selftest: no unshare, so poweroff -f in a run or a shell stops the whole VM"
+    # protocol 2 keeps the control state out of the job's mount namespace
+    command -v unshare >/dev/null 2>&1 || missing="$missing unshare"
     command -v busybox >/dev/null 2>&1 || command -v reboot >/dev/null 2>&1 \
         || echo "selftest: no busybox or reboot, so every VM takes 3s longer to stop"
     command -v blockdev >/dev/null 2>&1 \
@@ -45,7 +52,25 @@ console_dev() {
     echo "$dev"
 }
 
-# burner shell: runs login shell $1 and waits for it. the shell runs under a
+# the image's burner-guest helper, when it was built with one
+GUEST=/usr/libexec/burner/guest
+
+# --user: user $1 runs the job (run.sh) or the login shell $3 (shell),
+# through the helper, or su when the image has none. su takes only these
+# two fixed shapes, since busybox's and util-linux's read the rest apart
+run_as() {
+    if [ -x "$GUEST" ] && [ "$2" = job ]; then
+        "$GUEST" as-user "$1" -- /bin/sh /job/run.sh
+    elif [ -x "$GUEST" ]; then
+        "$GUEST" as-user "$1" --home -- "$3" -l
+    elif [ "$2" = job ]; then
+        su -s /bin/sh -c '/bin/sh /job/run.sh' "$1"
+    else
+        su -l -s "$3" "$1"
+    fi
+}
+
+# burner shell: runs login shell $1 (as user $4 when given) and waits for it. the shell runs under a
 # small sh in a session of its own, which owns it: that sh checks it got the
 # console as its controlling tty and that the shell runs at all, says the
 # shell is ready (token $3), runs it and puts its exit code in $2/rc, or why
@@ -67,8 +92,14 @@ run_shell() {
         if ! { : < /dev/tty; } 2>/dev/null; then echo "no controlling tty" > "$2/fail"; exit 1; fi
         if ! "$1" -c : < /dev/null > /dev/null 2>&1; then echo "$1 does not run" > "$2/fail"; exit 1; fi
         [ -n "$3" ] && printf "BURNER-%s-READY" "$3"
-        "$1" -l
-        echo $? > "$2/rc"' sh "$1" "$2" "$3"; then
+        if [ -z "$4" ]; then
+            "$1" -l
+        elif [ -x "$5" ]; then
+            "$5" as-user "$4" --home -- "$1" -l
+        else
+            su -l -s "$1" "$4"
+        fi
+        echo $? > "$2/rc"' sh "$1" "$2" "$3" "${4:-}" "$GUEST"; then
         echo "setsid failed" > "$2/fail"
         return
     fi
@@ -90,7 +121,7 @@ run_shell() {
 # call reboot(2), which in a pid namespace ends only the namespace: pid 1
 # outside sees this one die of SIGINT (poweroff, halt) or SIGHUP (reboot)
 if [ "${1:-}" = shellns ]; then
-    run_shell "$2" "$3" "$4"
+    run_shell "$2" "$3" "$4" "${5:-}"
     exit 0
 fi
 
@@ -101,9 +132,30 @@ fi
 # like a command's 130 or 129
 if [ "${1:-}" = jobns ]; then
     exec 2>&3 3>&-
-    /bin/sh /job/run.sh
-    echo $? > /result/jobrc
+    if [ "${2:-}" = 2 ]; then
+        # protocol 2: the control state is init's alone. this namespace's
+        # copy of /result goes (nothing above it is shared with init's, so
+        # init's stays), and the exit code goes out on the fd init opened
+        # for it. the job doesn't get that fd
+        umount -l /result 2>/dev/null || echo shared > /result/ctl
+        if [ "${3:-}" = burner ]; then
+            run_as burner job 4>&-
+        else
+            /bin/sh /job/run.sh 4>&-
+        fi
+        echo $? >&4
+    else
+        /bin/sh /job/run.sh
+        echo $? > /result/jobrc
+    fi
     exit 0
+fi
+
+# the job as the burner user (--user) where there are no namespaces for it.
+# jobns does this itself
+if [ "${1:-}" = runas ]; then
+    run_as burner job
+    exit $?
 fi
 
 if [ "${1:-}" != stage2 ]; then
@@ -121,25 +173,34 @@ if [ "${1:-}" != stage2 ]; then
     exec /sbin/burner-init stage2
 fi
 
-# stage 2: on the overlay root
-mount -t proc proc /proc 2>/dev/null
-mount -t sysfs sys /sys 2>/dev/null
-mount -t devtmpfs dev /dev 2>/dev/null
-exec < /dev/console > /dev/console 2>&1
-mkdir -p /dev/pts /tmp /run; mount -t devpts devpts /dev/pts 2>/dev/null
-mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null
-# shared memory for python's multiprocessing and anything else on sem_open
-mkdir -p /dev/shm; mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm 2>/dev/null
-umount -l /rom 2>/dev/null
-hostname burner 2>/dev/null || echo burner > /proc/sys/kernel/hostname
-dns=$(sed -n 's/.*burner\.dns=\([0-9.,]*\).*/\1/p' /proc/cmdline)
-if [ -n "$dns" ]; then
-    rm -f /etc/resolv.conf
-    for ip in $(echo "$dns" | tr ',' ' '); do echo "nameserver $ip"; done > /etc/resolv.conf
-fi
+# stage 2: on the overlay root. in functions, so another pid 1 (systemd, on
+# an image that has it) can call the same ones
 
-if grep -q 'burner\.shell=1' /proc/cmdline; then
-    # interactive: a login shell on the console, the VM ends when it exits
+# the mounts and the console, what a pid 1 does first
+mount_stage2() {
+    mount -t proc proc /proc 2>/dev/null
+    mount -t sysfs sys /sys 2>/dev/null
+    mount -t devtmpfs dev /dev 2>/dev/null
+    exec < /dev/console > /dev/console 2>&1
+    mkdir -p /dev/pts /tmp /run; mount -t devpts devpts /dev/pts 2>/dev/null
+    mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null
+    # shared memory for python's multiprocessing and anything else on sem_open
+    mkdir -p /dev/shm; mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm 2>/dev/null
+    umount -l /rom 2>/dev/null
+    hostname burner 2>/dev/null || echo burner > /proc/sys/kernel/hostname
+}
+
+# the resolvers burner put on the kernel line
+set_dns() {
+    dns=$(sed -n 's/.*burner\.dns=\([0-9.,]*\).*/\1/p' /proc/cmdline)
+    if [ -n "$dns" ]; then
+        rm -f /etc/resolv.conf
+        for ip in $(echo "$dns" | tr ',' ' '); do echo "nameserver $ip"; done > /etc/resolv.conf
+    fi
+}
+
+# interactive: a login shell on the console, the VM ends when it exits
+shell_mode() {
     con=/dev/$(console_dev /proc/cmdline)
     # a tty, read and written both ways on purpose
     # shellcheck disable=SC2094
@@ -176,8 +237,16 @@ if grep -q 'burner\.shell=1' /proc/cmdline; then
         return 1
     }
     ti "$term" || ! ti xterm-256color || term=xterm-256color
-    export TERM="$term" HOME=/root
-    cd /root 2>/dev/null || cd /
+    # --user: the login shell is the burner user's, in its home
+    user=""
+    grep -q 'burner\.user=1' /proc/cmdline && user=burner
+    if [ -n "$user" ]; then
+        export TERM="$term" HOME=/home/burner
+        cd /home/burner 2>/dev/null || cd /
+    else
+        export TERM="$term" HOME=/root
+        cd /root 2>/dev/null || cd /
+    fi
     sh=/bin/sh; [ -x /bin/bash ] && sh=/bin/bash
     # shellcheck disable=SC1091
     name=$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-linux}")
@@ -194,16 +263,17 @@ if grep -q 'burner\.shell=1' /proc/cmdline; then
         echo "burner: this image has no setsid, so the shell gets no job control and ctrl-c can't stop what runs in it. ~. after enter still leaves"
         if "$sh" -c : < /dev/null > /dev/null 2>&1; then
             [ -n "$token" ] && printf 'BURNER-%s-READY' "$token"
-            "$sh" -l; echo $? > "$st/rc"
+            if [ -n "$user" ]; then run_as "$user" shell "$sh"; else "$sh" -l; fi
+            echo $? > "$st/rc"
         else
             echo "$sh does not run" > "$st/fail"
         fi
     elif unshare -m -p -f --mount-proc true 2>/dev/null; then
-        unshare -m -p -f --mount-proc /bin/sh /sbin/burner-init shellns "$sh" "$st" "$token"
+        unshare -m -p -f --mount-proc /bin/sh /sbin/burner-init shellns "$sh" "$st" "$token" "$user"
         case $? in 129) echo r > "$st/how" ;; 130) echo p > "$st/how" ;; esac
     else
         # no pid namespaces: poweroff -f and the like stop the kernel here
-        run_shell "$sh" "$st" "$token"
+        run_shell "$sh" "$st" "$token" "$user"
     fi
     kill "$sizer" 2>/dev/null
     # how the shell ended, as burner reads it: its exit code, p or r, f when it
@@ -223,26 +293,33 @@ if grep -q 'burner\.shell=1' /proc/cmdline; then
     # caller's terminal. $con is reopened: the login shell's exit hung up the
     # tty init's own fds point at
     [ -n "$token" ] && printf 'BURNER-%s-END%s;' "$token" "$status" > "$con"
-    halt
-fi
+}
 
-token=$(sed -n 's/.*burner\.token=\([A-Za-z0-9]*\).*/\1/p' /proc/cmdline)
-# how this init talks to the host (console markers, /result layout). burner
-# passes the one it speaks; an image from another burner version gets refused
-PROTO=1
-want=$(sed -n 's/.*burner\.proto=\([0-9]*\).*/\1/p' /proc/cmdline)
-# seconds the job gets, a little under the VM's own time limit, so a job that
-# runs long still hands back its log and /out before the host kills the VM
-limit=$(sed -n 's/.*burner\.limit=\([0-9]*\).*/\1/p' /proc/cmdline)
-mkdir -p /job /work /out /result
-# rc and the log live in their own small tmpfs, so a full scratch disk can't lose
-# them. the log never touches scratch at all: 64K head + 5 rolling 4M chunks
-mount -t tmpfs -o size=40m,mode=0700 tmpfs /result || { echo "burner-init: /result tmpfs failed" > /dev/console; halt; }
-C=/result/chunks; mkdir -p "$C"
-echo "$PROTO" > /result/proto
+# the run's words from the kernel line, and /result
+start_result() {
+    token=$(sed -n 's/.*burner\.token=\([A-Za-z0-9]*\).*/\1/p' /proc/cmdline)
+    want=$(sed -n 's/.*burner\.proto=\([0-9]*\).*/\1/p' /proc/cmdline)
+    proto=""
+    case $want in
+        ''|*[!0-9]*) ;;
+        *) [ "$want" -ge "$PROTO_MIN" ] && [ "$want" -le "$PROTO" ] && proto=$want ;;
+    esac
+    # seconds the job gets, a little under the VM's own time limit, so a job that
+    # runs long still hands back its log and /out before the host kills the VM
+    limit=$(sed -n 's/.*burner\.limit=\([0-9]*\).*/\1/p' /proc/cmdline)
+    # --user, protocol 2 only: the job runs as the burner user
+    user=""
+    [ "$proto" = 2 ] && grep -q 'burner\.user=1' /proc/cmdline && user=burner
+    mkdir -p /job /work /out /result
+    # rc and the log live in their own small tmpfs, so a full scratch disk can't lose
+    # them. the log never touches scratch at all: 64K head + 5 rolling 4M chunks
+    mount -t tmpfs -o size=40m,mode=0700 tmpfs /result || { echo "burner-init: /result tmpfs failed" > /dev/console; halt; }
+    C=/result/chunks; mkdir -p "$C"
+    echo "${proto:-$PROTO}" > /result/proto
 
-# raw console: no \n -> \r\n, so the live bytes match the log exactly
-stty -opost 2>/dev/null
+    # raw console: no \n -> \r\n, so the live bytes match the log exactly
+    stty -opost 2>/dev/null
+}
 
 # sandbox-side failure before the command ran: $1 says what failed (input,
 # job, proto) in result/fail, $2 why. a burner from before result/fail
@@ -362,86 +439,124 @@ jobend() {
     rm -f /result/jobrc
 }
 
-if [ "$want" != "$PROTO" ]; then
-    fail proto "this image's guest init speaks protocol $PROTO and burner wants ${want:-none}, rebuild the image with tools/build-image"
-elif ! tar -x -C /job -f /dev/vdc 2>/dev/null || [ ! -f /job/run.sh ]; then
-    fail job "job disk unreadable"
-elif [ -f /job/input.tar ] && ! tar -x -C /work -f /job/input.tar 2>/result/untar.err; then
-    fail input "input tar did not unpack: $(head -c 300 /result/untar.err)"
-else
-    rm -f /job/input.tar /result/untar.err
-    stdin=/dev/null; [ -f /job/stdin ] && stdin=/job/stdin
-    cd /work || cd /
-    export HOME=/root TERM=dumb LANG=C.UTF-8 BURNER=1
-    # the job gets a pid namespace of its own where it can, so poweroff -f in
-    # it doesn't stop the kernel under burner. / is shared first, so what the
-    # job mounts (on /out, say) is still there for init to send back
-    jobns=""
-    if mount --make-rshared / 2>/dev/null \
-        && unshare -m -p -f --propagation shared --mount-proc true 2>/dev/null; then
-        jobns=1
-    fi
-    echo "BURNER-$token-BEGIN"
-    # the serial console is slow (nested virt), so only the first 64K goes out live.
-    # the log goes back on the result disk and the host prints the rest
-    # the job runs in its own session, so the watchdog can stop all of it
-    if [ -n "$limit" ]; then
-        (
-            sleep "$limit"
-            [ -f /result/rc ] && exit 0
-            : > /result/timed_out
-            pg=$(cat /result/jobpid 2>/dev/null)
-            [ -n "$pg" ] || exit 0
-            if [ -n "$jobns" ]; then
-                jobkill TERM "$pg"; sleep 3; jobkill KILL "$pg"; sleep 1
+# the job, from its disk, in its namespace, with its output captured
+run_job() {
+    if [ -z "$proto" ]; then
+        fail proto "this image's guest init speaks protocols $PROTO_MIN to $PROTO and burner wants ${want:-none}, rebuild the image with tools/build-image"
+    elif ! tar -x -C /job -f /dev/vdc 2>/dev/null || [ ! -f /job/run.sh ]; then
+        fail job "job disk unreadable"
+    elif [ -f /job/input.tar ] && ! tar -x -C /work -f /job/input.tar 2>/result/untar.err; then
+        fail input "input tar did not unpack: $(head -c 300 /result/untar.err)"
+    else
+        rm -f /job/input.tar /result/untar.err
+        stdin=/dev/null; [ -f /job/stdin ] && stdin=/job/stdin
+        # what the job may write is the burner user's before it starts
+        if [ -n "$user" ]; then
+            chown -R 1000:1000 /work /out
+            echo "$user" > /result/user
+        fi
+        cd /work || cd /
+        export HOME=/root TERM=dumb LANG=C.UTF-8 BURNER=1
+        # the job gets a pid namespace of its own where it can, so poweroff -f in
+        # it doesn't stop the kernel under burner. / is shared first, so what the
+        # job mounts (on /out, say) is still there for init to send back
+        jobns=""
+        if mount --make-rshared / 2>/dev/null \
+            && unshare -m -p -f --propagation shared --mount-proc true 2>/dev/null; then
+            jobns=1
+        fi
+        # protocol 2: only /out is shared with the job's namespace, the one
+        # tree init sends back. / and everything else stop being shared
+        # before that namespace exists, so the job's copy of /result can go
+        # without an unmount reaching init's through a shared parent. where
+        # that can't be, the job can reach it, and the host says so
+        if [ "$proto" = 2 ]; then
+            { [ -n "$jobns" ] && mount --make-rprivate / 2>/dev/null \
+                && mount --bind /out /out 2>/dev/null && mount --make-shared /out 2>/dev/null; } \
+                || echo shared > /result/ctl
+        fi
+        echo "BURNER-$token-BEGIN"
+        # the serial console is slow (nested virt), so only the first 64K goes out live.
+        # the log goes back on the result disk and the host prints the rest
+        # the job runs in its own session, so the watchdog can stop all of it
+        if [ -n "$limit" ]; then
+            (
+                sleep "$limit"
+                [ -f /result/rc ] && exit 0
+                : > /result/timed_out
+                pg=$(cat /result/jobpid 2>/dev/null)
+                [ -n "$pg" ] || exit 0
+                if [ -n "$jobns" ]; then
+                    jobkill TERM "$pg"; sleep 3; jobkill KILL "$pg"; sleep 1
+                else
+                    kill -TERM -"$pg" 2>/dev/null; sleep 3
+                fi
+                kill -KILL -"$pg" 2>/dev/null
+            ) &
+            watchdog=$!
+        fi
+        if [ -n "$jobns" ]; then
+            # the job's stderr goes in on fd 3 and pid 1 there puts it back. this
+            # shell says Hangup on the stderr it gives unshare when a reboot -f
+            # ends the namespace, so that one goes nowhere
+            if [ "$proto" = 2 ]; then
+                # fd 4 is init's jobrc, the one way the exit code gets out
+                # shellcheck disable=SC2016
+                { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m -p -f --propagation shared --mount-proc /bin/sh /sbin/burner-init jobns 2 "$1"' sh "$user" < "$stdin" 3>&2 4>/result/jobrc 2>/dev/null; jobend $?; strays; } 2>&1 | capture
             else
-                kill -TERM -"$pg" 2>/dev/null; sleep 3
+                # shellcheck disable=SC2016
+                { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m -p -f --propagation shared --mount-proc /bin/sh /sbin/burner-init jobns' < "$stdin" 3>&2 2>/dev/null; jobend $?; strays; } 2>&1 | capture
             fi
-            kill -KILL -"$pg" 2>/dev/null
-        ) &
-        watchdog=$!
+        else
+            # shellcheck disable=SC2016
+            { setsid /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; exec /bin/sh /job/run.sh' sh "$user" < "$stdin"; echo $? > /result/rc; strays; } 2>&1 | capture
+        fi
+        [ -n "${watchdog:-}" ] && kill "$watchdog" 2>/dev/null
+        live=$(wc -c < /result/head 2>/dev/null || echo 0)
+        read -r total n < /result/total 2>/dev/null || { total=0; n=0; }
+        last=""
+        [ "$live" -gt 0 ] && last=$(tail -c 1 /result/head | od -An -tx1 | tr -d ' \n')
+        if [ "$live" -gt 0 ] && [ "$last" != 0a ]; then
+            printf '\nBURNER-%s-ENDN\n' "$token"     # N: the newline before the marker is ours, not output
+        else
+            printf 'BURNER-%s-END\n' "$token"
+        fi
+        # the surviving chunks in order, after the head only if nothing between them
+        # was dropped, cut to the last 16M
+        i=$((n > 5 ? n - 5 : 0)); parts=""
+        [ "$i" = 0 ] && parts=/result/head
+        while [ "$i" -lt "$n" ]; do parts="$parts $C/$i"; i=$((i + 1)); done
+        # shellcheck disable=SC2086,SC3040
+        (set -o pipefail; cat $parts | tail -c 16777216 > /result/log.txt) || echo "log assembly failed" > /result/error
+        kept=$(wc -c < /result/log.txt 2>/dev/null || echo 0)
+        [ "$total" -gt "$kept" ] && echo $((total - kept)) > /result/log_skipped
+        rm -rf "$C" /result/head /result/total
+        # the command ran, so a result/fail now can only be one it wrote itself.
+        # in protocol 2 the job can't write one
+        [ "$proto" = 2 ] || rm -f /result/fail
+        [ -f /result/rc ] || echo 125 > /result/rc
     fi
-    if [ -n "$jobns" ]; then
-        # the job's stderr goes in on fd 3 and pid 1 there puts it back. this
-        # shell says Hangup on the stderr it gives unshare when a reboot -f
-        # ends the namespace, so that one goes nowhere
-        # shellcheck disable=SC2016
-        { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m -p -f --propagation shared --mount-proc /bin/sh /sbin/burner-init jobns' < "$stdin" 3>&2 2>/dev/null; jobend $?; strays; } 2>&1 | capture
-    else
-        # shellcheck disable=SC2016
-        { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec /bin/sh /job/run.sh' < "$stdin"; echo $? > /result/rc; strays; } 2>&1 | capture
-    fi
-    [ -n "${watchdog:-}" ] && kill "$watchdog" 2>/dev/null
-    live=$(wc -c < /result/head 2>/dev/null || echo 0)
-    read -r total n < /result/total 2>/dev/null || { total=0; n=0; }
-    last=""
-    [ "$live" -gt 0 ] && last=$(tail -c 1 /result/head | od -An -tx1 | tr -d ' \n')
-    if [ "$live" -gt 0 ] && [ "$last" != 0a ]; then
-        printf '\nBURNER-%s-ENDN\n' "$token"     # N: the newline before the marker is ours, not output
-    else
-        printf 'BURNER-%s-END\n' "$token"
-    fi
-    # the surviving chunks in order, after the head only if nothing between them
-    # was dropped, cut to the last 16M
-    i=$((n > 5 ? n - 5 : 0)); parts=""
-    [ "$i" = 0 ] && parts=/result/head
-    while [ "$i" -lt "$n" ]; do parts="$parts $C/$i"; i=$((i + 1)); done
-    # shellcheck disable=SC2086,SC3040
-    (set -o pipefail; cat $parts | tail -c 16777216 > /result/log.txt) || echo "log assembly failed" > /result/error
-    kept=$(wc -c < /result/log.txt 2>/dev/null || echo 0)
-    [ "$total" -gt "$kept" ] && echo $((total - kept)) > /result/log_skipped
-    rm -rf "$C" /result/head /result/total
-    # the command ran, so a result/fail now can only be one it wrote itself
-    rm -f /result/fail
-    [ -f /result/rc ] || echo 125 > /result/rc
-fi
+}
 
-cd / || halt
-# result + /out straight onto the raw result disk, no copies on scratch
-# a run whose /out didn't make it back has failed, whatever the command returned.
-# if even the small tar fails, the host finds no exit code and fails the run too
-if ! tar -c -f /dev/vdd result out 2>/dev/null; then
-    echo "result over the 256M cap, /out dropped" > /result/error
-    tar -c -f /dev/vdd result 2>/dev/null || echo "burner-init: result disk write failed" > /dev/console
+# result + /out onto the raw result disk
+send_result() {
+    cd / || halt
+    # result + /out straight onto the raw result disk, no copies on scratch
+    # a run whose /out didn't make it back has failed, whatever the command returned.
+    # if even the small tar fails, the host finds no exit code and fails the run too
+    if ! tar -c -f /dev/vdd result out 2>/dev/null; then
+        echo "result over the 256M cap, /out dropped" > /result/error
+        tar -c -f /dev/vdd result 2>/dev/null || echo "burner-init: result disk write failed" > /dev/console
+    fi
+}
+
+mount_stage2
+set_dns
+if grep -q 'burner\.shell=1' /proc/cmdline; then
+    shell_mode
+    halt
 fi
+start_result
+run_job
+send_result
 halt

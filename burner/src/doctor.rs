@@ -542,7 +542,17 @@ fn install(r: &mut Report, cfg: &Config) {
         }
         images += 1;
         let name = e.file_name().to_string_lossy().into_owned();
-        if fs::read(e.path().join("init")).ok().as_deref() != Some(GUEST_INIT) {
+        let init = crate::run::image_proto(cfg, &name);
+        if init.proto < 2 {
+            r.line(
+                Level::Warn,
+                "images",
+                format!(
+                    "image {name} is from before 0.4: no --report, stdout and stderr merged. {}",
+                    crate::run::image_fix(&name)
+                ),
+            );
+        } else if !init.ours {
             r.line(
                 Level::Warn,
                 "images",

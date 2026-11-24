@@ -18,7 +18,7 @@ use serde_json::json;
 use super::admin::VM_DIRS;
 use super::admin::{caller_uid, log_line, remove_tree, teardown};
 use super::console::{Ended, ShellIo, deliver, print_rest, relay, stream, supervise};
-use super::plan::{Input, Plan, RunArgs, image_fix, plan};
+use super::plan::{Input, Plan, RunArgs, flag_checks, image_fix, plan};
 use super::record::{self, Mark, OutputInfo, RunOutcome, ShellEnd, TarInfo, VmInfo};
 use super::{
     Deadline, EXIT_INTERRUPTED, EXIT_SANDBOX, EXIT_TIMEOUT, EXIT_USAGE, Exit, Outcome, exit,
@@ -41,13 +41,18 @@ pub const VMM: &str = "firecracker";
 #[cfg(target_os = "macos")]
 pub const VMM: &str = "libkrun";
 /// the guest init protocol this burner speaks (guest/init has the same number)
-pub const GUEST_PROTO: u32 = 1;
+pub const GUEST_PROTO: u32 = 2;
 /// the oldest one it still boots
 pub const GUEST_PROTO_MIN: u32 = 1;
 
 /// what guest init reads off the kernel line about the run, after the token
 fn guest_words(p: &Plan) -> String {
-    format!(" burner.proto={}", p.proto)
+    let mut w = format!(" burner.proto={}", p.proto);
+    // plan refused --user on an image that can't
+    if p.user && p.proto >= 2 {
+        w += " burner.user=1";
+    }
+    w
 }
 
 /// the resolvers guest init writes into the VM's resolv.conf
@@ -321,6 +326,8 @@ fn run(cfg: &Config, a: &RunArgs) -> Result<u8> {
     // looks up the public address for net.block_public_ip before plan wants it
     #[cfg(target_os = "macos")]
     let _ = super::admin::reap(cfg);
+    flag_checks(a)?;
+    record::set_planned();
     let p = plan(cfg, a)?;
     record::set_vm(VmInfo {
         img: p.img.clone(),
@@ -331,6 +338,8 @@ fn run(cfg: &Config, a: &RunArgs) -> Result<u8> {
         ttl_secs: p.ttl,
         net: p.net.name(),
         tag: Some(p.tag.clone()).filter(|t| t != "-"),
+        guest_proto: Some(p.proto),
+        user: Some(if p.user { "burner" } else { "root" }),
     });
     // the parser reads what a VM wrote, so it must never share an id with one
     #[cfg(target_os = "linux")]
@@ -474,11 +483,9 @@ fn run_vm(
     } = launch(cfg, p, id, &job, net_slot, uid, size)?;
     record::mark(Mark::Launched);
     // an image built with another guest init doesn't say when its shell is
-    // ready for keys, and never writes result/fail or result/ended itself
-    let legacy = fs::read(cfg.paths.root.join("images").join(&p.img).join("init"))
-        .ok()
-        .as_deref()
-        != Some(crate::doctor::GUEST_INIT);
+    // ready for keys, and never writes result/fail or result/ended itself.
+    // from the init copy as plan read it, the read the protocol came from
+    let legacy = p.legacy;
     if legacy {
         let msg = format!(
             "image {} was built with a different guest init, {}",
@@ -719,6 +726,14 @@ fn run_vm(
             if let Some(w) = r.warning {
                 json::note_warning(Kind::Result, w, false);
             }
+            // protocol 2 keeps the control state out of the job's mount
+            // namespace. an image where it couldn't says so, and the job's
+            // word on how it ended counts for less there
+            if p.proto >= 2 && meta.ctl.as_deref() == Some("shared") {
+                let msg = "this image's guest init couldn't keep its control state out of the job's reach (no mount namespace)";
+                json::note_warning(Kind::Result, msg, false);
+                diag.put(format!("burner: {msg}\n").as_bytes(), None);
+            }
             record::set_outcome(r.outcome, r.rc, r.why.map(|(k, m)| (k, m.to_string())));
             // the guest failed before the command ran. its rc of 125 is for
             // burners that don't read result/fail. from an older guest init
@@ -775,13 +790,23 @@ fn run_vm(
                 );
                 json::note_warning(Kind::Result, msg, false);
             }
-            // an image built from another burner's guest init: its results can't be trusted
+            // an image built from another burner's guest init: its results
+            // can't be trusted. a copy that said more than the init speaks
+            // fails here too, never falls back to less
             if meta.rc.is_some() && meta.proto != Some(p.proto) {
-                let msg = format!(
-                    "image {} runs a guest init from another burner version, {}",
-                    p.img,
-                    image_fix(&p.img)
-                );
+                let msg = match meta.proto {
+                    Some(n) if (GUEST_PROTO_MIN..=GUEST_PROTO).contains(&n) => format!(
+                        "image {} says protocol {} but its init speaks {n}, {}",
+                        p.img,
+                        p.proto,
+                        image_fix(&p.img)
+                    ),
+                    _ => format!(
+                        "image {} runs a guest init from another burner version, {}",
+                        p.img,
+                        image_fix(&p.img)
+                    ),
+                };
                 ends(RunOutcome::SandboxError, Kind::Sandbox, msg);
                 code = EXIT_SANDBOX;
             }

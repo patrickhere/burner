@@ -109,6 +109,11 @@ pub fn log(cfg: &Config, a: &LogArgs) -> Result<ExitCode> {
     if !json::on() {
         let mut out = head_line(&k.head) + "\n";
         match &net {
+            _ if k.head.outcome == crate::runlog::REFUSED => {
+                let why = k.head.reason.as_ref().map_or("", |r| r.message.as_str());
+                out += &sanitize(&format!("{}: refused: {why}", k.head.id));
+                out.push('\n');
+            }
             Some(l) => out += &format!("{}: {}", k.head.id, crate::netlog::table(l)),
             None if k.head.net == "none" => {
                 out += &format!("{}: no network (--net none)\n", k.head.id)
@@ -249,11 +254,14 @@ fn head_line(h: &Head) -> String {
 }
 
 /// the exit column: the command's code, or how it ended when it didn't
+/// (refused for a run the image or the limits said no to). an r after it:
+/// the run has a report
 fn exit_word(h: &Head) -> String {
-    match (h.outcome.as_str(), h.rc) {
+    let w = match (h.outcome.as_str(), h.rc) {
         ("exited", Some(rc)) => rc.to_string(),
         (o, _) => o.to_string(),
-    }
+    };
+    if h.report { w + " r" } else { w }
 }
 
 fn command_word(h: &Head, max: usize) -> String {
@@ -319,6 +327,8 @@ mod tests {
             rc: Some(3),
             allowed: Some(6),
             blocked: Some(2),
+            reason: None,
+            report: false,
         }
     }
 
@@ -345,6 +355,16 @@ mod tests {
             "{t}"
         );
         assert_eq!(list_text(&[]), "no runs kept\n");
+        let mut refused = head();
+        refused.outcome = crate::runlog::REFUSED.into();
+        refused.rc = None;
+        refused.exit = 2;
+        let mut report = head();
+        report.report = true;
+        let t = list_text(&[refused, report]);
+        let lines: Vec<&str> = t.lines().collect();
+        assert!(lines[1].contains("  refused  "), "{t}");
+        assert!(lines[2].contains("  3 r      "), "{t}");
     }
 
     #[test]

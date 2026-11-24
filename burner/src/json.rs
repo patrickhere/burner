@@ -36,6 +36,8 @@ pub enum Kind {
     ResultLost,
     NotFound,
     NotOwner,
+    /// the image is from before what was asked for (--user on protocol 1)
+    OldImage,
     StillStopping,
     DoctorFailed,
     Net,
@@ -106,6 +108,8 @@ pub struct Version {
     pub version: &'static str,
     pub schema: u32,
     pub guest_proto: u32,
+    /// every guest protocol it boots, oldest first
+    pub guest_protos: Vec<u32>,
     pub backend: &'static str,
     pub os: &'static str,
     pub arch: &'static str,
@@ -117,6 +121,7 @@ impl Version {
             version: env!("CARGO_PKG_VERSION"),
             schema: SCHEMA,
             guest_proto: crate::run::GUEST_PROTO,
+            guest_protos: (crate::run::GUEST_PROTO_MIN..=crate::run::GUEST_PROTO).collect(),
             backend: crate::run::VMM,
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
@@ -243,9 +248,19 @@ mod tests {
         let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
         assert_eq!(
             keys,
-            ["arch", "backend", "guest_proto", "os", "schema", "version"]
+            [
+                "arch",
+                "backend",
+                "guest_proto",
+                "guest_protos",
+                "os",
+                "schema",
+                "version"
+            ]
         );
         assert_eq!(v["schema"], SCHEMA);
+        assert_eq!(v["guest_proto"], 2);
+        assert_eq!(v["guest_protos"], serde_json::json!([1, 2]));
     }
 
     #[test]

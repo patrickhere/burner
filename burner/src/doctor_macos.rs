@@ -546,6 +546,18 @@ fn images(r: &mut Report, cfg: &Config) {
             ),
         );
     }
+    for n in crate::run::images(cfg) {
+        if crate::run::image_proto(cfg, &n).proto < 2 {
+            r.line(
+                Level::Warn,
+                "images",
+                format!(
+                    "image {n} is from before 0.4: no --report, stdout and stderr merged. {}",
+                    crate::setup::fix_hint(std::slice::from_ref(&n))
+                ),
+            );
+        }
+    }
 }
 
 #[cfg(test)]

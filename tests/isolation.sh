@@ -516,6 +516,49 @@ fi
 
 # ---- 0.4: guest protocol 2, --user, the stand-in and --report (31 and up)
 
+# 31 protocol 2: the control state is init's alone. the job's /result is an
+# empty dir of its own, and nothing it writes there changes how the run ended
+out=$(sudo burner run --img "$IMG" -- 'ls -A /result; [ -e /result/rc ] && echo seen; echo 0 > /result/rc; echo 9 > /result/jobrc; exit 3' </dev/null 2>/dev/null); rc=$?
+sudo burner run --img "$IMG" --json-fd 2 -- 'echo input > /result/fail; echo poweroff > /result/ended; exit 4' </dev/null >/dev/null 2>"$T/ctl.err"; rc4=$?
+oc=$(tail -n 1 "$T/ctl.err" | python3 -I -c 'import json, sys; d = json.load(sys.stdin); print(d["result"]["outcome"], len([w for w in d["warnings"] if "control state" in w["message"]]))' 2>/dev/null)
+[ -z "$out" ] && [ "$rc" = 3 ] && [ "$rc4" = 4 ] && [ "$oc" = "exited 0" ] \
+  && ok "protocol 2: the job sees no control state and can't write it by path (rc $rc, $rc4)" \
+  || bad "protocol 2 control state" "out=$out rc=$rc rc4=$rc4 oc=$oc"
+
+# 33 an image from before 0.4: alpine031, a 0.3.1 build the box keeps a copy
+# of. it runs as it always did, merged; --user is refused before a VM; and a
+# copy that says protocol 2 over that rootfs fails closed, never falls back
+OLD=/var/lib/burner/images/alpine031
+if [ -f "$OLD/rootfs.ext4" ]; then
+    out=$(sudo burner run --img alpine031 -- 'echo out; echo err >&2' </dev/null 2>/dev/null); rc=$?
+    sudo burner run --img alpine031 --user --json-fd 2 -- true </dev/null >/dev/null 2>"$T/old.err"; ru=$?
+    kind=$(tail -n 1 "$T/old.err" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["errors"][0]["kind"])' 2>/dev/null)
+    over=/var/lib/burner/images/alpine031-says2
+    sudo rm -rf "$over"; sudo mkdir -p "$over"
+    sudo ln "$OLD/rootfs.ext4" "$over/rootfs.ext4"
+    sudo install -m 0644 "$SRC/guest/init" "$over/init"
+    msg=$(sudo burner run --img alpine031-says2 -- true </dev/null 2>&1); r2=$?
+    sudo rm -rf "$over"
+    [ "$rc" = 0 ] && [ "$out" = "$(printf 'out\nerr')" ] && [ "$ru" = 2 ] && [ "$kind" = old_image ] \
+      && [ "$r2" = 125 ] && echo "$msg" | grep -q 'says protocol 2 but its init speaks 1' \
+      && ok "an image from before 0.4: merged as before, --user refused (old_image), a copy that says 2 fails 125" \
+      || bad "an image from before 0.4" "rc=$rc out=$out ru=$ru kind=$kind r2=$r2 msg=$msg"
+else
+    echo "SKIP  an image from before 0.4  (no $OLD on this box)"
+fi
+
+# 35 --user: the job runs as the image's burner user, with passwordless sudo,
+# its home as HOME, and /work and /out its own before it starts
+sudo burner run --img "$IMG" --user --result tar --json-fd 2 -- \
+  'id -u; sudo -n id -u; echo "$HOME"; touch /work/w && echo w; echo hi > /out/u' \
+  </dev/null > "$T/user.tar" 2>"$T/user.err"; rc=$?
+got=$(tar -xOf "$T/user.tar" log.txt 2>/dev/null | tr '\n' ' ')
+who=$(tail -n 1 "$T/user.err" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["result"]["vm"]["user"])' 2>/dev/null)
+[ "$rc" = 0 ] && [ "$got" = "1000 0 /home/burner w " ] && [ "$who" = burner ] \
+  && tar -tf "$T/user.tar" 2>/dev/null | grep -qx 'out/u' \
+  && ok "--user runs as burner (1000), sudo works, /out comes back" \
+  || bad "--user" "rc=$rc got=$got user=$who"
+
 # ---- 0.4: debian-systemd and the install gate (50 and up)
 
 # 50 while install.sh holds install.lock (from its swap to its exit) no VM

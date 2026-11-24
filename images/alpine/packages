@@ -3,3 +3,4 @@ git
 curl
 ca-certificates
 bash                # install scripts piped to bash, about 1M
+sudo                # --user runs and install scripts call it, about 3M

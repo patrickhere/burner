@@ -21,8 +21,8 @@ use serde_json::Value;
 use crate::config::{Config, Log};
 use crate::ledger::valid_id;
 use crate::netlog::NetLog;
-use crate::run::RunArgs;
 use crate::run::record::{Finished, RunOutcome, RunResult};
+use crate::run::{EXIT_USAGE, RunArgs};
 
 /// the head's version: it goes up when a field changes or goes away
 pub const RECORD: u32 = 1;
@@ -93,7 +93,29 @@ pub struct Head {
     /// null without one
     pub allowed: Option<u64>,
     pub blocked: Option<u64>,
+    /// why a refused run was refused, in burner's words. left out of every
+    /// other record, so those read the same as 0.3.1's
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Reason>,
+    /// the run asked for --report
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub report: bool,
 }
+
+/// a refused run's errors[0]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Reason {
+    pub kind: String,
+    pub message: String,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// the outcome a refused run's record has, with a null result
+pub const REFUSED: &str = "refused";
 
 /// called once at the end of every run and shell, just before the json goes
 /// out. it never fails the run, prints, or notes json errors: a record that
@@ -101,11 +123,16 @@ pub struct Head {
 pub fn keep(e: Ended) -> bool {
     match e {
         Ended::Here { cfg, args, fin } => {
-            let Some(r) = &fin.result else { return false };
-            match keep_here(cfg, args, fin) {
+            let kept = match (&fin.result, fin.refused) {
+                (Some(_), _) => keep_here(cfg, args, fin),
+                (None, true) => keep_refused(cfg, args, fin),
+                (None, false) => return false,
+            };
+            match kept {
                 Ok(kept) => kept,
                 Err(err) => {
-                    crate::sys::syslog(&format!("{}: couldn't keep the run log: {err}", r.id));
+                    let id = fin.id.as_deref().unwrap_or("a refused run");
+                    crate::sys::syslog(&format!("{id}: couldn't keep the run log: {err}"));
                     false
                 }
             }
@@ -172,6 +199,8 @@ fn keep_here(cfg: &Config, args: &RunArgs, fin: &Finished) -> io::Result<bool> {
         rc: fin.rc.map(i64::from),
         allowed: summary.map(|s| s.allowed),
         blocked: summary.map(|s| s.blocked),
+        reason: None,
+        report: args.report(),
     };
     let result = serde_json::to_value(r)?;
     let logs = machine_dir(cfg);
@@ -179,7 +208,81 @@ fn keep_here(cfg: &Config, args: &RunArgs, fin: &Finished) -> io::Result<bool> {
     let dir = logs.join(owner.to_string());
     private_dir(&dir)?;
     store(&dir, &r.id, &head, &result, &cfg.log, true)?;
-    Ok(cfg.log.keep_runs > 0 && cfg.log.keep_days > 0)
+    Ok(keeps(&cfg.log))
+}
+
+/// none of the three caps is 0
+fn keeps(l: &Log) -> bool {
+    l.keep_runs > 0 && l.keep_days > 0 && keep_mib(l) > 0
+}
+
+/// log.keep_mib, or its default
+fn keep_mib(l: &Log) -> u32 {
+    l.keep_mib.unwrap_or(crate::config::KEEP_MIB)
+}
+
+/// a store never writes past this much free space on its filesystem, the
+/// 1 GiB a VM's disks keep free too
+const STORE_FREE: u64 = 1 << 30;
+
+/// a run refused after its flags were fine (an unknown image, a size or
+/// --net past the limits, an input that never ended): a head with the
+/// reason and a null result. a run refused before it had an id gets one for
+/// the record only, which never named a VM; the run's own json keeps its
+/// null id
+fn keep_refused(cfg: &Config, args: &RunArgs, fin: &Finished) -> io::Result<bool> {
+    let logs = machine_dir(cfg);
+    private_dir(&logs)?;
+    let owner = caller_uid();
+    let dir = logs.join(owner.to_string());
+    private_dir(&dir)?;
+    let id = match fin.id.as_deref().filter(|i| valid_id(i)) {
+        Some(id) => id.to_string(),
+        None => loop {
+            let id = format!("burner-{}", crate::sys::random_hex(6)?);
+            let taken = dir.join(format!("{id}.json")).exists()
+                || cfg.paths.root.join("run").join(&id).exists();
+            if !taken {
+                break id;
+            }
+        },
+    };
+    let reason = fin.reason.as_ref().map(|p| Reason {
+        kind: outcome_word(serde_json::to_value(p.kind).ok()),
+        message: text(&p.message, 300),
+    });
+    let head = Head {
+        record: RECORD,
+        burner: env!("CARGO_PKG_VERSION").into(),
+        id: id.clone(),
+        host: None,
+        shell: args.is_shell(),
+        command: command_of(&args.command()),
+        img: text(args.img(), 64),
+        net: text(args.net(), 16),
+        tag: args.tag().map(|t| text(t, 64)),
+        owner,
+        started_unix: now_unix().saturating_sub(fin.secs.max(0.0) as u64),
+        secs: round3(fin.secs),
+        exit: fin.code,
+        outcome: REFUSED.into(),
+        rc: None,
+        allowed: None,
+        blocked: None,
+        reason,
+        report: args.report(),
+    };
+    store(&dir, &id, &head, &Value::Null, &cfg.log, true)?;
+    Ok(keeps(&cfg.log))
+}
+
+/// a kind word as json has it, cut to what a kind is
+fn outcome_word(v: Option<Value>) -> String {
+    let w = v.as_ref().and_then(Value::as_str).unwrap_or("usage");
+    w.chars()
+        .filter(|c| c.is_ascii_lowercase() || *c == '_')
+        .take(32)
+        .collect()
 }
 
 /// the client's copy of a -H run: the far end's result, cleaned, with this
@@ -216,11 +319,22 @@ fn keep_remote(
         result = Value::Null;
     }
     let said = str_at(&result, &["outcome"]).map(|o| text(&o, 32));
+    // the far end said no after it had an id (its input never ended): a
+    // usage exit with no result is a refusal there, as it is here
+    let refused = outcome.is_none() && said.is_none() && env.is_some() && code == EXIT_USAGE;
     let outcome = match (outcome, said) {
         (Some(o), _) => outcome_name(o),
         (None, Some(o)) => o,
+        (None, None) if refused => REFUSED.into(),
         (None, None) => "remote_error".into(),
     };
+    let reason = env
+        .and_then(|e| e.pointer("/errors/0"))
+        .filter(|_| refused)
+        .map(|p| Reason {
+            kind: outcome_word(p.get("kind").cloned()),
+            message: text(p.get("message").and_then(Value::as_str).unwrap_or(""), 300),
+        });
     let rc = result
         .get("rc")
         .and_then(Value::as_i64)
@@ -260,6 +374,8 @@ fn keep_remote(
         rc,
         allowed: log.as_ref().map(|l| l.summary.allowed),
         blocked: log.as_ref().map(|l| l.summary.blocked),
+        reason,
+        report: args.report(),
     };
     // the far end's line was capped on the way in; this is the cap on disk
     if serde_json::to_vec(&result)?.len() > RECORD_CAP - HEAD_CAP {
@@ -277,7 +393,7 @@ fn keep_remote(
         &cfg.log,
         false,
     )?;
-    Ok(cfg.log.keep_runs > 0 && cfg.log.keep_days > 0)
+    Ok(keeps(&cfg.log))
 }
 
 /// a record goes in whole or not at all: written aside under a name of its
@@ -291,7 +407,15 @@ fn store(
     keep: &Log,
     replace: bool,
 ) -> io::Result<()> {
-    if keep.keep_runs > 0 && keep.keep_days > 0 {
+    // the log never fills the disk the VMs need: skipped, said in syslog
+    let low = crate::sys::free_bytes(dir).is_ok_and(|f| f < STORE_FREE);
+    if low && keeps(keep) {
+        crate::sys::syslog(&format!(
+            "{}: not kept in the run log, under 1 GiB free",
+            head.id
+        ));
+    }
+    if keeps(keep) && !low {
         let mut b = serde_json::to_vec(head)?;
         if b.len() >= HEAD_CAP {
             return Err(io::Error::other("the record's head is too long"));
@@ -331,17 +455,24 @@ fn store(
 }
 
 /// one owner's records: the newest keep_runs, none older than keep_days,
+/// the newest ones up to keep_mib (the newest one always, unless it's 0),
 /// and no leftovers of a write that didn't finish
 fn prune_dir(dir: &Path, keep: &Log) {
     let max_age = Duration::from_secs(u64::from(keep.keep_days) * 86_400);
+    let max_bytes = u64::from(keep_mib(keep)) << 20;
     let mut records = Vec::new();
+    let mut sizes = std::collections::HashMap::new();
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let Some(t) = e.metadata().and_then(|m| m.modified()).ok() else {
+        let Some(m) = e.metadata().ok() else {
+            continue;
+        };
+        let Some(t) = m.modified().ok() else {
             continue;
         };
         let name = e.file_name();
         let name = name.to_string_lossy();
         if record_name(&name).is_some() {
+            sizes.insert(e.path(), m.len());
             records.push((t, e.path()));
         } else if name.starts_with("burner-")
             && name.ends_with(".new")
@@ -351,9 +482,12 @@ fn prune_dir(dir: &Path, keep: &Log) {
         }
     }
     newest_first(&mut records);
+    let mut bytes = 0u64;
     for (i, (t, p)) in records.into_iter().enumerate() {
         let old = t.elapsed().is_ok_and(|a| a > max_age);
-        if i >= keep.keep_runs as usize || old {
+        bytes = bytes.saturating_add(sizes.get(&p).copied().unwrap_or(0));
+        let big = max_bytes == 0 || (i > 0 && bytes > max_bytes);
+        if i >= keep.keep_runs as usize || old || big {
             let _ = fs::remove_file(p);
         }
     }
@@ -798,6 +932,11 @@ fn read(path: &Path, s: &Source) -> Option<Kept> {
         if !(result.is_null() || result.is_object() && same) {
             return None;
         }
+    } else if head.outcome == REFUSED {
+        // a refused run never had a result, and only it has none
+        if !result.is_null() || head.reason.is_none() {
+            return None;
+        }
     } else {
         // burner's own: read with the types it was written from
         let r: RunResult = serde_json::from_value(result.clone()).ok()?;
@@ -831,9 +970,18 @@ pub(crate) fn lenient_head(mut v: Value) -> Option<Head> {
         "rc",
         "allowed",
         "blocked",
+        "reason",
+        "report",
     ];
     o.retain(|k, _| known.contains(&k.as_str()));
+    if let Some(r) = o.get_mut("reason").and_then(Value::as_object_mut) {
+        r.retain(|k, _| k == "kind" || k == "message");
+    }
     let mut h: Head = serde_json::from_value(v).ok()?;
+    h.reason = h.reason.map(|r| Reason {
+        kind: outcome_word(Some(Value::String(r.kind))),
+        message: text(&r.message, 300),
+    });
     h.burner = text(&h.burner, 32);
     h.host = h.host.map(|x| text(&x, 255));
     h.img = text(&h.img, 64);
@@ -939,6 +1087,8 @@ mod tests {
             rc: Some(0),
             allowed: None,
             blocked: None,
+            reason: None,
+            report: false,
         }
     }
 
@@ -962,6 +1112,8 @@ mod tests {
                 ttl_secs: 600,
                 net: "web",
                 tag: None,
+                guest_proto: Some(2),
+                user: Some("root"),
             }),
             output: None,
             result_tar: None,
@@ -1081,6 +1233,44 @@ mod tests {
     }
 
     #[test]
+    fn keep_mib_prunes_by_size() {
+        let d = tmp("mib");
+        let keep = Log {
+            keep_mib: Some(1),
+            ..Log::default()
+        };
+        // five records of about 400K each: the newest two fit in 1 MiB
+        for i in 0..5 {
+            let mut r = result(&id(i), None);
+            r["guest_result"] = "x".repeat(400 << 10).into();
+            store(&d, &id(i), &head(&id(i), None), &r, &keep, true).unwrap();
+            age(&d.join(format!("{}.json", id(i))), 1000 - i as u64);
+        }
+        prune_dir(&d, &keep);
+        let left: Vec<String> = records_in(&d)
+            .iter()
+            .map(|(_, p)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, [id(4), id(3)].map(|i| format!("{i}.json")));
+        // one record bigger than the cap: the newest is still kept
+        let mut r = result(&id(6), None);
+        r["guest_result"] = "x".repeat(1100 << 10).into();
+        store(&d, &id(6), &head(&id(6), None), &r, &keep, true).unwrap();
+        let left = records_in(&d);
+        assert_eq!(left.len(), 1);
+        assert!(left[0].1.ends_with(format!("{}.json", id(6))));
+        // 0 keeps none
+        let none = Log {
+            keep_mib: Some(0),
+            ..Log::default()
+        };
+        assert!(!keeps(&none) && keeps(&Log::default()));
+        prune_dir(&d, &none);
+        assert!(records_in(&d).is_empty());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn reads_back_strict_and_lenient() {
         let d = tmp("read");
         let keep = Log::default();
@@ -1151,6 +1341,61 @@ mod tests {
         assert!(k.network().is_none());
         // the newest without an id
         assert_eq!(s.find(None).unwrap().head.id, id(2));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn refused_runs() {
+        let d = tmp("refused");
+        let keep = Log::default();
+        let mut h = head(&id(1), None);
+        h.outcome = REFUSED.into();
+        h.exit = 2;
+        h.rc = None;
+        h.reason = Some(Reason {
+            kind: "unknown_image".into(),
+            message: "no image nope".into(),
+        });
+        store(&d, &id(1), &h, &Value::Null, &keep, true).unwrap();
+        // only a refused run has a null result, and only with its reason
+        fs::write(
+            d.join(format!("{}.json", id(2))),
+            line(&head(&id(2), None), &Value::Null),
+        )
+        .unwrap();
+        let mut bare = h.clone();
+        bare.id = id(3);
+        bare.reason = None;
+        fs::write(d.join(format!("{}.json", id(3))), line(&bare, &Value::Null)).unwrap();
+        let mut with = h.clone();
+        with.id = id(4);
+        fs::write(
+            d.join(format!("{}.json", id(4))),
+            line(&with, &result(&id(4), None)),
+        )
+        .unwrap();
+        let s = Store::at(&[(&d, false)]);
+        let all = s.list(|_| true, 10);
+        assert_eq!(all.len(), 1, "{all:?}");
+        let k = s.find(Some(&id(1))).unwrap();
+        assert_eq!(k.head, h);
+        assert!(k.result.is_null() && k.network().is_none());
+        // a record that isn't refused looks as 0.3.1's did: no reason, no report
+        let plain = serde_json::to_value(head(&id(5), None)).unwrap();
+        assert!(plain.get("reason").is_none() && plain.get("report").is_none());
+        let mut r = head(&id(5), None);
+        r.report = true;
+        assert_eq!(serde_json::to_value(&r).unwrap()["report"], true);
+        // a copy's reason is cut to its two words and cleaned
+        let mut hv = serde_json::to_value(&h).unwrap();
+        hv["host"] = "mini".into();
+        hv["reason"] = serde_json::json!({"kind": "A b\u{9b}", "message": "x\u{1b}]0;", "more": 1});
+        let c = lenient_head(hv).unwrap();
+        let why = c.reason.unwrap();
+        assert_eq!(
+            (why.kind.as_str(), why.message.as_str()),
+            ("b", "x\\x1b]0;")
+        );
         fs::remove_dir_all(&d).unwrap();
     }
 
