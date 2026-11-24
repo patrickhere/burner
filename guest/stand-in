@@ -14,6 +14,12 @@ LC_ALL=C
 export LC_ALL
 dir=/run/burner
 units=$dir/units
+# an image booted as protocol 1 (its init copy missing) never set this up:
+# it answers as an image without systemctl did before 0.4, never with a yes
+if [ ! -f "$dir/services" ]; then
+    echo "${0##*/}: not found (burner's stand-in, not set up in this VM)" >&2
+    exit 127
+fi
 
 hex() {
     if [ -z "$1" ]; then

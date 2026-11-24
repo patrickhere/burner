@@ -55,6 +55,22 @@ console_dev() {
 # the image's burner-guest helper, when it was built with one
 GUEST=/usr/libexec/burner/guest
 
+# the systemctl stand-in's state and its log of every call (protocol 2), in
+# 1M of ram that's not on the scratch disk. /run/systemd/system says systemd
+# runs, so debian's package scripts call systemctl (the stand-in) instead of
+# skipping the start. false when the tmpfs didn't mount: the log would sit
+# on the scratch disk out of its cap, and a run doesn't go on then
+stand_in_setup() {
+    mkdir -p /run/burner /run/systemd/system
+    mount -t tmpfs -o size=1m,mode=1777 tmpfs /run/burner 2>/dev/null || return 1
+    # root's calls and the burner user's (--user) go in the one log
+    : > /run/burner/services
+    chmod 0666 /run/burner/services
+    # no sticky bit: a flag root set, the burner user can clear
+    mkdir -p /run/burner/units
+    chmod 0777 /run/burner/units
+}
+
 # $1 as lowercase hex, = when empty: how guest text goes to burner
 hexof() {
     if [ -z "$1" ]; then printf '='; else printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; fi
@@ -315,6 +331,8 @@ shell_mode() {
         return 1
     }
     ti "$term" || ! ti xterm-256color || term=xterm-256color
+    # the stand-in answers in a shell too; you see what it says there
+    grep -q 'burner\.proto=2' /proc/cmdline && stand_in_setup
     # --user: the login shell is the burner user's, in its home
     user=""
     grep -q 'burner\.user=1' /proc/cmdline && user=burner
@@ -404,21 +422,7 @@ start_result() {
     C=/result/chunks; mkdir -p "$C"
     echo "${proto:-$PROTO}" > /result/proto
     if [ "$proto" = 2 ]; then
-        # the systemctl stand-in's state and its log of every call, in 1M of
-        # ram that's not on the scratch disk. /run/systemd/system says
-        # systemd runs, so debian's package scripts call systemctl (the
-        # stand-in) instead of skipping the start
-        mkdir -p /run/burner /run/systemd/system
-        # without it the stand-in's log would sit on the scratch disk, out of
-        # its cap: the run fails instead
-        mount -t tmpfs -o size=1m,mode=1777 tmpfs /run/burner 2>/dev/null \
-            || setup_failed="the systemctl stand-in's tmpfs didn't mount"
-        # root's calls and the burner user's (--user) go in the one log
-        : > /run/burner/services
-        chmod 0666 /run/burner/services
-        # no sticky bit: a flag root set, the burner user can clear
-        mkdir -p /run/burner/units
-        chmod 0777 /run/burner/units
+        stand_in_setup || setup_failed="the systemctl stand-in's tmpfs didn't mount"
     fi
 
     # raw console: no \n -> \r\n, so the live bytes match the log exactly
