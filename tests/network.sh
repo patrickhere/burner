@@ -755,7 +755,7 @@ check $? "burner's dns asks upstream in its own words: one clean question, burne
 json3() { local j=$1; shift; sudo sh -c 'j=$1; shift; exec "$@" 3>"$j"' sh "$j" "$@"; }
 nft_wit() { sudo nft -f - <<'NFT'
 table inet burner_fakewit {
-    chain fwd {
+    chain wit {
         type filter hook forward priority 10; policy accept;
         ip saddr 172.29.217.0/24 counter
     }
