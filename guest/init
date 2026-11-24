@@ -243,8 +243,10 @@ if [ "${1:-}" = jobns ]; then
             /bin/sh /job/run.sh 4>&- 5>&-
         fi
         echo $? >&4
-        # fd 5 is init's strays file (--report)
-        [ -n "${4:-}" ] && left_running >&5 2>/dev/null
+        # fd 5 is init's strays file (--report). only as pid 1 of a pid
+        # namespace of its own: in unit mode the job shares systemd's, and
+        # unit_strays notes what it stops instead
+        [ -n "${4:-}" ] && [ "$$" = 1 ] && left_running >&5 2>/dev/null
     else
         /bin/sh /job/run.sh
         echo $? > /result/jobrc
@@ -688,7 +690,12 @@ run_job() {
         # it says when it's subscribed; one that doesn't within 2s goes, and
         # the report says the listener didn't start
         if [ -n "$report" ] && [ -x "$GUEST" ]; then
-            "$GUEST" procs ${jobns:+--job-ns} /result/procs 2>/dev/null &
+            # --job-ns only when the job has a pid namespace of its own. in
+            # unit mode it shares init's, and every exec there is the job's
+            # or a service's
+            jobpidns=""
+            [ -n "$jobns" ] && [ -n "$pidns" ] && jobpidns=1
+            "$GUEST" procs ${jobpidns:+--job-ns} /result/procs 2>/dev/null &
             procs_pid=$!
             n=0
             while [ ! -e /result/procs.ready ] && [ "$n" -lt 40 ]; do sleep 0.05; n=$((n + 1)); done
@@ -867,7 +874,7 @@ unit_strays() {
         find "$cg" -name cgroup.procs -exec cat {} + > /run/burner-procs 2>/dev/null
         while read -r p; do
             sid "$p" || continue
-            [ "$s" = "$me" ] || { kill -KILL "$p" 2>/dev/null; found=1; }
+            [ "$s" = "$me" ] || { [ -n "${report:-}" ] && stray_note "$p"; kill -KILL "$p" 2>/dev/null; found=1; }
         done < /run/burner-procs
         case $out in pipe:*) ;; *) out="" ;; esac
         for f in ${out:+/proc/[0-9]*/fd/*}; do
@@ -877,7 +884,7 @@ unit_strays() {
             [ "$s" != "$me" ] || continue
             # the write end: O_WRONLY or O_RDWR, the flags' last octal digit
             fl=$(sed -n 's/^flags:[[:space:]]*//p' "/proc/$p/fdinfo/${f##*/}" 2>/dev/null)
-            case $fl in *[12]) kill -KILL "$p" 2>/dev/null; found=1 ;; esac
+            case $fl in *[12]) [ -n "${report:-}" ] && stray_note "$p"; kill -KILL "$p" 2>/dev/null; found=1 ;; esac
         done
         [ -n "$found" ] || break
     done
