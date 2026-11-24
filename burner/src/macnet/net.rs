@@ -1172,8 +1172,12 @@ impl Gw<'_> {
         locals.retain(|k, l| {
             let s = sockets.get::<tcp::Socket>(l.handle);
             if matches!(s.state(), tcp::State::Closed | tcp::State::TimeWait) {
-                match &l.kind {
-                    LocalKind::Fake(sess) => events.send(&sess.bytes_line()),
+                match &mut l.kind {
+                    LocalKind::Fake(sess) => {
+                        for line in sess.done(now) {
+                            events.send(&line);
+                        }
+                    }
                     LocalKind::Dns(_) => res.closed(crate::resolver::From {
                         port: k.0,
                         tcp: true,

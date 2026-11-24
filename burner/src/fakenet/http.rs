@@ -10,6 +10,8 @@ use crate::netlog::{HEADERS, LINE_CAP, Request};
 /// a request line, and all the headers together
 const LINE_MAX: usize = 8 << 10;
 const HEAD_MAX: usize = 16 << 10;
+/// a chunk's size line, with its extensions
+const SIZE_LINE_MAX: usize = 64;
 /// headers read, of which HEADERS are kept
 const HEADERS_READ: usize = 64;
 /// body bytes read and counted before the connection is closed, and kept
@@ -70,11 +72,14 @@ pub struct Http {
 pub type Done = (Request, Option<String>, bool);
 
 /// what reading gave: requests that are whole, and whether to stop
+#[derive(Default)]
 pub struct Read {
     pub done: Vec<Done>,
     /// close the connection once the answers are out: over a cap, a bad
     /// request, or one that asked to
     pub close: bool,
+    /// a head that wasn't a request after all, as sent, for the log
+    pub raw: Vec<u8>,
 }
 
 /// the answer to every request: no body, nothing that says burner
@@ -91,6 +96,18 @@ fn line(buf: &[u8]) -> Option<(&[u8], usize)> {
     let i = buf.iter().position(|&b| b == b'\n')?;
     let l = &buf[..i];
     Some((l.strip_suffix(b"\r").unwrap_or(l), i + 1))
+}
+
+/// what a line of at most max bytes (its LF not counted) gives: the line,
+/// None to wait for more, or Err when it's longer whether it has ended or
+/// not, so where the reads were cut doesn't matter
+fn line_at_most(buf: &[u8], max: usize) -> Result<Option<(&[u8], usize)>, ()> {
+    match line(buf) {
+        Some((_, took)) if took > max + 1 => Err(()),
+        Some(l) => Ok(Some(l)),
+        None if buf.len() > max => Err(()),
+        None => Ok(None),
+    }
 }
 
 fn cut_bytes(b: &[u8], n: usize) -> (&[u8], bool) {
@@ -142,10 +159,7 @@ impl Http {
 
     /// bytes from the guest
     pub fn feed(&mut self, b: &[u8]) -> Read {
-        let mut out = Read {
-            done: Vec::new(),
-            close: false,
-        };
+        let mut out = Read::default();
         if matches!(self.st, St::Done) {
             out.close = true;
             return out;
@@ -168,15 +182,21 @@ impl Http {
                                 .position(|w| w == b"\r\n\r\n")
                                 .map(|i| i + 4),
                         )
-                        .min();
+                        .min()
+                        .filter(|&e| e <= LINE_MAX + HEAD_MAX);
                     let Some(end) = end else {
                         if self.buf.len() > LINE_MAX + HEAD_MAX {
-                            self.bad(&mut out);
+                            // a head that won't end: what it said, cut
+                            // where the cap is, however it came in
+                            let mut b = std::mem::take(&mut self.buf);
+                            b.truncate(LINE_MAX + HEAD_MAX);
+                            self.partial(b, &mut out);
                         }
                         break;
                     };
                     let head: Vec<u8> = self.buf.drain(..end).collect();
                     if !self.head(&head) {
+                        out.raw = head;
                         self.bad(&mut out);
                         break;
                     }
@@ -186,17 +206,15 @@ impl Http {
                     if self.buf.is_empty() {
                         break;
                     }
-                    let n = (left as usize).min(self.buf.len());
-                    self.body(n);
+                    let n = self.body((left as usize).min(self.buf.len()));
                     self.st = St::Body(left - n as u64);
                 }
                 St::ChunkSize => {
-                    let Some((l, took)) = line(&self.buf) else {
-                        if self.buf.len() > 64 {
-                            self.bad(&mut out);
-                        }
+                    let Ok(l) = line_at_most(&self.buf, SIZE_LINE_MAX) else {
+                        self.bad(&mut out);
                         break;
                     };
+                    let Some((l, took)) = l else { break };
                     let hex = l.split(|&b| b == b';').next().unwrap_or(&[]);
                     let size = std::str::from_utf8(hex)
                         .ok()
@@ -216,8 +234,7 @@ impl Http {
                     if self.buf.is_empty() {
                         break;
                     }
-                    let n = (left as usize).min(self.buf.len());
-                    self.body(n);
+                    let n = self.body((left as usize).min(self.buf.len()));
                     self.st = St::Chunk(left - n as u64);
                 }
                 St::ChunkEnd => {
@@ -236,12 +253,11 @@ impl Http {
                     self.st = St::ChunkSize;
                 }
                 St::Trailer => {
-                    let Some((l, took)) = line(&self.buf) else {
-                        if self.buf.len() > HEAD_MAX {
-                            self.bad(&mut out);
-                        }
+                    let Ok(l) = line_at_most(&self.buf, HEAD_MAX) else {
+                        self.bad(&mut out);
                         break;
                     };
+                    let Some((l, took)) = l else { break };
                     let empty = l.is_empty();
                     self.buf.drain(..took);
                     if empty {
@@ -266,8 +282,11 @@ impl Http {
         self.req.as_ref().map_or(0, |r| r.body_bytes)
     }
 
-    /// n body bytes from buf: counted, the first few kept
-    fn body(&mut self, n: usize) {
+    /// up to n body bytes from buf: counted, the first few kept. never
+    /// more than one past BODY_MAX, so the count over the cap is the same
+    /// however the reads came
+    fn body(&mut self, n: usize) -> usize {
+        let n = n.min((BODY_MAX + 1).saturating_sub(self.body_bytes()) as usize);
         let room = BODY_KEPT.saturating_sub(self.body_kept.len());
         self.body_kept
             .extend_from_slice(&self.buf[..n.min(room).min(self.buf.len())]);
@@ -275,6 +294,49 @@ impl Http {
         if let Some(r) = self.req.as_mut() {
             r.body_bytes += n as u64;
         }
+        n
+    }
+
+    /// the guest stopped sending, by closing or going quiet: a request it
+    /// was in the middle of is still a request, kept and marked cut, and a
+    /// head that never ended is read for what it has
+    pub fn end(&mut self) -> Read {
+        let mut out = Read::default();
+        match self.st {
+            St::Done => {}
+            St::Head => {
+                let b = std::mem::take(&mut self.buf);
+                if !b.is_empty() {
+                    self.partial(b, &mut out);
+                }
+            }
+            _ => {
+                self.close = true;
+                if let Some(r) = self.req.as_mut() {
+                    r.cut = true;
+                }
+                self.finish(&mut out);
+            }
+        }
+        self.st = St::Done;
+        out.close = true;
+        out
+    }
+
+    /// a head without its end: a request, cut, if its line and headers
+    /// read as one, else the bytes as they came
+    fn partial(&mut self, b: Vec<u8>, out: &mut Read) {
+        if self.head(&b) {
+            if let Some(r) = self.req.as_mut() {
+                r.cut = true;
+            }
+            self.close = true;
+            self.finish(out);
+        } else {
+            out.raw = b;
+        }
+        self.st = St::Done;
+        out.close = true;
     }
 
     /// not http after all, or over a cap: what there was, if it was a

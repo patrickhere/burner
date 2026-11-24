@@ -950,28 +950,40 @@ pub fn fake_dns(data: &[u8]) {
     lines.into_iter().for_each(reads_back);
 }
 
-/// an http stream as burner's own parser reads it: the same requests
-/// however it's cut, each one a line the collector takes back
+/// an http stream as burner's own parser reads it, then the guest
+/// stopping: the same requests and the same raw bytes however it's cut,
+/// each one a line the collector takes back
 pub fn http_request(data: &[u8]) {
     use crate::fakenet::http::Http;
     let (pieces, body) = cuts(data);
     let mut h = Http::default();
     let whole = h.feed(body);
     let mut h2 = Http::default();
-    let mut split = Vec::new();
+    let (mut split, mut split_raw) = (Vec::new(), Vec::new());
     let mut closed = false;
     for p in &pieces {
         let r = h2.feed(p);
         split.extend(r.done);
+        split_raw.extend(r.raw);
         closed |= r.close;
     }
+    assert!(whole.close || !closed);
+    let (mut done, mut raw) = (whole.done, whole.raw);
+    let end = h.end();
+    assert!(end.close);
+    done.extend(end.done);
+    raw.extend(end.raw);
+    let end = h2.end();
+    split.extend(end.done);
+    split_raw.extend(end.raw);
     assert_eq!(
-        whole.done, split,
+        (&done, &raw),
+        (&split, &split_raw),
         "where the reads were cut changed the requests"
     );
-    assert!(whole.close || !closed);
-    assert!(whole.done.len() <= netlog::REQUESTS);
-    for (req, host, _) in whole.done {
+    assert!(done.len() <= netlog::REQUESTS);
+    assert!(raw.len() <= 24 << 10);
+    for (req, host, _) in done {
         fits_and_reads_back(netlog::Line::Http {
             sport: 1,
             dst: Ipv4Addr::new(172, 29, 217, 1),
@@ -1019,6 +1031,10 @@ pub fn fake_session(data: &[u8]) {
             out.extend(st.out);
             lines.extend(st.lines);
         }
+        // once it's closed, all that's left is its byte counts (which do
+        // depend on the reads: what came with the last one was received)
+        let done = s.done(t0);
+        assert!(matches!(&done[..], [netlog::Line::Bytes { .. }]));
         (out, lines)
     };
     let (out, lines) = run(&[body]);

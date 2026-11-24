@@ -584,8 +584,8 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
             let mut j = 0;
             while j < caught.len() {
                 if caught[j].closing && caught[j].out.is_empty() {
-                    let c = caught.remove(j);
-                    if !log(std::slice::from_ref(&c.s.bytes_line())) {
+                    let mut c = caught.remove(j);
+                    if !log(&c.s.done(now)) {
                         return ExitCode::SUCCESS;
                     }
                     // SAFETY: closing a caught connection's fd we own
