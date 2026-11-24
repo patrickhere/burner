@@ -52,8 +52,9 @@ const PINS: &str = "pins";
 const MAX_DOWNLOAD: u64 = 1 << 30;
 const MAX_UNPACKED: u64 = 4 << 30;
 const STAGE_PREFIX: &str = ".setup-";
-/// the images burner's own release publishes, for each arch
-const IMAGES: [&str; 2] = ["alpine", "debian"];
+/// the images burner's own release publishes, for each arch. setup with no
+/// names fetches alpine, every other one only when it's named
+const IMAGES: [&str; 3] = ["alpine", "debian", "debian-systemd"];
 /// what setup takes as an image name: those, and the ones not built yet
 const NAMES: [&str; 3] = ["alpine", "debian", "debian-systemd"];
 
@@ -70,6 +71,7 @@ fn unbuilt(images: &[String]) -> Option<String> {
 // what tools/build-image puts next to each image
 const ALPINE_DEFAULTS: &str = include_str!("../alpine-defaults.toml");
 const DEBIAN_DEFAULTS: &str = include_str!("../debian-defaults.toml");
+const DEBIAN_SYSTEMD_DEFAULTS: &str = include_str!("../debian-systemd-defaults.toml");
 /// the kernel install.sh pins for aarch64, read from it by build.rs
 #[cfg(target_os = "macos")]
 const KERNEL_SHA256: &str = env!("BURNER_KERNEL_SHA256");
@@ -77,11 +79,11 @@ const KERNEL_SHA256: &str = env!("BURNER_KERNEL_SHA256");
 const MAX_SUMS: u64 = 64 << 10;
 /// where an image the release doesn't have comes from instead
 #[cfg(target_os = "macos")]
-const NOT_IN_RELEASE: &str =
-    "releases before the macOS port have no images, and before 0.3.0 no debian";
+const NOT_IN_RELEASE: &str = "releases before the macOS port have no images, before 0.3.0 no debian, \
+     and before 0.4.0 no debian-systemd";
 #[cfg(target_os = "linux")]
-const NOT_IN_RELEASE: &str = "releases before 0.3.1 have no alpine image and no linux setup. \
-     tools/build-image builds it here instead";
+const NOT_IN_RELEASE: &str = "releases before 0.3.1 have no alpine image and no linux setup, \
+     and before 0.4.0 no debian-systemd. tools/build-image builds it here instead";
 
 #[cfg(target_os = "macos")]
 #[derive(Args)]
@@ -156,6 +158,7 @@ fn wanted(images: &[String]) -> Vec<String> {
 fn defaults(img: &str) -> &'static str {
     match img {
         "debian" => DEBIAN_DEFAULTS,
+        "debian-systemd" => DEBIAN_SYSTEMD_DEFAULTS,
         _ => ALPINE_DEFAULTS,
     }
 }
@@ -982,9 +985,21 @@ mod tests {
         assert!(["x86_64", "aarch64"].contains(&arch));
         assert_eq!(asset("alpine"), format!("alpine-{arch}.ext4.gz"));
         assert_eq!(asset("debian"), format!("debian-{arch}.ext4.gz"));
+        assert_eq!(
+            asset("debian-systemd"),
+            format!("debian-systemd-{arch}.ext4.gz")
+        );
         #[cfg(target_os = "macos")]
         {
             assert_eq!(asset("debian"), "debian-aarch64.ext4.gz");
+            assert_eq!(
+                describe(&asset("debian-systemd")),
+                "the debian-systemd image"
+            );
+            assert_eq!(
+                fix_hint(&["debian-systemd".into()]),
+                "run burner setup debian-systemd"
+            );
             assert_eq!(describe(KERNEL), "the guest kernel");
             assert_eq!(describe(&asset("debian")), "the debian image");
             assert_eq!(
@@ -995,6 +1010,13 @@ mod tests {
         }
         #[cfg(target_os = "linux")]
         assert_eq!(package_list("debian"), format!("debian-{arch}.packages"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            package_list("debian-systemd"),
+            format!("debian-systemd-{arch}.packages")
+        );
+        // debian-systemd is debian with systemd as pid 1: the same defaults
+        assert_eq!(defaults("debian-systemd"), defaults("debian"));
         assert_eq!(wanted(&[]), ["alpine"]);
         assert_eq!(
             wanted(&["debian".into(), "alpine".into(), "debian".into()]),
@@ -1083,14 +1105,16 @@ mod tests {
             .a;
         assert_eq!(a.images, ["alpine", "debian"]);
         assert_eq!(unbuilt(&a.images), None);
-        // a name setup knows, refused until its image is in the release
+        // fetched only when it's named, alone or with others
         let a = Cli::try_parse_from(["setup", "alpine", "debian-systemd"])
             .unwrap()
             .a;
-        assert_eq!(
-            unbuilt(&a.images).as_deref(),
-            Some("burner setup debian-systemd: not yet")
-        );
+        assert_eq!(a.images, ["alpine", "debian-systemd"]);
+        assert_eq!(unbuilt(&a.images), None);
+        let a = Cli::try_parse_from(["setup", "debian-systemd"]).unwrap().a;
+        assert_eq!(unbuilt(&a.images), None);
+        assert_eq!(wanted(&a.images), ["debian-systemd"]);
+        assert_eq!(NAMES, IMAGES);
         for bad in ["ubuntu", "../alpine", "Debian"] {
             let e = Cli::try_parse_from(["setup", bad]).err().unwrap();
             assert_eq!(e.exit_code(), 2, "{bad}");
@@ -1106,8 +1130,12 @@ mod tests {
     #[test]
     fn pins() {
         let h = "7e7f3c7073c36e334e33e8a74ae744cea06c914f0ab9303b9e557e4106840da4";
-        let pins = format!("# the formula's pins\n{h}  debian-aarch64.ext4.gz\n");
+        let g = "0d4b0000000000000000000000000000000000000000000000000000000000e2";
+        let pins = format!(
+            "# the formula's pins\n{h}  debian-aarch64.ext4.gz\n{g}  debian-systemd-aarch64.ext4.gz\n"
+        );
         assert_eq!(sum_for(&pins, &asset("debian")).as_deref(), Some(h));
+        assert_eq!(sum_for(&pins, &asset("debian-systemd")).as_deref(), Some(g));
         assert_eq!(sum_for(&pins, &asset("alpine")), None);
         assert_eq!(sum_for("", &asset("debian")), None);
         assert!(!placeholder(h));
