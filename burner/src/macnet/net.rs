@@ -995,7 +995,16 @@ impl Gw<'_> {
                         };
                         let (o, ls) = self.res.guest_query(from, &msg, now);
                         lines.extend(ls);
-                        res_outs.extend(o);
+                        // an answer for this stream goes on it now, before
+                        // a close below could leave it nowhere to go
+                        for o in o {
+                            match o {
+                                Out::Guest { to, bytes } if to == from => {
+                                    to_stream(&mut l.out, &bytes)
+                                }
+                                o => res_outs.push(o),
+                            }
+                        }
                     }
                     if ended
                         && !self.res.waiting(From {
@@ -1291,11 +1300,8 @@ impl Gw<'_> {
             match o {
                 Out::Guest { to, bytes } if to.tcp => {
                     let key = (to.port, self.args.gateway, 53);
-                    if let Some(l) = self.locals.get_mut(&key)
-                        && l.out.len() + 2 + bytes.len() <= 2 * (2 + 65535)
-                    {
-                        l.out.extend((bytes.len() as u16).to_be_bytes());
-                        l.out.extend(bytes);
+                    if let Some(l) = self.locals.get_mut(&key) {
+                        to_stream(&mut l.out, &bytes);
                     }
                 }
                 Out::Guest { to, bytes } => {
@@ -1386,6 +1392,15 @@ impl Gw<'_> {
                 let _ = s.send_slice(&buf[..n], meta);
             }
         }
+    }
+}
+
+/// a dns answer onto a tcp stream's way out, with its length, while there's
+/// room for it
+fn to_stream(out: &mut Vec<u8>, bytes: &[u8]) {
+    if out.len() + 2 + bytes.len() <= 2 * (2 + 65535) {
+        out.extend((bytes.len() as u16).to_be_bytes());
+        out.extend(bytes);
     }
 }
 
