@@ -501,21 +501,30 @@ const INIT_CAP: u64 = 256 << 10;
 /// anything the guest wrote. a copy that's missing, too big or says nothing
 /// is the oldest protocol, and a number past this burner's is this burner's
 pub(super) fn image_proto(cfg: &Config, img: &str) -> u32 {
-    let path = cfg.paths.root.join("images").join(img).join("init");
+    // one protocol is all this burner speaks yet: nothing to pick, so the
+    // copy isn't even opened, and a run touches what it did in 0.3.1
+    if GUEST_PROTO == GUEST_PROTO_MIN {
+        return GUEST_PROTO;
+    }
+    read_proto(&cfg.paths.root.join("images").join(img).join("init"))
+}
+
+/// what an init copy says, GUEST_PROTO_MIN when it says nothing usable
+fn read_proto(path: &std::path::Path) -> u32 {
     #[cfg(target_os = "macos")]
-    if crate::config::trusted_file(&path).is_err() {
+    if crate::config::trusted_file(path).is_err() {
         return GUEST_PROTO_MIN;
     }
     // only a regular file is opened at all, nonblocking, and checked again
     // on the open fd: nothing put there in between can hold the run up
     use std::os::unix::fs::OpenOptionsExt;
-    if !fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return GUEST_PROTO_MIN;
     }
     let Ok(f) = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(&path)
+        .open(path)
     else {
         return GUEST_PROTO_MIN;
     };
@@ -1003,22 +1012,23 @@ mod tests {
         fs::create_dir_all(&img).unwrap();
         let mut cfg = Config::default();
         cfg.paths.root = d.clone();
-        assert_eq!(image_proto(&cfg, "x"), GUEST_PROTO_MIN, "no copy");
+        assert_eq!(read_proto(&img.join("init")), GUEST_PROTO_MIN, "no copy");
         fs::write(img.join("init"), init).unwrap();
+        assert_eq!(read_proto(&img.join("init")), GUEST_PROTO);
         assert_eq!(image_proto(&cfg, "x"), GUEST_PROTO);
         let mut big = init.to_vec();
         big.resize(INIT_CAP as usize + 1, b'\n');
         fs::write(img.join("init"), big).unwrap();
-        assert_eq!(image_proto(&cfg, "x"), GUEST_PROTO_MIN, "too big");
+        assert_eq!(read_proto(&img.join("init")), GUEST_PROTO_MIN, "too big");
         // a fifo is never waited on, a dir isn't a copy
         fs::remove_file(img.join("init")).unwrap();
         let c = std::ffi::CString::new(img.join("init").to_str().unwrap()).unwrap();
         // SAFETY: a valid C string path
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        assert_eq!(image_proto(&cfg, "x"), GUEST_PROTO_MIN, "fifo");
+        assert_eq!(read_proto(&img.join("init")), GUEST_PROTO_MIN, "fifo");
         fs::remove_file(img.join("init")).unwrap();
         fs::create_dir(img.join("init")).unwrap();
-        assert_eq!(image_proto(&cfg, "x"), GUEST_PROTO_MIN, "dir");
+        assert_eq!(read_proto(&img.join("init")), GUEST_PROTO_MIN, "dir");
         fs::remove_dir_all(&d).unwrap();
     }
 
