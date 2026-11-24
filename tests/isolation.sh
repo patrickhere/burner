@@ -50,7 +50,8 @@ out=$(tar -C "$T/proj" -c . | sudo burner run --img "$IMG" --in tar -- 'cat /wor
 
 # 2b an --in tar with a ../ member. busybox tar drops the ../ and goes on,
 # GNU tar refuses the member and fails, and then the command doesn't run:
-# 125 and input_error. each image's own result, so neither drifts unseen
+# 125 and input_error. each image's own result, so neither drifts unseen.
+# debian-systemd is debian's tar
 python3 -I - "$T/dotdot.tar" <<'EOF'
 import io, sys, tarfile
 t = tarfile.open(sys.argv[1], "w")
@@ -61,7 +62,7 @@ EOF
 out=$(sudo burner run --img "$IMG" --in tar --status-fd 2 -- 'ls /work' < "$T/dotdot.tar" 2>"$T/dotdot.err"); rc=$?
 st=$(tail -n 1 "$T/dotdot.err" | grep -o '"outcome":"[a-z_]*"' | cut -d'"' -f4)
 case $IMG in
-    debian) [ "$rc" = 125 ] && [ "$st" = input_error ] && [ "$out" != "${out#burner: input tar did not unpack}" ] ;;
+    debian|debian-systemd) [ "$rc" = 125 ] && [ "$st" = input_error ] && [ "$out" != "${out#burner: input tar did not unpack}" ] ;;
     *) [ "$rc" = 0 ] && [ "$st" = exited ] && [ "$out" = "$(printf 'ok.txt\nup.txt')" ] ;;
 esac && ok "--in tar with a ../ member: rc $rc, $st" || bad "../ in --in tar" "rc=$rc outcome=$st out=$out $(head -c 200 "$T/dotdot.err")"
 
@@ -422,21 +423,38 @@ e=$(date +%s)
 # ttl) with their own outcome and 125, with the output and /out up to then. a
 # mount the job made on /out still comes back, and a command's own exit 130
 # isn't taken for a poweroff
-s=$(date +%s)
-sudo burner run --img "$IMG" --ttl 60s --result tar --status-fd 2 -- 'echo before; mount -t tmpfs t /out; echo kept > /out/f; poweroff -f; echo after' \
-  </dev/null > "$T/off.tar" 2>"$T/off.err"; r1=$?
-sudo burner run --img "$IMG" --ttl 60s --status-fd 2 -- 'halt -f' </dev/null >/dev/null 2>"$T/halt.err"; r2=$?
-o3=$(sudo burner run --img "$IMG" --ttl 60s --status-fd 2 -- 'echo before; reboot -f; echo after' </dev/null 2>"$T/rb.err"); r3=$?
-o4=$(sudo burner run --img "$IMG" --ttl 60s --status-fd 2 -- 'echo own; exit 130' </dev/null 2>"$T/own.err"); r4=$?
-e=$(date +%s)
-st() { tail -n 1 "$1" | grep -o '"outcome":"[a-z_]*"' | cut -d'"' -f4; }
-[ "$r1" = 125 ] && [ "$(st "$T/off.err")" = poweroff ] && grep -q 'powered the VM off' "$T/off.err" \
-  && [ "$(tar -xOf "$T/off.tar" out/f 2>/dev/null)" = kept ] && [ "$(tar -xOf "$T/off.tar" log.txt 2>/dev/null)" = before ] \
-  && [ "$r2" = 125 ] && [ "$(st "$T/halt.err")" = poweroff ] \
-  && [ "$r3" = 125 ] && [ "$(st "$T/rb.err")" = reboot ] && [ "$o3" = before ] \
-  && [ "$r4" = 130 ] && [ "$(st "$T/own.err")" = exited ] && [ "$o4" = own ] && [ $((e - s)) -le 40 ] \
-  && ok "poweroff, halt and reboot -f end a run right away, /out comes back ($((e - s))s)" \
-  || bad "run poweroff" "off=$r1:$(st "$T/off.err") halt=$r2:$(st "$T/halt.err") reboot=$r3:$(st "$T/rb.err"):$o3 own=$r4:$(st "$T/own.err") secs=$((e - s)) $(tr '\n' ' ' < "$T/off.err" | head -c 200)"
+# debian-systemd's job has no pid namespace around it, so there -f is
+# reboot(2): the VM ends with no result (125), each run well before its ttl.
+# systemd.sh has the rest
+if [ "$IMG" = debian-systemd ]; then
+    late=""
+    for c in 'poweroff -f' 'halt -f' 'reboot -f'; do
+        s=$(date +%s)
+        o=$(sudo burner run --img "$IMG" --ttl 60s --status-fd 2 -- "echo before; $c; sleep 30; echo after" </dev/null 2>"$T/off.err"); r=$?
+        e=$(date +%s)
+        got=$(tail -n 1 "$T/off.err" | grep -o '"outcome":"[a-z_]*"' | cut -d'"' -f4)
+        { [ "$r" = 125 ] && [ "$got" = sandbox_error ] && [ "$(printf '%s\n' "$o" | head -n 1)" = before ] && [ $((e - s)) -le 20 ]; } \
+          || late="$late $c=$r:$got:$((e - s))s"
+    done
+    [ -z "$late" ] && ok "poweroff, halt and reboot -f end a run right away, with no result on $IMG" \
+      || bad "run poweroff" "$late"
+else
+    s=$(date +%s)
+    sudo burner run --img "$IMG" --ttl 60s --result tar --status-fd 2 -- 'echo before; mount -t tmpfs t /out; echo kept > /out/f; poweroff -f; echo after' \
+      </dev/null > "$T/off.tar" 2>"$T/off.err"; r1=$?
+    sudo burner run --img "$IMG" --ttl 60s --status-fd 2 -- 'halt -f' </dev/null >/dev/null 2>"$T/halt.err"; r2=$?
+    o3=$(sudo burner run --img "$IMG" --ttl 60s --status-fd 2 -- 'echo before; reboot -f; echo after' </dev/null 2>"$T/rb.err"); r3=$?
+    o4=$(sudo burner run --img "$IMG" --ttl 60s --status-fd 2 -- 'echo own; exit 130' </dev/null 2>"$T/own.err"); r4=$?
+    e=$(date +%s)
+    st() { tail -n 1 "$1" | grep -o '"outcome":"[a-z_]*"' | cut -d'"' -f4; }
+    [ "$r1" = 125 ] && [ "$(st "$T/off.err")" = poweroff ] && grep -q 'powered the VM off' "$T/off.err" \
+      && [ "$(tar -xOf "$T/off.tar" out/f 2>/dev/null)" = kept ] && [ "$(tar -xOf "$T/off.tar" log.txt 2>/dev/null)" = before ] \
+      && [ "$r2" = 125 ] && [ "$(st "$T/halt.err")" = poweroff ] \
+      && [ "$r3" = 125 ] && [ "$(st "$T/rb.err")" = reboot ] && [ "$o3" = before ] \
+      && [ "$r4" = 130 ] && [ "$(st "$T/own.err")" = exited ] && [ "$o4" = own ] && [ $((e - s)) -le 40 ] \
+      && ok "poweroff, halt and reboot -f end a run right away, /out comes back ($((e - s))s)" \
+      || bad "run poweroff" "off=$r1:$(st "$T/off.err") halt=$r2:$(st "$T/halt.err") reboot=$r3:$(st "$T/rb.err"):$o3 own=$r4:$(st "$T/own.err") secs=$((e - s)) $(tr '\n' ' ' < "$T/off.err" | head -c 200)"
+fi
 
 # 26 ctrl-c while a shell's VM is set up or boots stops it, instead of reaching
 # a guest console with nothing on it yet. early: a fast box boots in under 1s
@@ -580,14 +598,19 @@ fi
 # 34 the systemctl stand-in: it says yes and keeps a pretend state, so the
 # check after enable --now agrees, and a run it answered says so at the end
 # with a services warning, without --report too
-sudo burner run --img "$IMG" --json-fd 2 -- 'systemctl enable --now foo && systemctl is-active foo; systemctl is-enabled bar; echo "rc=$?"; [ -d /run/systemd/system ] && echo sd' \
-  </dev/null > "$T/st.out" 2> "$T/st.err"; rs=$?
-w=$(tail -n 1 "$T/st.err" | python3 -I -c 'import json, sys; print(" ".join(x["message"] for x in json.load(sys.stdin)["warnings"] if x["kind"] == "services"))' 2>/dev/null)
-[ "$rs" = 0 ] && [ "$(tr '\n' ' ' < "$T/st.out")" = "active disabled rc=1 sd " ] \
-  && grep -qx 'burner: the systemctl stand-in got 3 calls and started nothing: enable --now foo, is-active foo, +1 more (--report lists them)' "$T/st.err" \
-  && [ "$w" = "the systemctl stand-in got 3 calls and started nothing" ] \
-  && ok "the systemctl stand-in: enable --now, is-active says active, the end line and the warning" \
-  || bad "the systemctl stand-in" "rc=$rs out=$(tr '\n' ' ' < "$T/st.out") w=$w err=$(grep stand-in "$T/st.err")"
+# debian-systemd has the real systemctl, no stand-in (systemd.sh)
+if [ "$IMG" = debian-systemd ]; then
+    echo "SKIP  the systemctl stand-in  (none on $IMG)"
+else
+    sudo burner run --img "$IMG" --json-fd 2 -- 'systemctl enable --now foo && systemctl is-active foo; systemctl is-enabled bar; echo "rc=$?"; [ -d /run/systemd/system ] && echo sd' \
+      </dev/null > "$T/st.out" 2> "$T/st.err"; rs=$?
+    w=$(tail -n 1 "$T/st.err" | python3 -I -c 'import json, sys; print(" ".join(x["message"] for x in json.load(sys.stdin)["warnings"] if x["kind"] == "services"))' 2>/dev/null)
+    [ "$rs" = 0 ] && [ "$(tr '\n' ' ' < "$T/st.out")" = "active disabled rc=1 sd " ] \
+      && grep -qx 'burner: the systemctl stand-in got 3 calls and started nothing: enable --now foo, is-active foo, +1 more (--report lists them)' "$T/st.err" \
+      && [ "$w" = "the systemctl stand-in got 3 calls and started nothing" ] \
+      && ok "the systemctl stand-in: enable --now, is-active says active, the end line and the warning" \
+      || bad "the systemctl stand-in" "rc=$rs out=$(tr '\n' ' ' < "$T/st.out") w=$w err=$(grep stand-in "$T/st.err")"
+fi
 
 # 35 --user: the job runs as the image's burner user, with passwordless sudo,
 # its home as HOME, and /work and /out its own before it starts
