@@ -23,19 +23,28 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::targets;
+    use super::{host, targets};
 
     fn fuzz_dir() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../fuzz")
     }
 
-    /// the files in fuzz/<kind>/<target>, a dir that isn't there is empty
+    /// the files in fuzz/<kind>/<target>. a dir that isn't there is empty,
+    /// one that won't read fails the test: a crash input must never go
+    /// unreplayed
     fn inputs(kind: &str, target: &str) -> Vec<PathBuf> {
-        let mut v: Vec<PathBuf> = fs::read_dir(fuzz_dir().join(kind).join(target))
-            .into_iter()
-            .flatten()
-            .filter_map(|e| Some(e.ok()?.path()))
-            .filter(|p| p.is_file())
+        let dir = fuzz_dir().join(kind).join(target);
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(e) => panic!("{}: {e}", dir.display()),
+        };
+        let mut v: Vec<PathBuf> = entries
+            .map(|e| {
+                e.unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+                    .path()
+            })
+            .filter(|p| !p.is_dir())
             .collect();
         v.sort();
         v
@@ -51,17 +60,48 @@ mod tests {
         if !in_repo() {
             return;
         }
-        let mut names: Vec<String> = fs::read_dir(fuzz_dir().join("fuzz_targets"))
-            .unwrap()
-            .filter_map(|e| {
-                let p = e.ok()?.path();
-                (p.extension()? == "rs").then(|| p.file_stem()?.to_str().map(String::from))?
-            })
-            .collect();
-        names.sort();
         let mut known: Vec<String> = targets().map(|(n, _)| n.to_string()).collect();
         known.sort();
-        assert_eq!(names, known, "fuzz_targets and fuzzcheck::TARGETS differ");
+        // each target's file, its [[bin]] in fuzz/Cargo.toml, and the check it calls
+        let mut files: Vec<String> = Vec::new();
+        for e in fs::read_dir(fuzz_dir().join("fuzz_targets")).unwrap() {
+            let p = e.unwrap().path();
+            let name = p.file_stem().unwrap().to_str().unwrap().to_string();
+            let src = fs::read_to_string(&p).unwrap();
+            let side = if host::TARGETS.iter().any(|(n, _)| *n == name) {
+                "host"
+            } else {
+                "guest"
+            };
+            assert!(
+                src.contains(&format!("burnervm::fuzzcheck::{side}::{name}(")),
+                "{} doesn't call fuzzcheck::{side}::{name}",
+                p.display()
+            );
+            files.push(name);
+        }
+        files.sort();
+        assert_eq!(files, known, "fuzz_targets and the TARGETS lists differ");
+        let manifest: toml::Table =
+            toml::from_str(&fs::read_to_string(fuzz_dir().join("Cargo.toml")).unwrap()).unwrap();
+        let mut bins: Vec<String> = manifest["bin"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                let name = b["name"].as_str().unwrap();
+                assert_eq!(
+                    b["path"].as_str(),
+                    Some(format!("fuzz_targets/{name}.rs").as_str())
+                );
+                name.to_string()
+            })
+            .collect();
+        bins.sort();
+        assert_eq!(
+            bins, known,
+            "fuzz/Cargo.toml's [[bin]]s and the TARGETS lists differ"
+        );
         for kind in ["seeds", "regressions"] {
             for e in fs::read_dir(fuzz_dir().join(kind)).into_iter().flatten() {
                 let n = e.unwrap().file_name().into_string().unwrap();
