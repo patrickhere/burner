@@ -15,9 +15,13 @@ pub const SERVICES_CAP: u64 = 256 << 10;
 pub const SERVICE_ROWS: usize = 500;
 /// a guest line past this is dropped and counted
 const LINE_CAP: usize = 20 << 10;
-/// the shortest line that parses, `S - - systemd - systemd` and its newline:
-/// no more records than this fit in SERVICES_CAP
+/// the shortest lines that parse, with their newline: `S - - systemd -
+/// systemd` and `S - - stand-in - service`, and the shortest one that's
+/// counted unreadable (a byte and its newline). what fits in SERVICES_CAP
+/// bounds the counts
 const LINE_MIN: u64 = 24;
+const STAND_IN_MIN: u64 = 25;
+const BAD_MIN: u64 = 2;
 /// arguments kept per call, and characters per argument after escaping
 const ARGS: usize = 64;
 const ARG_CHARS: usize = 256;
@@ -245,11 +249,19 @@ pub fn reread(b: &[u8]) -> Option<GuestReport> {
     let counts = if r.services.len() < SERVICE_ROWS {
         r.services_calls == rows && r.stand_in_calls == stand_in_rows
     } else {
-        r.services_calls <= SERVICES_CAP / LINE_MIN
-            && r.stand_in_calls <= r.services_calls
+        r.stand_in_calls <= r.services_calls
             && stand_in_rows <= r.stand_in_calls
             && rows - stand_in_rows <= r.services_calls - r.stand_in_calls
     };
+    // a cut last line has no newline: one byte of slack
+    let bytes = r
+        .stand_in_calls
+        .saturating_mul(STAND_IN_MIN)
+        .saturating_add(
+            (r.services_calls.saturating_sub(r.stand_in_calls)).saturating_mul(LINE_MIN),
+        )
+        .saturating_add(r.services_bad.saturating_mul(BAD_MIN));
+    let counts = counts && r.stand_in_calls <= r.services_calls && bytes <= SERVICES_CAP + 1;
     let fits = r.services.len() <= SERVICE_ROWS && counts && r.services.iter().all(ok_service);
     if !fits {
         return None;
@@ -969,11 +981,27 @@ mod tests {
         let mut forged = services(full.as_bytes(), None, false);
         forged.services_calls = SERVICES_CAP / LINE_MIN + 1;
         assert_eq!(reread(&serde_json::to_vec(&forged).unwrap()), None);
+        let mut forged = services(full.as_bytes(), None, false);
+        forged.stand_in_calls = SERVICES_CAP / STAND_IN_MIN + 1;
+        forged.services_calls = forged.stand_in_calls + 10;
+        assert_eq!(reread(&serde_json::to_vec(&forged).unwrap()), None);
+        let mut forged = services(full.as_bytes(), None, false);
+        forged.services_bad = SERVICES_CAP / BAD_MIN;
+        assert_eq!(reread(&serde_json::to_vec(&forged).unwrap()), None);
+        // a log of nothing but the shortest lines, up to the cap, still reads
+        let short = "S - - stand-in - service\n".repeat((SERVICES_CAP / STAND_IN_MIN) as usize);
+        let r = services(short.as_bytes(), None, false);
+        assert_eq!(r.stand_in_calls, SERVICES_CAP / STAND_IN_MIN);
+        assert_eq!(reread(&serde_json::to_vec(&r).unwrap()), Some(r));
+        let bad = "x\n".repeat((SERVICES_CAP / BAD_MIN) as usize);
+        let r = services(bad.as_bytes(), None, true);
+        assert_eq!(reread(&serde_json::to_vec(&r).unwrap()), Some(r));
         assert_eq!(
             services(b"S - - systemd - systemd\n", None, false).services_calls,
             1
         );
         assert_eq!("S - - systemd - systemd\n".len() as u64, LINE_MIN);
+        assert_eq!("S - - stand-in - service\n".len() as u64, STAND_IN_MIN);
         // the text: systemd's units under their own heading, with their states
         let p = serde_json::json!({"complete": true, "services": [
             {"tool": "systemd", "argv": ["held.service"], "source": "systemd", "states": ["enabled", "running"]},
