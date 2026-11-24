@@ -265,7 +265,8 @@ rm -f /tmp/fail-doctor-0.4.1
 
 # 5.10 a burner from before this release, already waiting for the ledger
 # when the upgrade starts, doesn't know install.lock: it goes first
-( exec 7<> /run/burner/ledger.lock; sleep 5 ) & w=$!
+# in a session of its own, as a burner someone else started would be
+setsid sh -c 'exec 7<> /run/burner/ledger.lock; sleep 5' & w=$!
 s=$(date +%s)
 check "0.4.1 with an old burner waiting for the ledger" inst "$i041"
 e=$(date +%s)

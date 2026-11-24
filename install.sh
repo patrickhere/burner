@@ -135,14 +135,18 @@ unlock_vms() {
     exec 9>&-
     locked=""
 }
-# the processes with the ledger's lock file open, but this script and the
-# subshell that asks: burner commands waiting for it
+# the processes with the ledger's lock file open outside this script's own
+# process group (its subshells hold fd 9 too): burner commands waiting for it
+pgid() { # pid
+    st=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    # shellcheck disable=SC2086 # pid (comm) state ppid pgrp, comm cut off first
+    set -- ${st##*) }
+    echo "$3"
+}
 waiters() {
+    me=$(pgid $$)
     find /proc/[0-9]*/fd -lname "$state/ledger.lock" 2>/dev/null | cut -d/ -f3 | sort -u | while read -r p; do
-        [ "$p" != "$$" ] || continue
-        pp=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$p/status" 2>/dev/null)
-        [ "$pp" != "$$" ] || continue
-        echo "$p"
+        [ "$(pgid "$p")" != "$me" ] && echo "$p"
     done
 }
 # held from the swap until this script exits: burner run and shell don't
