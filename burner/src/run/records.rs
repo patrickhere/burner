@@ -1240,6 +1240,7 @@ fn ok_services(s: &[Service]) -> bool {
     let r = GuestReport {
         services: s.to_vec(),
         services_calls: s.len() as u64,
+        stand_in_calls: s.iter().filter(|r| r.source == "stand-in").count() as u64,
         ..GuestReport::default()
     };
     s.len() <= report::SERVICE_ROWS
@@ -2296,6 +2297,7 @@ mod tests {
         GuestReport {
             services: vec![row; n],
             services_calls: n as u64,
+            stand_in_calls: n as u64,
             ..GuestReport::default()
         }
     }
