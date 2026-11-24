@@ -1,0 +1,2 @@
+#![no_main]
+libfuzzer_sys::fuzz_target!(|d: &[u8]| burnervm::fuzzcheck::guest::report_text(d));

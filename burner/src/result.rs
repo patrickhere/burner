@@ -717,7 +717,12 @@ fn walk_guest<W: Write>(
                 guest.procs_end = Some(read_capped(&mut e, size, 4096)?.0)
             }
             "result/strays" if layout == Layout::Guest => {
-                guest.strays = Some(read_capped(&mut e, size, STRAYS_CAP)?.0)
+                // a list cut here ends in a line no row reads as: incomplete
+                let (mut b, cut) = read_capped(&mut e, size, STRAYS_CAP)?;
+                if cut {
+                    b.extend_from_slice(b"\nMORE\n");
+                }
+                guest.strays = Some(b)
             }
             // the file list is only ever the inspector's: a job's own disk
             // can't carry one

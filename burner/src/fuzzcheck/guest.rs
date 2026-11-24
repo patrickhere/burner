@@ -10,6 +10,8 @@ pub const TARGETS: &[(&str, Check)] = &[
     ("console_frames", console_frames),
     ("guest_report", guest_report),
     ("result_clean2", result_clean2),
+    ("report_copy", report_copy),
+    ("report_text", report_text),
     ("inspect_manifest", inspect_manifest),
     ("guest_procs", guest_procs),
 ];
@@ -126,5 +128,49 @@ pub fn result_clean2(data: &[u8]) {
         let (tar2, log2, err2) = once(&tar).expect("a tar the check wrote passes again");
         assert_eq!((log2, err2), (log, err));
         assert_eq!(tar2, tar);
+    }
+}
+
+/// a -H copy's report as the far end (or anyone editing the file) wrote it:
+/// what's kept is null or an object that checks out again unchanged
+pub fn report_copy(data: &[u8]) {
+    use crate::runlog::{checked_files, checked_processes};
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(data) else {
+        return;
+    };
+    for (part, check) in [
+        (
+            "files",
+            checked_files as fn(Option<&serde_json::Value>) -> serde_json::Value,
+        ),
+        ("processes", checked_processes),
+    ] {
+        let once = check(v.get(part).or(Some(&v)));
+        assert!(once.is_null() || once.is_object());
+        assert_eq!(check(Some(&once)), once, "{part}");
+    }
+}
+
+/// the report's text from any json: no panic, and nothing in it a terminal
+/// would act on once it's through the filter the caller puts it through
+pub fn report_text(data: &[u8]) {
+    use crate::run::report::{Head, lines};
+    let v: serde_json::Value = serde_json::from_slice(data)
+        .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(data).into()));
+    let h = Head {
+        id: "burner-0123456789ab",
+        img: "alpine",
+        command: "sh",
+        stdin: true,
+        host: Some("mini"),
+        exit: 0,
+        outcome: "exited",
+        rc: Some(0),
+        secs: 1.0,
+        net: "none",
+    };
+    for l in lines(&h, &v, None) {
+        let out = crate::output::escape_controls(l.as_bytes());
+        assert!(!out.iter().any(|&b| b < 0x20 || b == 0x7f), "{l:?}");
     }
 }

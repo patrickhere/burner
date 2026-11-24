@@ -399,7 +399,10 @@ start_result() {
         # systemd runs, so debian's package scripts call systemctl (the
         # stand-in) instead of skipping the start
         mkdir -p /run/burner /run/systemd/system
-        mount -t tmpfs -o size=1m,mode=1777 tmpfs /run/burner 2>/dev/null
+        # without it the stand-in's log would sit on the scratch disk, out of
+        # its cap: the run fails instead
+        mount -t tmpfs -o size=1m,mode=1777 tmpfs /run/burner 2>/dev/null \
+            || echo "the systemctl stand-in's tmpfs didn't mount" > /result/error
         # root's calls and the burner user's (--user) go in the one log
         : > /run/burner/services
         chmod 0666 /run/burner/services
@@ -541,7 +544,11 @@ strays() {
 # --report: what strays is about to stop, R PID EXE ARG... as hex, the first
 # 64K of it
 stray_note() {
-    [ "$(wc -c < /result/strays 2>/dev/null || echo 0)" -lt 65536 ] || return 0
+    if [ "$(wc -c < /result/strays 2>/dev/null || echo 0)" -ge 65536 ]; then
+        # past the cap the list says it was cut, once
+        [ -e /result/strays_cut ] || { echo MORE >> /result/strays; : > /result/strays_cut; }
+        return 0
+    fi
     left_note "$1" >> /result/strays
 }
 

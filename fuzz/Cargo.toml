@@ -155,3 +155,17 @@ path = "fuzz_targets/result_clean2.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "report_copy"
+path = "fuzz_targets/report_copy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "report_text"
+path = "fuzz_targets/report_text.rs"
+test = false
+doc = false
+bench = false

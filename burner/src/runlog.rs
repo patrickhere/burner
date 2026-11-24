@@ -407,7 +407,7 @@ fn keep_remote(
 
 /// a far end's `files`, as it would be kept here: null unless it reads as
 /// this burner's shape and passes the same recheck a local one does
-fn checked_files(v: Option<&Value>) -> Value {
+pub(crate) fn checked_files(v: Option<&Value>) -> Value {
     v.filter(|v| v.is_object())
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .and_then(crate::run::records::reread_files)
@@ -415,7 +415,7 @@ fn checked_files(v: Option<&Value>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn checked_processes(v: Option<&Value>) -> Value {
+pub(crate) fn checked_processes(v: Option<&Value>) -> Value {
     v.filter(|v| v.is_object())
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .and_then(crate::run::records::reread_processes)
