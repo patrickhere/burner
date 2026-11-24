@@ -789,7 +789,7 @@ end_job() {
     # debian-systemd: what systemd itself started, after that copy
     [ -z "${UNIT:-}" ] || unit_services
     # every stderr frame is out before the end marker
-    [ -n "${err_pid:-}" ] && wait "$err_pid"
+    [ -n "${err_pid:-}" ] && wait "$err_pid" 2>/dev/null
     live=$(wc -c < /result/head 2>/dev/null || echo 0)
     { read -r total n < /result/total; } 2>/dev/null || { total=$live; n=0; }
     last=""
@@ -965,8 +965,10 @@ unit_mode() {
     rm -f /run/burner-ran
     { echo 0 > /proc/self/oom_score_adj; run_job; : > /run/burner-ran; } &
     rj=$!
-    # a trap ends wait early: wait again until the run's gone
-    while ! wait "$rj" && kill -0 "$rj" 2>/dev/null; do :; done
+    # a trap ends wait early: wait again until the run's gone. a run that
+    # systemd-shutdown killed (-f) makes wait say Terminated on stderr, which
+    # is the console here and would land in the job's output
+    while ! wait "$rj" 2>/dev/null && kill -0 "$rj" 2>/dev/null; do :; done
     case $ending in
         l) halt ;;
         p | r)
