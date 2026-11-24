@@ -391,6 +391,8 @@ it only ever runs `burner` (or `$BURNER`), on linux through sudo when you're not
 
 `tests/remote.sh` tests `burner -H` over ssh to a private sshd on localhost, all of it in a temp dir. `--fake-only` puts a stand-in burner on the far end (hostile records, escapes, tars, a shell that hangs) and runs anywhere, a mac included; without it the real burner runs there too, booting alpine. run it as yourself, not root.
 
+every parser that reads bytes from a guest or a far end is fuzzed: result tars, the console and terminal filter, dns, the network log's lines, what `-H` gets back, and macnet's frames. `cargo test` replays every input in `fuzz/seeds` and `fuzz/regressions` on stable, so a crash saved under `fuzz/regressions/TARGET` is a test from then on. github fuzzes each target for ten minutes a night; `tools/fuzz TARGET [MINUTES]` does the same locally, with the nightly named in `fuzz/nightly` and cargo-fuzz installed.
+
 both VM suites run on github's kvm runners on every push to main, once on alpine and once on debian, and on a dedicated box with a LAN and vpns.
 
 ## license
