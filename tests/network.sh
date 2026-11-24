@@ -543,7 +543,7 @@ awk -v d="$down" -v u="$up" 'BEGIN{exit !(d > 500000 && d < 3300000 && u > 30000
 
 # debian: apt-get update, the thing people use it for, works with --net web
 # and fails with --net none, where it would otherwise only warn
-if [ "$IMG" = debian ]; then
+if [ "${IMG%%-*}" = debian ]; then
     w=$(sudo burner run --img "$IMG" --net web --log none --ttl 300s -- 'apt-get update -qq --error-on=any >/dev/null 2>&1; echo $?' </dev/null 2>&1)
     n=$(sudo burner run --img "$IMG" --ttl 120s -- 'timeout 60 apt-get update -qq --error-on=any >/dev/null 2>&1; echo $?' </dev/null 2>&1)
     [ "$w" = 0 ] && [ "$n" = 100 ] && ok "apt-get update works with --net web, fails with --net none" \
@@ -560,6 +560,21 @@ fi
 # ---- 0.4: the report's network part and the time at net.rate
 
 # ---- 0.4: debian-systemd
+
+# a service the job starts is on the same network and in the same log as
+# the job: what it reaches and what's blocked for it. 169.254.169.254 is
+# blocked on every host, github is a web site
+if [ "$IMG" = debian-systemd ]; then
+    sudo burner run --img "$IMG" --net web --ttl 60s --json-fd 2 -- \
+      'systemd-run --unit=probe --wait --quiet sh -c "curl -s -m 5 -o /dev/null http://169.254.169.254/; curl -s -m 10 -o /dev/null -w %{http_code} https://github.com > /root/code"; cat /root/code' \
+      </dev/null > "$T/sd.out" 2> "$T/sd.err"; rc=$?
+    id=$(run_id "$T/sd.err")
+    sudo burner log "$id" --json > "$T/sd.log" 2>/dev/null
+    [ "$rc" = 0 ] && [ "$(cat "$T/sd.out")" = 200 ] \
+      && logq "$T/sd.log" verdict=blocked kind=conn dst=169.254.169.254 port=80 \
+      && ok "a service the job started: github through --net web, metadata blocked and in the run's log" \
+      || bad "service network" "rc=$rc out=$(head -c 100 "$T/sd.out") $(tail -c 200 "$T/sd.err")"
+fi
 
 # cleanup: no taps, set elements or state left
 sleep 1

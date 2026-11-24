@@ -1,7 +1,7 @@
-# both VM suites on github's own linux runners, which have kvm, once against
-# the alpine image and once against debian. install.sh, the image build and
-# the suites run exactly as they would on anyone's box. the dedicated box
-# still runs them too, on a host with a LAN and vpns
+# both VM suites on github's own linux runners, which have kvm, once for each
+# image the release ships: alpine, debian and debian-systemd. install.sh, the
+# image build and the suites run exactly as they would on anyone's box. the
+# dedicated box still runs them too, on a host with a LAN and vpns
 name: vm suites
 
 on:
@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        img: [alpine, debian]
+        img: [alpine, debian, debian-systemd]
     name: suites (${{ matrix.img }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -68,6 +68,13 @@ jobs:
           sudo iptables -I DOCKER-USER -s 172.29.217.0/24 -o "$up" -j ACCEPT
           sudo iptables -I DOCKER-USER -d 172.29.217.0/24 -i "$up" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
           sudo ./install.sh
+      # the guest helper the release puts in every image, static
+      - name: burner-guest
+        run: |
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p burner-guest --target x86_64-unknown-linux-gnu
+          f=target/x86_64-unknown-linux-gnu/release/burner-guest
+          file "$f" | tee /dev/stderr | grep -qE 'statically linked|static-pie linked'
+          echo "BURNER_GUEST=$PWD/$f" >> "$GITHUB_ENV"
       - id: image
         run: tools/build-image "$IMG"
       # apt checks the snapshot against images/debian/keys.asc and nothing
@@ -109,3 +116,8 @@ jobs:
       # boots alpine, which only the alpine leg builds
       - if: always() && steps.image.outcome == 'success' && matrix.img == 'alpine'
         run: bash tests/remote.sh
+      # what only an image with systemd as pid 1 does: units, poweroff and
+      # reboot through systemd, a boot that leaves nothing behind. its boot
+      # time is printed here, and only a gate on the dedicated box
+      - if: always() && steps.image.outcome == 'success' && matrix.img == 'debian-systemd'
+        run: sudo bash tests/systemd.sh
