@@ -615,11 +615,15 @@ s=$(date +%s)
 o2=$(sudo burner run --img "$IMG" -- 'echo started' </dev/null 2>"$T/gate.err"); r2=$?
 e=$(date +%s)
 wait "$gate"
+# there and nobody holding it: no wait at all
+sudo test -e "$st_dir/install.lock" || { sudo flock "$st_dir/install.lock" true; }
+j2=$(sudo burner run --img "$IMG" --no-wait --json -- true </dev/null 2>/dev/null); r3=$?
 [ -n "$had_gate" ] || sudo rm -f "$st_dir/install.lock"
-[ "$r1" = 125 ] && jq_is "$j" '.errors[0].kind == "busy" and (.errors[0].message | test("being installed"))' \
+[ "$r3" = 0 ] && jq_is "$j2" '.ok' \
+  && [ "$r1" = 125 ] && jq_is "$j" '.errors[0].kind == "busy" and (.errors[0].message | test("being installed"))' \
   && [ "$r2" = 0 ] && [ "$o2" = started ] && grep -q 'waiting for a slot (burner is being installed)' "$T/gate.err" && [ $((e - s)) -ge 4 ] \
   && ok "a held install.lock: --no-wait is busy, a run waits for it ($((e - s))s)" \
-  || bad "install gate" "no-wait=$r1 run=$r2:$o2 secs=$((e - s)) $(printf '%s' "$j" | head -c 200) $(head -c 200 "$T/gate.err")"
+  || bad "install gate" "no-wait=$r1 run=$r2:$o2 free=$r3 secs=$((e - s)) $(printf '%s' "$j" | head -c 200) $(head -c 200 "$T/gate.err")"
 
 if clean_state; then ok "no leftover jails, state files or cgroups"; else bad "leftovers" "$(sudo ls /var/lib/burner/jail/firecracker/ /run/burner/vms/)"; fi
 echo "---- $pass passed, $fail failed"

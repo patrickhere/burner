@@ -9,8 +9,11 @@ src=${1:?usage: tests/install.sh TREE, as root in a throwaway container}
 [ -e /.dockerenv ] || [ -n "${BURNER_INSTALL_TESTS_HERE:-}" ] \
     || { echo "tests/install.sh installs over this machine, run it in a container" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "run as root, in a container" >&2; exit 2; }
+# root's, as sudo gives it, wherever this runs (a burner VM's job has less)
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+[ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd
 apt-get update -qq >/dev/null
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates sudo iproute2 nftables conntrack e2fsprogs >/dev/null 2>&1 \
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates sudo passwd iproute2 nftables conntrack e2fsprogs >/dev/null 2>&1 \
     || { echo "couldn't install the tools install.sh needs" >&2; exit 1; }
 install -m 0755 "$src/tests/install/fake-systemctl" /usr/local/sbin/systemctl
 pass=0 fail=0
@@ -24,7 +27,7 @@ fails() { # name, then a command that must fail
     n=$1; shift
     if "$@" >/tmp/check.out 2>&1; then bad "$n" "it went through: $(tail -c 300 /tmp/check.out | tr '\n' ' ')"; else ok "$n"; fi
 }
-S=/usr/local/share/burner R=/etc/sudoers.d/burner
+S=/usr/local/share/burner R=/etc/sudoers.d/burner A=$(uname -m)
 get() { BURNER_VERSION=$1 sh /tmp/get.sh "${@:2}" > /tmp/get.log 2>&1; }
 
 sh "$src/tests/install/make-releases.sh" "$src" || { echo "no releases"; exit 1; }
@@ -34,7 +37,7 @@ useradd -m alice; useradd -m bob
 # 1 fresh install with --allow
 check "fresh install with --allow alice" get v0.3.1 --allow alice
 check "the release's SHA256SUMS is kept in /var/lib/burner" cmp /var/lib/burner/SHA256SUMS /rel/v0.3.1/SHA256SUMS
-check "current is v0.3.1" test "$(readlink $S/current)" = burner-v0.3.1-x86_64-linux
+check "current is v0.3.1" test "$(readlink $S/current)" = burner-v0.3.1-$A-linux
 check "alpine came from burner setup, against the kept sums" grep -qx kept /var/lib/burner/images/alpine/rootfs.ext4
 fails "no debian without asking" test -e /var/lib/burner/images/debian
 check "completions for bash, zsh and fish" grep -q 'bash completions for burner 0.3.1' /usr/local/share/bash-completion/completions/burner
@@ -57,7 +60,7 @@ fails "bob has no rule" sudo -l -U bob /usr/local/bin/burner ls
 touch /tmp/fake-vm
 fails "get.sh stops with VMs running" get v0.3.2
 check "  and says so" grep -q 'VMs are running' /tmp/get.log
-check "  and current didn't move" test "$(readlink $S/current)" = burner-v0.3.1-x86_64-linux
+check "  and current didn't move" test "$(readlink $S/current)" = burner-v0.3.1-$A-linux
 check "  and is whole" test -x "$S/current/install.sh" -a -s "$S/current/SHA256SUMS"
 touch /tmp/fake-vm
 fails "reinstalling the same release with VMs running" get v0.3.1
@@ -73,7 +76,7 @@ rm -f /tmp/fake-vm
 : > /tmp/fake-burner.calls
 check "get.sh again once they've stopped" get v0.3.2
 check "  brings alpine up to the new release" grep -qx 'setup alpine' /tmp/fake-burner.calls
-check "current v0.3.2, previous v0.3.1" test "$(readlink $S/current) $(readlink $S/previous)" = "burner-v0.3.2-x86_64-linux burner-v0.3.1-x86_64-linux"
+check "current v0.3.2, previous v0.3.1" test "$(readlink $S/current) $(readlink $S/previous)" = "burner-v0.3.2-$A-linux burner-v0.3.1-$A-linux"
 check "the rule follows the upgrade, alice still in it" grep -qx '# users: alice' $R
 touch /tmp/fail-setup
 fails "an upgrade whose image fetch fails" get v0.3.3
@@ -86,10 +89,10 @@ check "  brings alpine along though it's on v0.3.3 already" grep -qx 'setup alpi
 check "  and the mark is gone" test ! -e "$S/.refresh-images"
 check "  a man page for a command that's gone goes" test ! -e /usr/local/share/man/man1/burner-gone.1
 check "  completions are v0.3.3's" grep -q 'burner 0.3.3' /usr/local/share/bash-completion/completions/burner
-check "current v0.3.3, previous v0.3.2, v0.3.1 gone" test "$(readlink $S/current) $(readlink $S/previous) $(ls -d $S/burner-v* | wc -l)" = "burner-v0.3.3-x86_64-linux burner-v0.3.2-x86_64-linux 2"
-check "reinstalling the same release keeps previous" sh -c "BURNER_VERSION=v0.3.3 sh /tmp/get.sh >/tmp/get.log 2>&1 && test \"\$(readlink $S/previous)\" = burner-v0.3.2-x86_64-linux"
+check "current v0.3.3, previous v0.3.2, v0.3.1 gone" test "$(readlink $S/current) $(readlink $S/previous) $(ls -d $S/burner-v* | wc -l)" = "burner-v0.3.3-$A-linux burner-v0.3.2-$A-linux 2"
+check "reinstalling the same release keeps previous" sh -c "BURNER_VERSION=v0.3.3 sh /tmp/get.sh >/tmp/get.log 2>&1 && test \"\$(readlink $S/previous)\" = burner-v0.3.2-$A-linux"
 # a get.sh killed between switch's two moves: the next run puts it back
-mv -T "$S/burner-v0.3.3-x86_64-linux" "$S/.old"
+mv -T "$S/burner-v0.3.3-$A-linux" "$S/.old"
 check "a release left in .old: get.sh goes through" get v0.3.3
 check "  and it came back" test -x "$S/current/install.sh" -a ! -e "$S/.old"
 check "--debian fetches debian" get v0.3.3 --debian
@@ -163,8 +166,8 @@ manifest() {
     ls /tmp/units
 }
 rel() { # version: the release unpacked, as someone runs its install.sh by hand
-    rm -rf "/tmp/rel-$1" && mkdir "/tmp/rel-$1" && tar -xzf "/rel/v$1/burner-v$1-x86_64-linux.tar.gz" -C "/tmp/rel-$1"
-    echo "/tmp/rel-$1/burner-v$1-x86_64-linux/install.sh"
+    rm -rf "/tmp/rel-$1" && mkdir "/tmp/rel-$1" && tar -xzf "/rel/v$1/burner-v$1-$A-linux.tar.gz" -C "/tmp/rel-$1"
+    echo "/tmp/rel-$1/burner-v$1-$A-linux/install.sh"
 }
 i041=$(rel 0.4.1)
 gate_free() { flock -n /run/burner/install.lock true; }
@@ -188,7 +191,7 @@ check "  0.4.1's new man page gone" test ! -e /usr/local/share/man/man1/burner-n
 
 # 5.8 the same through get.sh: current stays the old release
 fails "get.sh v0.4.1 whose burner-net fails" get v0.4.1
-check "  current still v0.4.0" test "$(readlink $S/current)" = burner-v0.4.0-x86_64-linux
+check "  current still v0.4.0" test "$(readlink $S/current)" = burner-v0.4.0-$A-linux
 check "  and the log's tail shows the rollback" grep -q "putting 0.4.0 back" /tmp/get.log
 check "  everything as it was" diff /tmp/m-before <(manifest)
 rm -f /tmp/fail-net-0.4.1
@@ -259,6 +262,16 @@ check "  doesn't take it back" sh -c "! grep -q 'putting 0.4.0 back' /tmp/inst.l
 check "  0.4.1 is installed" sh -c "/usr/local/bin/burner --version | grep -qx 'burnervm 0.4.1'"
 check "  with its new man page" test -e /usr/local/share/man/man1/burner-new.1
 rm -f /tmp/fail-doctor-0.4.1
+
+# 5.10 a burner from before this release, already waiting for the ledger
+# when the upgrade starts, doesn't know install.lock: it goes first
+( exec 7<> /run/burner/ledger.lock; sleep 5 ) & w=$!
+s=$(date +%s)
+check "0.4.1 with an old burner waiting for the ledger" inst "$i041"
+e=$(date +%s)
+wait "$w"
+check "  went on once it was gone ($((e - s))s)" test $((e - s)) -ge 4
+check "  and said nothing went wrong" sh -c "! grep -q 'putting' /tmp/inst.log"
 
 # 5.5 a fresh install that fails after the swap stays, and says how to take
 # it off

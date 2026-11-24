@@ -112,6 +112,19 @@ lock_vms() { # [what to run first when it finds VMs]
     exec 9<> "$state/ledger.lock"
     flock -w 60 9 || die "couldn't lock the VM ledger, a burner command seems stuck"
     locked=1
+    # a burner from before this one that's already waiting for the ledger
+    # doesn't know install.lock. it goes first, starting its VM or giving
+    # up, and this goes on once nobody waits. 70 tries is past its own wait
+    tries=0
+    while [ -n "$(waiters 9>&-)" ]; do
+        unlock_vms
+        tries=$((tries + 1))
+        [ "$tries" -le 70 ] || die "a burner command keeps waiting for the VM ledger, run this again once it's done"
+        sleep 1
+        exec 9<> "$state/ledger.lock"
+        flock -w 60 9 || die "couldn't lock the VM ledger, a burner command seems stuck"
+        locked=1
+    done
     if [ -z "$force" ] && [ -n "$(ls -A "$state/vms" 2>/dev/null)" ]; then
         unlock_vms
         if [ -n "${1:-}" ]; then "$1"; fi
@@ -121,6 +134,16 @@ lock_vms() { # [what to run first when it finds VMs]
 unlock_vms() {
     exec 9>&-
     locked=""
+}
+# the processes with the ledger's lock file open, but this script and the
+# subshell that asks: burner commands waiting for it
+waiters() {
+    find /proc/[0-9]*/fd -lname "$state/ledger.lock" 2>/dev/null | cut -d/ -f3 | sort -u | while read -r p; do
+        [ "$p" != "$$" ] || continue
+        pp=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$p/status" 2>/dev/null)
+        [ "$pp" != "$$" ] || continue
+        echo "$p"
+    done
 }
 # held from the swap until this script exits: burner run and shell don't
 # start a VM while it is, so none starts on a release that's about to be
@@ -274,6 +297,12 @@ take_back() {
     fi
     sed -n '1!G;h;$p' "$undo/list" > "$undo/back"
     while read -r k i p; do
+        # only into a dir that's root's alone now, so nobody else's link or
+        # .new can be in the way
+        if [ -d "$(dirname "$p")" ] && ! (root_only "$(dirname "$p")") 2>/dev/null; then
+            left="$left $p"
+            continue
+        fi
         case $k in
             f)
                 if [ -f "$p" ] && [ ! -L "$p" ] && cmp -s "$undo/$i" "$p" \
@@ -463,12 +492,16 @@ if [ -n "$old" ] && { [ -L "$ROOT/bin" ] || [ ! -e "$ROOT/bin" ]; }; then
     keep "$ROOT/bin"
     keep "$ROOT/kernel/vmlinux-$KERNEL_VERSION"
     keep "$ROOT/kernel/vmlinux"
+    # in dirs that are root's alone, as extra() puts them: one anybody else
+    # can write gets nothing from here, on the way in or back
     for f in "$COMP_BASH" "$COMP_ZSH" "$COMP_FISH" "$MAN1"/burner.1 "$MAN1"/burner-*.1; do
         case "$f" in *'*'*) continue ;; esac
+        [ ! -d "$(dirname "$f")" ] || (root_only "$(dirname "$f")") 2>/dev/null || continue
         keep "$f"
     done
     if [ -n "$extras" ]; then
         for f in "$work/man"/burner*.1; do
+            [ ! -d "$MAN1" ] || (root_only "$MAN1") 2>/dev/null || continue
             [ -e "$MAN1/${f##*/}" ] || keep "$MAN1/${f##*/}"
         done
     fi
