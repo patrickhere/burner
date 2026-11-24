@@ -137,6 +137,16 @@ fn main() -> ExitCode {
         _ => {}
     }
     let name = cli.cmd.name();
+    // flags that aren't built yet are refused before -H, hosts.toml and the
+    // config are read. run and shell do it in check_fds
+    let not_yet = match &cli.cmd {
+        Cmd::Log(a) => a.unbuilt().map(String::from),
+        Cmd::Setup(a) => setup::not_yet(a),
+        _ => None,
+    };
+    if let Some(why) = not_yet {
+        return json::fail(name, exit::EXIT_USAGE, Kind::Usage, why);
+    }
     if let Some(code) = remote(&cli) {
         return code;
     }
@@ -520,20 +530,6 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Completions(a) => return Ok(completions::main(Cli::command(), a)),
         Cmd::Man(a) => return Ok(completions::man(Cli::command(), a)),
         _ => {}
-    }
-    // flags that aren't built yet are refused whatever the config says
-    let not_yet = match &cli.cmd {
-        Cmd::Log(a) => a.unbuilt().map(String::from),
-        Cmd::Setup(a) => setup::not_yet(a),
-        _ => None,
-    };
-    if let Some(why) = not_yet {
-        return Ok(json::fail(
-            cli.cmd.name(),
-            exit::EXIT_USAGE,
-            Kind::Usage,
-            why,
-        ));
     }
     let t0 = Instant::now();
     // a shell is a run with the caller's terminal from here on
