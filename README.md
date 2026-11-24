@@ -47,7 +47,7 @@ tar -c file.zip | sudo burner run --in tar --result tar -- 'unzip -q file.zip -d
 
 exit codes and the rest of what a wrapper needs are under [from scripts and agents](#from-scripts-and-agents).
 
-the image is plain alpine with git, curl and bash, so the first example installs node itself. there's a debian 13 image too, `--img debian` or `burner shell debian`, for install scripts and `apt install` steps that expect debian. it has python3, curl, sudo and gpg but no git (`apt-get install -y git` with `--net web`). installers that expect glibc: `--img debian`, alpine has musl. build your own with a package list in `images/NAME/packages` and `tools/build-image NAME`, see [install details](#install-details).
+the image is plain alpine with git, curl and bash, so the first example installs node itself. there's a debian 13 image too, `--img debian` or `burner shell debian`, for install scripts and `apt install` steps that expect debian. it has python3, curl, sudo and gpg but no git (`apt-get install -y git` with `--net web`). installers that expect glibc: `--img debian`, alpine has musl. for installers that set up services, `--img debian-systemd` is debian with systemd as pid 1, so `systemctl enable --now` and a package's postinst starting its daemon work as on a real box. it's only fetched when you ask for it: `burner setup debian-systemd`. build your own with a package list in `images/NAME/packages` and `tools/build-image NAME`, see [install details](#install-details).
 
 defaults, and the most a run can ask for (`[limits]` in `/etc/burner/config.toml`). an image's `defaults.toml` can change the defaults:
 
@@ -55,7 +55,7 @@ defaults, and the most a run can ask for (`[limits]` in `/etc/burner/config.toml
 |---|---|---|
 | cpus | 1 | 2 |
 | memory | 512M | 3072M per VM, 3072M for all VMs together |
-| scratch disk | 2G, 4G on debian | 8G |
+| scratch disk | 2G, 4G on debian and debian-systemd | 8G |
 | time | 10 min for run, 60 min for shell | 30 min for run, 60 for shell |
 | network | none for run, web for shell | web, `open` only if you set `net = "open"` |
 | VMs at once | | 2, the rest wait |
@@ -215,10 +215,11 @@ cd burner-v*-$(uname -m)-linux
 sudo ./install.sh                # firecracker, jailer, guest kernel (pinned + checksummed), a user, units
 sudo burner setup                # the alpine image from the release, checked against that SHA256SUMS
 sudo burner setup debian         # if you want debian too
+sudo burner setup debian-systemd # debian with systemd as pid 1, for installers that start services
 sudo burner doctor
 ```
 
-`burner setup` only fetches images from the release of the burner that runs it, for this cpu, and checks them against the `SHA256SUMS` `install.sh` kept in `/var/lib/burner`. without one (installed from crates.io or a checkout) it checks them against the release's own `SHA256SUMS` and says so, since that comes from the same place as the images. to build them here instead: `tools/build-image alpine` (uses sudo, no docker), and `tools/build-image debian` with mmdebstrap.
+`burner setup` only fetches images from the release of the burner that runs it, for this cpu, and checks them against the `SHA256SUMS` `install.sh` kept in `/var/lib/burner`. without one (installed from crates.io or a checkout) it checks them against the release's own `SHA256SUMS` and says so, since that comes from the same place as the images. to build them here instead: `tools/build-image alpine` (uses sudo, no docker), and `tools/build-image debian` or `debian-systemd` with mmdebstrap.
 
 releases after 0.1.0 come with build provenance, so you can also check a tarball was built by this repo's release workflow: `gh attestation verify burner-v*-x86_64-linux.tar.gz -R patrickhere/burner`. the same goes for the mac build homebrew installs, `burner-v*-aarch64-macos.tar.gz`, from 0.2.1 on.
 
@@ -228,13 +229,14 @@ on a mac, burner runs VMs itself with [libkrun](https://github.com/containers/li
 brew install burnervm/tap/burner
 burner setup                     # the guest kernel and alpine image homebrew fetched with it
 burner setup debian              # if you want debian too, fetched from the release
+burner setup debian-systemd      # debian with systemd as pid 1, the same way
 burner doctor
 burner run -- 'uname -m'         # no sudo, VMs run as you
 ```
 
 0.1.x on a mac ran burner inside a lima VM. upgrading to the native formula leaves that VM behind: `limactl delete burnervm` removes it, and `brew uninstall lima` if nothing else uses lima. on windows 11, WSL2 with nested virtualization should work like a linux box (`/dev/kvm` has to exist inside it), but it hasn't been tried yet.
 
-the formula pins the kernel and the image by sha256 in the tap, which isn't the place the files come from, so `burner setup` installs what brew already checked. `burner setup --version v0.2.0` fetches them from a github release instead: the kernel still has to match the sha256 built into burner (the one `install.sh` pins), but the image is only checked against that release's own `SHA256SUMS`. `--from DIR` takes both from anywhere you point it at and skips the kernel pin. the formula doesn't download the debian image, so a plain `brew install` stays small, but it pins it all the same: `burner setup debian` fetches it from burner's own release and checks it against the release's `SHA256SUMS` and the formula's sha256.
+the formula pins the kernel and the image by sha256 in the tap, which isn't the place the files come from, so `burner setup` installs what brew already checked. `burner setup --version v0.2.0` fetches them from a github release instead: the kernel still has to match the sha256 built into burner (the one `install.sh` pins), but the image is only checked against that release's own `SHA256SUMS`. `--from DIR` takes both from anywhere you point it at and skips the kernel pin. the formula doesn't download the debian images, so a plain `brew install` stays small, but it pins them all the same: `burner setup debian` (or `debian-systemd`) fetches it from burner's own release and checks it against the release's `SHA256SUMS` and the formula's sha256.
 
 the config, kernel and images live in `~/Library/Application Support/burner`, run state in your per-user temp dir. `--net` works as on linux minus ping and non-dns udp, and the [threat model](#what-it-protects-against) is weaker, see the end of that section. `burner-tui` works the same, without sudo.
 
@@ -242,7 +244,7 @@ headless macs work too. burner runs over ssh with nobody logged in at the screen
 
 or from source, with rust 1.88 or newer: `cargo build --release` in a checkout, then the same `sudo ./install.sh` and on. the crates are on crates.io as `burnervm` and `burnervm-tui` (the commands are still `burner` and `burner-tui`), but `cargo install` alone isn't enough: burner also needs the firecracker, jailer, guest kernel and units that `install.sh` sets up.
 
-an image is `images/NAME/packages`, one alpine package per line. `tools/build-image NAME` takes the alpine minirootfs (pinned + checksummed), installs those packages into it with apk in a chroot and writes `/var/lib/burner/images/NAME/rootfs.ext4`. it builds for the host's arch only. give an image of your own a name of its own, since `burner setup` and every upgrade replace `alpine` and `debian`. an `images/NAME/Dockerfile` with no packages file next to it still gets built the old way, through docker.
+an image is `images/NAME/packages`, one alpine package per line. `tools/build-image NAME` takes the alpine minirootfs (pinned + checksummed), installs those packages into it with apk in a chroot and writes `/var/lib/burner/images/NAME/rootfs.ext4`. it builds for the host's arch only. give an image of your own a name of its own, since `burner setup` and every upgrade replace `alpine`, `debian` and `debian-systemd`. an `images/NAME/Dockerfile` with no packages file next to it still gets built the old way, through docker.
 
 an image with an `images/NAME/base` file is debian instead, like `images/debian`. `base` names the suite and a snapshot.debian.org timestamp (`debian trixie 20261121T000000Z`), and `tools/build-image NAME` builds it with mmdebstrap from that snapshot: debian's Essential set and apt, plus one debian package per line from `packages`. it needs mmdebstrap on the host, `sudo apt install mmdebstrap` on debian and ubuntu or `sudo dnf install mmdebstrap` on fedora. apt checks the snapshot against the keys in `keys.asc` only, and the build fails unless every package matches `lock-x86_64` or `lock-aarch64`: its version, its arch and the sha256 of its .deb, hashed by build-image itself. so a debian image built anywhere from the same base is made of the same bytes, and a snapshot that served other .debs under a valid signature couldn't change it without a change to the lock in git. a relock only writes .debs the signed snapshot's index names, and `tools/check-lock NAME` checks both arches' locks against that index without building anything (ci runs it when a lock or base changes). the snapshot moves once per burner release: after bumping `base`, `BURNER_RELOCK=1 tools/build-image NAME` writes the lock for that arch. in a VM, apt uses debian's own mirrors and gets today's packages.
 
@@ -250,17 +252,19 @@ with `images/NAME/pid1` saying `systemd` (debian bases only, like `images/debian
 
 a few things work differently on debian. commands run under the image's `/bin/sh`, which is dash there and busybox ash on alpine, so use `bash -c '...'` when you need bash. an `--in tar` with `../` in a name fails with 125 and `input_error`, since GNU tar refuses it where busybox drops the `../`. what apt installs goes on the scratch disk, which is 4G on debian, so give big installs `--disk 8`.
 
+debian-systemd is debian plus systemd, systemd-sysv and dbus, with systemd as pid 1: guest init sets up the overlay and hands over, and the command runs from `burner.service` once the boot is through, with systemd still pid 1 (`ps -p 1`, `pidof systemd` and `systemctl` all see a normal debian box). services the command starts run on the same network filter and in the same connection log as it, and keep running until the VM ends, which is when the command is done: the run doesn't wait for them. `poweroff`, `reboot`, `halt` and `systemctl poweroff -f` end the run with `poweroff` or `reboot` as on the other images. `poweroff -f`, `reboot -f` and `halt -f` call reboot(2) straight away on this image, since the command isn't in a pid namespace of its own here, so they end the VM with no result: 125, `sandbox_error`. so does a command that stops `burner.service`. a root command can also reach guest init's control state through `/proc` here, which the other images keep out of its mount namespace. that's not a trust boundary on any image (the outcome and exit code are the guest's word, and every check stays on the host), but it is one less layer.
+
 `install.sh` also puts completions for bash, zsh and fish and a man page per command (`man burner-run`) under `/usr/local/share`, made by the burner it installs, and homebrew does the same on a mac. `burner completions SHELL` prints them for anywhere else, elvish and powershell included.
 
 if ufw is on, `burner doctor` prints the one route rule it needs. settings live in `/etc/burner/config.toml`, which starts out empty: put only what you change there. `burner config` shows every setting with the defaults filled in.
 
 ## upgrade and uninstall
 
-on linux, run the one-liner again to upgrade. it stops if VMs are running (`sh -s -- --force` goes on anyway), keeps the release it replaced as `/usr/local/share/burner/previous`, so `sudo /usr/local/share/burner/previous/install.sh` goes back to it, and deletes the one before that. when the guest init changed, it brings your alpine and debian images up to the new release too. by hand it's `sudo ./install.sh` from the new release, which stops for running VMs the same way unless you give it `--force`.
+on linux, run the one-liner again to upgrade. it stops if VMs are running (`sh -s -- --force` goes on anyway), keeps the release it replaced as `/usr/local/share/burner/previous`, so `sudo /usr/local/share/burner/previous/install.sh` goes back to it, and deletes the one before that. when the guest init changed, it brings your alpine, debian and debian-systemd images up to the new release too (debian-systemd only when it's there, it's never fetched new). by hand it's `sudo ./install.sh` from the new release, which stops for running VMs the same way unless you give it `--force`.
 
 an upgrade that fails after it started replacing files (the new burner-net doesn't come up, the reaper's first pass fails, ctrl-c or a kill) is taken back: the old binary, firecracker, kernel, units, completions, man pages and sudo rule go back as they were, and the old burner puts its own network filter back. it exits 1 and says what it put back, or what it couldn't, and then the old release's `install.sh` puts it back whole. no VM starts while install.sh runs: `burner run` waits (`burner is being installed`), `--no-wait` is busy. a doctor FAIL after a good upgrade isn't taken back, doctor only says what to fix. a fresh install that fails halfway stays as it is, for `burner doctor` and the logs, and `sudo ./install.sh --uninstall` takes it off.
 
-on a mac: `brew upgrade burner`, then `burner setup` again (and `burner setup debian` if you have it), so the kernel and images are the new burner's. the one-liner does both.
+on a mac: `brew upgrade burner`, then `burner setup` again (and `burner setup debian` or `debian-systemd` for the ones you have), so the kernel and images are the new burner's. the one-liner does both.
 
 to take it off linux: `curl -fsSL https://get.burnervm.dev | sh -s -- --uninstall` removes burner, firecracker, the kernel, the images, the run log, the units and `/usr/local/share/burner`, and says what it left: `/etc/burner`, the sudo rule, each user's `~/.local/state/burner` and a ufw rule if you added one. `--purge` removes `/etc/burner` and the sudo rule too. by hand it's `sudo ./install.sh --uninstall` (or `--purge`) from the release.
 
@@ -395,7 +399,9 @@ it only ever runs `burner` (or `$BURNER`), on linux through sudo when you're not
 
 `tests/remote.sh` tests `burner -H` over ssh to a private sshd on localhost, all of it in a temp dir. `--fake-only` puts a stand-in burner on the far end (hostile records, escapes, tars, a shell that hangs) and runs anywhere, a mac included; without it the real burner runs there too, booting alpine. run it as yourself, not root.
 
-both VM suites run on github's kvm runners on every push to main, once on alpine and once on debian, and on a dedicated box with a LAN and vpns.
+`tests/systemd.sh` is what only debian-systemd does: units the job starts, poweroff and reboot through systemd, strays, a boot that leaves nothing in the overlay, and its boot time against debian (`BURNER_TIMING_GATE=1` makes that a check, not only a number).
+
+both VM suites run on github's kvm runners on every push to main, once on each image (alpine, debian, debian-systemd, with systemd.sh on the last), and on a dedicated box with a LAN and vpns. `tests/install.sh` runs install.sh and get.sh in a throwaway debian container with a stand-in burner and systemctl: upgrades, the rollback, `--allow`, uninstall. it installs over the machine it runs on, so only ever in a container.
 
 ## license
 
