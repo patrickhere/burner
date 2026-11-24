@@ -119,7 +119,10 @@ lock_vms() { # [what to run first when it finds VMs]
     while [ -n "$(waiters 9>&-)" ]; do
         unlock_vms
         tries=$((tries + 1))
-        [ "$tries" -le 70 ] || die "a burner command keeps waiting for the VM ledger, run this again once it's done"
+        if [ "$tries" -gt 70 ]; then
+            if [ -n "${1:-}" ]; then "$1"; fi
+            die "a burner command keeps waiting for the VM ledger, run this again once it's done"
+        fi
         sleep 1
         exec 9<> "$state/ledger.lock"
         flock -w 60 9 || die "couldn't lock the VM ledger, a burner command seems stuck"
@@ -153,24 +156,31 @@ waiters() {
     old_runs "$BIN" || echo unknown
 }
 # the burner run and shell commands whose binary /proc shows as $1: the
-# words before -- name run or shell, with no -H (that VM isn't this box's).
-# the VMs the ledger already has (--force) don't count. one that started
-# before the swap but hasn't opened the ledger yet doesn't know install.lock.
-# fails when a process can't be looked at, so that's never taken for none
+# words before -- name run or shell. an -H run counts too (-H local is this
+# box, and the words can't be told from the command's own without burner's
+# parser). the VMs the ledger already has (--force) don't count. one that
+# started before the swap but hasn't opened the ledger yet doesn't know
+# install.lock. fails when a live process can't be looked at, so that's
+# never taken for none
 old_runs() { # exe
     owners=$(cat "$state"/vms/* 2>/dev/null | grep -o '"pid": *[0-9]*' | grep -o '[0-9]*$') || owners=""
     for d in /proc/[0-9]*; do
         p=${d#/proc/}
         if ! x=$(readlink "$d/exe" 2>/dev/null); then
             # gone by now, a zombie or a kernel thread: no exe and no argv
+            n=$(wc -c 2>/dev/null < "$d/cmdline") || { [ -e "$d" ] || continue; return 1; }
+            [ "$n" -gt 0 ] || continue
             [ -e "$d" ] || continue
-            [ "$(wc -c 2>/dev/null < "$d/cmdline" || echo 0)" -gt 0 ] || continue
             return 1
         fi
         [ "$x" = "$1" ] || continue
-        a=$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null | sed '/^--$/,$d') || continue
-        printf '%s\n' "$a" | grep -qE -e '^-H' -e '^--host' && continue
-        printf '%s\n' "$a" | grep -qxE 'run|shell' || continue
+        c=$(tr '\0' '\n' 2>/dev/null < "$d/cmdline") || { [ -e "$d" ] || continue; return 1; }
+        # no argv at all from a live one is nothing to go by: it counts
+        if [ -n "$c" ]; then
+            printf '%s\n' "$c" | sed '/^--$/,$d' | grep -qxE 'run|shell' || continue
+        else
+            [ -e "$d" ] || continue
+        fi
         printf '%s\n' "$owners" | grep -qx "$p" && continue
         echo "$p"
     done
