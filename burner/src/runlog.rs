@@ -1043,6 +1043,7 @@ mod tests {
         let keep = Log {
             keep_runs: 3,
             keep_days: 30,
+            ..Log::default()
         };
         for i in 0..5 {
             let r = result(&id(i), None);
@@ -1071,6 +1072,7 @@ mod tests {
         let none = Log {
             keep_runs: 0,
             keep_days: 30,
+            ..Log::default()
         };
         let r = result(&id(7), None);
         store(&d, &id(7), &head(&id(7), None), &r, &none, true).unwrap();
@@ -1101,6 +1103,7 @@ mod tests {
         let few = Log {
             keep_runs: 2,
             keep_days: 30,
+            ..Log::default()
         };
         let mut hl = head(&id(3), Some(&"x".repeat(300)));
         hl.host = Some("x".repeat(255));

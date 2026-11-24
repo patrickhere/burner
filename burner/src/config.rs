@@ -104,6 +104,10 @@ pub struct Net {
     pub subnet: String,
     /// the interface VMs reach the internet through. empty = the default route's
     pub uplink: String,
+    /// where VMs' dns goes. VMs ask burner at their gateway, and burner asks
+    /// the resolvers this host uses (host) or net.resolvers (resolvers).
+    /// nothing reads it yet
+    pub dns: Dns,
     pub resolvers: Vec<Ipv4Addr>,
     /// bytes per second, each direction, per VM
     pub rate: u64,
@@ -113,6 +117,17 @@ pub struct Net {
     /// look up this host's public IPv4 every 10 min (behind NAT, the router's)
     /// and block it too. asks icanhazip.com, ipify.org as a fallback
     pub block_public_ip: bool,
+}
+
+/// net.dns: whose resolvers burner asks for a VM
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Dns {
+    /// the ones this host uses itself: a pi-hole or the LAN's resolver
+    #[default]
+    Host,
+    /// net.resolvers
+    Resolvers,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,7 +140,8 @@ pub struct Limits {
     pub ttl_shell_secs: u32,
     pub max_vms: u32,
     pub total_mem_mib: u32,
-    /// the most network any run may ask for: none, web or open. default web
+    /// the most network any run may ask for: none, fake, web or open, in that
+    /// order. default web
     pub net: String,
     /// how long --in stdin and --in tar wait for the next byte before giving up
     pub stdin_idle_secs: u32,
@@ -147,6 +163,9 @@ pub struct Log {
     pub keep_runs: u32,
     /// and none older than this. 0 keeps none
     pub keep_days: u32,
+    /// and no more than this many MiB of them, the newest one always kept. 0
+    /// keeps none. nothing reads it yet
+    pub keep_mib: u32,
 }
 
 impl Default for Log {
@@ -154,6 +173,7 @@ impl Default for Log {
         Log {
             keep_runs: 200,
             keep_days: 30,
+            keep_mib: 100,
         }
     }
 }
@@ -161,6 +181,7 @@ impl Default for Log {
 /// past these a typo is more likely than a wish
 pub const KEEP_RUNS_MAX: u32 = 100_000;
 pub const KEEP_DAYS_MAX: u32 = 36_500;
+pub const KEEP_MIB_MAX: u32 = 10_240;
 
 impl Default for Jail {
     fn default() -> Self {
@@ -197,6 +218,7 @@ impl Default for Net {
         Net {
             subnet: "172.29.217.0/24".into(),
             uplink: String::new(),
+            dns: Dns::Host,
             resolvers: vec![Ipv4Addr::new(9, 9, 9, 9), Ipv4Addr::new(1, 1, 1, 1)],
             rate: 2_500_000,
             block: Vec::new(),
@@ -262,8 +284,10 @@ impl Config {
             bail!("net.subnet /{prefix} is too small, it needs room for at least four /30s");
         }
         let l = &self.limits;
-        if crate::net::Mode::parse(&l.net).is_none() {
-            bail!("limits.net must be none, web or open");
+        // fake isn't a mode a VM can have yet, so as a ceiling it lets only
+        // none through
+        if crate::net::Mode::parse(&l.net).is_none() && l.net != "fake" {
+            bail!("limits.net must be none, fake, web or open");
         }
         if l.vcpus == 0
             || l.mem_mib < 128
@@ -286,6 +310,9 @@ impl Config {
             bail!(
                 "log.keep_runs goes up to {KEEP_RUNS_MAX} and log.keep_days up to {KEEP_DAYS_MAX}"
             );
+        }
+        if self.log.keep_mib > KEEP_MIB_MAX {
+            bail!("log.keep_mib goes up to {KEEP_MIB_MAX}, 10 GiB");
         }
         let base = self.jail.uid_base;
         if !(65536..=(1 << 31) - VM_UIDS).contains(&base) {
@@ -830,5 +857,42 @@ mod tests {
         assert!(c.check().is_err());
         let c: Config = toml::from_str("[log]\nkeep_days = 40000\n").unwrap();
         assert!(c.check().is_err());
+        assert_eq!(Config::default().log.keep_mib, 100);
+        let c: Config = toml::from_str("[log]\nkeep_mib = 0\n").unwrap();
+        c.check().unwrap();
+        let c: Config = toml::from_str("[log]\nkeep_mib = 10241\n").unwrap();
+        assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn net_keys() {
+        assert_eq!(Config::default().net.dns, Dns::Host);
+        let c: Config = toml::from_str("[net]\ndns = \"resolvers\"\n").unwrap();
+        assert_eq!(c.net.dns, Dns::Resolvers);
+        for bad in ["direct", "Host", "", "1.1.1.1"] {
+            assert!(
+                toml::from_str::<Config>(&format!("[net]\ndns = {bad:?}\n")).is_err(),
+                "{bad}"
+            );
+        }
+        // fake sits between none and web
+        for (net, ok) in [
+            ("none", true),
+            ("fake", true),
+            ("web", true),
+            ("open", true),
+        ] {
+            let c: Config = toml::from_str(&format!("[limits]\nnet = {net:?}\n")).unwrap();
+            assert_eq!(c.check().is_ok(), ok, "{net}");
+        }
+        for bad in ["fake=sni", "all", ""] {
+            let c: Config = toml::from_str(&format!("[limits]\nnet = {bad:?}\n")).unwrap();
+            assert!(c.check().is_err(), "{bad}");
+        }
+        // and burner config writes back what it reads
+        let mut c = Config::default();
+        c.net.dns = Dns::Resolvers;
+        let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(back.net.dns, Dns::Resolvers);
     }
 }
