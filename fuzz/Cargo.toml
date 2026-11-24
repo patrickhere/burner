@@ -50,3 +50,17 @@ path = "fuzz_targets/guest_report.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "inspect_manifest"
+path = "fuzz_targets/inspect_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "guest_procs"
+path = "fuzz_targets/guest_procs.rs"
+test = false
+doc = false
+bench = false

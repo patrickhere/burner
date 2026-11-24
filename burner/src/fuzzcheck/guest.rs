@@ -9,6 +9,8 @@ pub const TARGETS: &[(&str, Check)] = &[
     ("guest_text", guest_text),
     ("console_frames", console_frames),
     ("guest_report", guest_report),
+    ("inspect_manifest", inspect_manifest),
+    ("guest_procs", guest_procs),
 ];
 
 /// guest bytes as burner shows them: whatever comes in, what goes out passes
@@ -56,4 +58,43 @@ pub fn guest_report(data: &[u8]) {
     let b = serde_json::to_vec(&r).unwrap();
     assert_eq!(report::reread(&b).as_ref(), Some(&r));
     assert!(r.services.len() <= report::SERVICE_ROWS);
+}
+
+/// the inspector's manifest and its end line, split at the first NUL (no
+/// NUL: no files.end). whatever comes in, the child's files object fits
+/// its cap and the parent takes it back as it was, through json too
+pub fn inspect_manifest(data: &[u8]) {
+    use crate::run::record::Files;
+    use crate::run::records;
+    let (manifest, end) = match data.iter().position(|&b| b == 0) {
+        Some(i) => (&data[..i], Some(&data[i + 1..])),
+        None => (data, None),
+    };
+    let f = records::files(manifest, end);
+    let b = serde_json::to_vec(&f).unwrap();
+    assert!(b.len() < records::FILES_JSON, "{}", b.len());
+    let back: Files = serde_json::from_slice(&b).unwrap();
+    assert_eq!(records::reread_files(back).as_ref(), Some(&f));
+}
+
+/// the exec listener's lines, procs.end and strays, split at NULs (a part
+/// that isn't there is a missing file), and a fourth part read as the
+/// stand-in's calls. whatever comes in, the child's processes object fits
+/// its cap and the parent takes it back, through json too
+pub fn guest_procs(data: &[u8]) {
+    use crate::run::record::Processes;
+    use crate::run::{records, report};
+    let mut parts = data.splitn(4, |&b| b == 0);
+    let procs = parts.next().unwrap_or_default();
+    let (end, strays) = (parts.next(), parts.next());
+    let services = parts
+        .next()
+        .map(|s| report::services(s, Some(1.0), false))
+        .unwrap_or_default();
+    let p = records::processes(procs, end, strays, &services, 1000);
+    let b = serde_json::to_vec(&p).unwrap();
+    assert!(b.len() < records::PROCS_JSON, "{}", b.len());
+    assert_eq!(records::reread_processes(p.clone()).as_ref(), Some(&p));
+    let back: Processes = serde_json::from_slice(&b).unwrap();
+    assert!(records::reread_processes(back).is_some());
 }

@@ -125,7 +125,11 @@ pub(super) fn release(cfg: &Config, id: &str, slot: Slot, wait: Duration) -> Rel
         Slot::Tap(_) => true,
         Slot::Unknown => false,
     };
-    let jail_gone = remove_tree(&cfg.paths.root.join(VM_DIRS).join(id));
+    // the inspector's jail (--report) goes with the run's
+    let jails = [id.to_string(), crate::cgroup::inspector(id)];
+    let jail_gone = jails
+        .iter()
+        .all(|j| remove_tree(&cfg.paths.root.join(VM_DIRS).join(j)));
     if tap_gone && jail_gone {
         Released::Done
     } else {
@@ -595,8 +599,10 @@ fn stop_and_wait(cfg: &Config, ids: &[String]) -> Vec<bool> {
 /// torn it down is stopped (ctrl-z) or stuck: a healthy one has deleted or
 /// re-marked the entry within 15s of the VM ending
 fn wrapper_stuck(v: &ledger::Vm, now: f64) -> bool {
-    matches!(v.status, Status::Running | Status::Preparing)
-        && v.deadline_boot.is_some_and(|d| now > d + 60.0)
+    matches!(
+        v.status,
+        Status::Running | Status::Preparing | Status::Inspecting
+    ) && v.deadline_boot.is_some_and(|d| now > d + 60.0)
 }
 
 /// run every 30s from a timer: stop VMs past their deadline, clean up after

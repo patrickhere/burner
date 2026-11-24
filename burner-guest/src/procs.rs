@@ -269,7 +269,7 @@ fn end_path(out: &OsString) -> OsString {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: burner-guest procs OUT");
+    eprintln!("usage: burner-guest procs [--job-ns] OUT");
     ExitCode::from(2)
 }
 
@@ -281,10 +281,16 @@ pub fn main(_args: &[OsString]) -> ExitCode {
 
 #[cfg(target_os = "linux")]
 pub fn main(args: &[OsString]) -> ExitCode {
+    // --job-ns: the job has a pid namespace of its own, and execs in this
+    // one (guest init's own tools) aren't the job's
+    let (job_ns, args) = match args {
+        [f, rest @ ..] if f == "--job-ns" => (true, rest),
+        a => (false, a),
+    };
     let [out] = args else {
         return usage();
     };
-    linux::run(out)
+    linux::run(out, job_ns)
 }
 
 #[cfg(target_os = "linux")]
@@ -508,12 +514,18 @@ mod linux {
         listed: HashSet<i32>,
         start_ns: u64,
         me: i32,
+        /// with --job-ns: this pid namespace's link, whose execs are init's
+        own_ns: Option<std::path::PathBuf>,
     }
 
     impl State {
         fn event(&mut self, e: Event) {
             match e {
                 Event::Exec(pid, _) | Event::Exit(pid, _) if pid == self.me => {}
+                Event::Exec(pid, _)
+                    if self.own_ns.as_ref().is_some_and(|ns| {
+                        std::fs::read_link(format!("/proc/{pid}/ns/pid")).is_ok_and(|l| l == *ns)
+                    }) => {}
                 Event::Exec(pid, ts) => {
                     self.counts.started += 1;
                     if self.counts.listed >= LISTED_MAX as u64 || self.out.full {
@@ -584,7 +596,7 @@ mod linux {
         }
     }
 
-    pub fn run(out: &OsString) -> ExitCode {
+    pub fn run(out: &OsString, job_ns: bool) -> ExitCode {
         let started = Instant::now();
         let start_ns = mono_ns();
         catch_signals();
@@ -615,6 +627,9 @@ mod linux {
             start_ns,
             // SAFETY: getpid can't fail
             me: unsafe { libc::getpid() },
+            own_ns: job_ns
+                .then(|| std::fs::read_link("/proc/self/ns/pid").ok())
+                .flatten(),
         };
         let mut buf = vec![0u8; 16 << 10];
         while !STOP.load(Ordering::Relaxed) {

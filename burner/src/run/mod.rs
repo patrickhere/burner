@@ -18,11 +18,13 @@ use crate::sys;
 mod admin;
 // crate-visible for the fuzz targets: the splitter, markers and halt line
 pub(crate) mod console;
+mod inspect;
 mod launch;
 mod log;
 mod netwire;
 mod plan;
 pub mod record;
+pub(crate) mod records;
 pub(crate) mod report;
 
 #[cfg(target_os = "linux")]

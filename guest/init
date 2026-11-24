@@ -55,6 +55,68 @@ console_dev() {
 # the image's burner-guest helper, when it was built with one
 GUEST=/usr/libexec/burner/guest
 
+# $1 as lowercase hex, = when empty: how guest text goes to burner
+hexof() {
+    if [ -z "$1" ]; then printf '='; else printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; fi
+}
+
+# pid $1 as an R line on stdout
+left_note() {
+    e=$(readlink "/proc/$1/exe" 2>/dev/null)
+    eh=-
+    if [ -n "$e" ]; then eh=$(hexof "$e"); fi
+    line="R $1 $eh"
+    # shellcheck disable=SC2046
+    set -- $(tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | head -n 64 | while IFS= read -r a; do hexof "$a"; echo; done)
+    for a in "$@"; do line="$line $a"; done
+    printf '%s\n' "$line"
+}
+
+# --report, in the job's pid namespace when the job has exited: what it left
+# running, which the kernel stops with the namespace. the pids are taken
+# before anything here forks, so none of this function's own are listed
+left_running() {
+    pids=""
+    for d in /proc/[0-9]*; do pids="$pids ${d#/proc/}"; done
+    n=0
+    for p in $pids; do
+        [ "$p" = 1 ] && continue
+        [ -e "/proc/$p" ] || continue
+        n=$((n + 1)); [ "$n" -le 100 ] || break
+        left_note "$p"
+    done
+}
+
+# the inspector VM (--report): booted on the pristine image after the job's
+# VM stopped, with the job's scratch disk read-only. it lists what the job
+# left in the overlay's upper dir and writes that to its own result disk.
+# no network, no job, and nothing of the job's runs here
+inspect_mode() {
+    mount -t tmpfs -o size=64m,mode=0700 tmpfs /tmp || halt
+    R=/tmp/r/result; mkdir -p "$R"
+    echo 2 > "$R/proto"
+    # the resolv.conf init wrote for the job, so the list can leave it out
+    dns=$(sed -n 's/.*burner\.dns=\([0-9.,]*\).*/\1/p' /proc/cmdline)
+    resolv=""
+    for ip in $(echo "$dns" | tr ',' ' '); do resolv="${resolv}nameserver $ip
+"; done
+    # noload: the device is read-only, and a journal can't be replayed on it
+    if ! mount -t ext4 -o ro,noload /dev/vdb /overlay 2>/dev/null; then
+        echo "END error=mount" > "$R/files.end"
+    elif [ ! -x "$GUEST" ]; then
+        echo "END error=helper" > "$R/files.end"
+    else
+        # /dev, /proc and /sys were the job's own mounts, what's under them
+        # on the scratch disk is init's (stage 2 writes to /dev before its
+        # devtmpfs is there)
+        "$GUEST" inspect --upper /overlay/upper --lower / --out "$R/files" \
+            --skip /dev --skip /proc --skip /sys ${dns:+--resolv "$(hexof "$resolv")"} 2>/dev/null
+    fi
+    echo 0 > "$R/rc"
+    (cd /tmp/r && tar -c -f /dev/vdd result) 2>/dev/null
+    halt
+}
+
 # --user: user $1 runs the job (run.sh) or the login shell $3 (shell),
 # through the helper, or su when the image has none. su takes only these
 # two fixed shapes, since busybox's and util-linux's read the rest apart
@@ -139,11 +201,13 @@ if [ "${1:-}" = jobns ]; then
         # for it. the job doesn't get that fd
         umount -l /result 2>/dev/null || echo shared > /result/ctl
         if [ "${3:-}" = burner ]; then
-            run_as burner job 4>&-
+            run_as burner job 4>&- 5>&-
         else
-            /bin/sh /job/run.sh 4>&-
+            /bin/sh /job/run.sh 4>&- 5>&-
         fi
         echo $? >&4
+        # fd 5 is init's strays file (--report)
+        [ -n "${4:-}" ] && left_running >&5 2>/dev/null
     else
         /bin/sh /job/run.sh
         echo $? > /result/jobrc
@@ -161,6 +225,7 @@ fi
 if [ "${1:-}" != stage2 ]; then
     mount -t proc proc /proc
     mount -t devtmpfs dev /dev 2>/dev/null
+    grep -q 'burner\.inspect=files' /proc/cmdline && inspect_mode
     if ! mount -t ext4 -o noatime /dev/vdb /overlay; then
         echo "burner-init: scratch mount failed" > /dev/console; halt
     fi
@@ -183,7 +248,8 @@ mount_stage2() {
     mount -t devtmpfs dev /dev 2>/dev/null
     exec < /dev/console > /dev/console 2>&1
     mkdir -p /dev/pts /tmp /run; mount -t devpts devpts /dev/pts 2>/dev/null
-    mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null
+    # with --report /tmp stays on the scratch disk, where the inspector sees it
+    grep -q 'burner\.report=1' /proc/cmdline || mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null
     # shared memory for python's multiprocessing and anything else on sem_open
     mkdir -p /dev/shm; mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm 2>/dev/null
     umount -l /rom 2>/dev/null
@@ -311,6 +377,9 @@ start_result() {
     # for them as one, as before
     split=""
     [ "$proto" = 2 ] && ! grep -q 'burner\.merge=1' /proc/cmdline && split=1
+    # --report, protocol 2 only: exec events and what strays stops
+    report=""
+    [ "$proto" = 2 ] && grep -q 'burner\.report=1' /proc/cmdline && report=1
     # --user, protocol 2 only: the job runs as the burner user
     user=""
     [ "$proto" = 2 ] && grep -q 'burner\.user=1' /proc/cmdline && user=burner
@@ -466,10 +535,17 @@ strays() {
             sid "$p" || continue
             # 0 is the kernel's own threads. "?" is never anyone's session
             { [ "$s" != "?" ] && { [ "$s" = "$me" ] || [ "$s" = 0 ]; }; } \
-                || { kill -KILL "$p" 2>/dev/null; found=1; }
+                || { [ -n "${report:-}" ] && stray_note "$p"; kill -KILL "$p" 2>/dev/null; found=1; }
         done
         [ -n "$found" ] || break
     done
+}
+
+# --report: what strays is about to stop, R PID EXE ARG... as hex, the first
+# 64K of it
+stray_note() {
+    [ "$(wc -c < /result/strays 2>/dev/null || echo 0)" -lt 65536 ] || return 0
+    left_note "$1" >> /result/strays
 }
 
 # signal $1 to the job's process group $2, all but unshare at its head and pid
@@ -542,6 +618,14 @@ run_job() {
                 && mount --bind /out /out 2>/dev/null && mount --make-shared /out 2>/dev/null; } \
                 || echo shared > /result/ctl
         fi
+        # whether this image can be looked at after (--report)
+        [ "$proto" = 2 ] && [ -x "$GUEST" ] && echo yes > /result/helper
+        # the exec listener, outside the job's namespaces, before the job
+        if [ -n "$report" ] && [ -x "$GUEST" ]; then
+            "$GUEST" procs ${jobns:+--job-ns} /result/procs 2>/dev/null &
+            procs_pid=$!
+            sleep 0.1
+        fi
         # when the job starts, by the clock the stand-in's lines use
         [ "$proto" = 2 ] && cut -d ' ' -f 1 /proc/uptime > /result/t0 2>/dev/null
         echo "BURNER-$token-BEGIN"
@@ -575,10 +659,10 @@ run_job() {
                 err_pid=$!
                 # fd 4 is init's jobrc, the one way the exit code gets out
                 # shellcheck disable=SC2016
-                { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m -p -f --propagation shared --mount-proc /bin/sh /sbin/burner-init jobns 2 "$1"' sh "$user" < "$stdin" 3>/result/err.fifo 4>/result/jobrc 2>/dev/null; jobend $?; strays; } 2>&1 | capture
+                { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m -p -f --propagation shared --mount-proc /bin/sh /sbin/burner-init jobns 2 "$1" "$2"' sh "$user" "$report" < "$stdin" 3>/result/err.fifo 4>/result/jobrc 5>>/result/strays 2>/dev/null; jobend $?; strays; } 2>&1 | capture
             elif [ "$proto" = 2 ]; then
                 # shellcheck disable=SC2016
-                { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m -p -f --propagation shared --mount-proc /bin/sh /sbin/burner-init jobns 2 "$1"' sh "$user" < "$stdin" 3>&2 4>/result/jobrc 2>/dev/null; jobend $?; strays; } 2>&1 | capture
+                { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m -p -f --propagation shared --mount-proc /bin/sh /sbin/burner-init jobns 2 "$1" "$2"' sh "$user" "$report" < "$stdin" 3>&2 4>/result/jobrc 5>>/result/strays 2>/dev/null; jobend $?; strays; } 2>&1 | capture
             else
                 # shellcheck disable=SC2016
                 { setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m -p -f --propagation shared --mount-proc /bin/sh /sbin/burner-init jobns' < "$stdin" 3>&2 2>/dev/null; jobend $?; strays; } 2>&1 | capture
@@ -594,6 +678,11 @@ run_job() {
             { setsid /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; exec /bin/sh /job/run.sh' sh "$user" < "$stdin"; echo $? > /result/rc; strays; } 2>&1 | capture
         fi
         [ -n "${watchdog:-}" ] && kill "$watchdog" 2>/dev/null
+        # the listener has seen it all by now: its counts go in procs.end
+        if [ -n "${procs_pid:-}" ]; then
+            kill -TERM "$procs_pid" 2>/dev/null
+            wait "$procs_pid" 2>/dev/null
+        fi
         # what the job asked the stand-in for, the first 256K of it
         if [ "$proto" = 2 ] && [ -s /run/burner/services ]; then
             head -c 262144 /run/burner/services > /result/services

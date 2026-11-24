@@ -559,6 +559,16 @@ fi
 
 # ---- 0.4: the report's network part and the time at net.rate
 
+# a 30M fetch at net.rate (2.5M/s) spends most of its time at the cap: the
+# host's tap counters say so in timing_secs.net_capped, and --report prints
+# its network part once, --log none or not
+sudo burner run --img "$IMG" --net web --report --log none --json-fd 2 -- "$PRE"'curl -s -o /dev/null "https://speed.cloudflare.com/__down?bytes=30000000"; echo done' \
+  </dev/null > "$T/cap.out" 2> "$T/cap.err"; rc=$?
+capped=$(tail -n 1 "$T/cap.err" | python3 -I -c 'import json, sys; print(int(json.load(sys.stdin)["result"]["timing_secs"]["net_capped"] or 0))' 2>/dev/null)
+[ "$rc" = 0 ] && [ "${capped:-0}" -ge 5 ] && grep -q '^burner: report on burner-' "$T/cap.err" \
+  && [ "$(grep -c '^burner:   net web: ' "$T/cap.err")" = 1 ] && grep -q "s of the run at the network's rate cap" "$T/cap.err"
+check $? "--report: time at the network cap from the tap's counters (${capped}s), the network part once with --log none" "rc=$rc capped=$capped $(grep -c 'net web' "$T/cap.err")"
+
 # ---- 0.4: debian-systemd
 
 # cleanup: no taps, set elements or state left

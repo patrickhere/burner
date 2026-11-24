@@ -39,6 +39,8 @@ pub enum Status {
     #[default]
     Preparing,
     Running,
+    /// the run's inspector VM is up (--report)
+    Inspecting,
     CleanupFailed,
 }
 
@@ -47,6 +49,7 @@ impl Status {
         match self {
             Status::Preparing => "preparing",
             Status::Running => "running",
+            Status::Inspecting => "inspecting",
             Status::CleanupFailed => "cleanup-failed",
         }
     }

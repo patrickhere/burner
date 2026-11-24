@@ -79,6 +79,12 @@ fn net(r: &Record) -> Option<&Ident> {
 }
 
 /// write down the VMM burner just spawned
+/// the inspector VM's name (--report). on a mac it has no record of its
+/// own: its VMM goes in the run's, which kill and populated cover
+pub fn inspector(id: &str) -> String {
+    format!("{id}-i")
+}
+
 pub fn record(id: &str, pid: u32) -> io::Result<()> {
     let start = started(pid).ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH))?;
     let vmm = Ident {

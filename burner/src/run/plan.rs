@@ -265,9 +265,9 @@ impl RunArgs {
         self.unbuilt_guest().or_else(|| self.unbuilt_net())
     }
 
-    /// what guest protocol 2 and the report bring
+    /// what guest protocol 2 and the report bring: all built
     fn unbuilt_guest(&self) -> Option<&'static str> {
-        self.report.then_some("--report")
+        None
     }
 
     /// what burner answers itself, instead of the internet
@@ -361,6 +361,10 @@ impl RunArgs {
             },
         );
         opt("result", self.result.map(|_| "tar".into()));
+        // the far end makes the report; wrap.sh stops an older one first
+        if self.report {
+            v.push("--report".into());
+        }
         if self.user {
             v.push("--user".into());
         }
@@ -731,6 +735,8 @@ pub(super) struct Plan {
     pub(super) user: bool,
     /// --merge-output: stdout and stderr as one, as before 0.4
     pub(super) merge: bool,
+    /// --report: what the run did, after it
+    pub(super) report: bool,
     pub(super) vcpus: u32,
     pub(super) mem_mib: u32,
     pub(super) disk_gib: u32,
@@ -950,6 +956,7 @@ pub(super) fn plan(cfg: &Config, a: &RunArgs) -> Result<Plan> {
     Ok(Plan {
         user: a.user,
         merge: a.merge_output,
+        report: a.report && !a.shell,
         proto: init.proto,
         legacy: !init.ours,
         img: a.img.clone(),
@@ -1186,7 +1193,7 @@ mod tests {
     #[test]
     fn not_yet_guest() {
         assert_eq!(parse(&["--", "x"]).unbuilt(), None);
-        assert_eq!(parse(&["--report", "--", "x"]).unbuilt(), Some("--report"));
+        assert_eq!(parse(&["--report", "--", "x"]).unbuilt(), None);
         assert_eq!(shell_unbuilt(&["debian"]), None);
         assert_eq!(shell_unbuilt(&["--user", "debian"]), None);
         assert_eq!(parse(&["--user", "--", "x"]).unbuilt(), None);

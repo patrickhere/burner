@@ -347,6 +347,12 @@ fn keep_remote(
     if log.is_none() && result.is_object() {
         result["network"] = Value::Null;
     }
+    // the far end's report: kept only as this burner writes one, every guest
+    // string escaped and every list within its cap, else none
+    if result.is_object() {
+        result["files"] = checked_files(result.get("files"));
+        result["processes"] = checked_processes(result.get("processes"));
+    }
     let elapsed = t0.elapsed().as_secs_f64();
     let head = Head {
         record: RECORD,
@@ -377,9 +383,12 @@ fn keep_remote(
         reason,
         report: args.report(),
     };
-    // the far end's line was capped on the way in; this is the cap on disk
-    if serde_json::to_vec(&result)?.len() > RECORD_CAP - HEAD_CAP {
-        result["network"] = Value::Null;
+    // the far end's line was capped on the way in; this is the cap on disk.
+    // the file rows go first, then the processes, then the connection log
+    for part in ["files", "processes", "network"] {
+        if serde_json::to_vec(&result)?.len() > RECORD_CAP - HEAD_CAP {
+            result[part] = Value::Null;
+        }
     }
     let dir = copies_dir().ok_or_else(|| io::Error::other("no home to keep -H runs in"))?;
     make_dirs(&dir)?;
@@ -394,6 +403,24 @@ fn keep_remote(
         false,
     )?;
     Ok(keeps(&cfg.log))
+}
+
+/// a far end's `files`, as it would be kept here: null unless it reads as
+/// this burner's shape and passes the same recheck a local one does
+fn checked_files(v: Option<&Value>) -> Value {
+    v.filter(|v| v.is_object())
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .and_then(crate::run::records::reread_files)
+        .and_then(|f| serde_json::to_value(f).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn checked_processes(v: Option<&Value>) -> Value {
+    v.filter(|v| v.is_object())
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .and_then(crate::run::records::reread_processes)
+        .and_then(|p| serde_json::to_value(p).ok())
+        .unwrap_or(Value::Null)
 }
 
 /// a record goes in whole or not at all: written aside under a name of its
