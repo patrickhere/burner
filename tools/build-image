@@ -184,6 +184,13 @@ fi
 sudo rm -f "$r/.dockerenv" "$r/etc/resolv.conf" "$r/etc/hosts" "$r/etc/hostname"
 printf '127.0.0.1 localhost\n127.0.1.1 burner\n::1 localhost\n' | sudo tee "$r/etc/hosts" >/dev/null
 echo burner | sudo tee "$r/etc/hostname" >/dev/null
+# what guest/image-setup adds to every image, when this tree has one. it
+# gets the tree it changes, the image's name, what its images/ dir says pid 1
+# is, and BURNER_GUEST from the caller
+if [ -f "$src/guest/image-setup" ]; then
+    sudo env IMG="$name" PID1="$(cat "$img/pid1" 2>/dev/null || :)" BURNER_GUEST="${BURNER_GUEST:-}" \
+        sh "$src/guest/image-setup" "$r" || { echo "$name: guest/image-setup failed" >&2; exit 1; }
+fi
 # an image that would boot and then fail in guest init fails here instead
 sudo chroot "$r" /bin/sh /sbin/burner-init selftest || { echo "$name can't run burner's guest init" >&2; exit 1; }
 # every package in the image and its version, kept next to it. debian's
