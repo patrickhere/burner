@@ -104,6 +104,11 @@ pub fn make(id: &str, ttl_secs: u32) -> anyhow::Result<Made> {
     let digest = ring::digest::digest(&ring::digest::SHA256, &der);
     let sha256 = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
     let kd = Zeroizing::new(key.serialize_der());
+    // rcgen's own copy of the key, wiped before it goes back to the heap.
+    // ring's parsed key inside it isn't wiped by ring: it lives only this
+    // long
+    let mut key = key;
+    zeroize::Zeroize::zeroize(&mut key);
     drop(key);
     let mut s = Zeroizing::new(Vec::with_capacity(64 + der.len() + kd.len()));
     s.extend_from_slice(MAGIC);
@@ -206,8 +211,9 @@ impl Ca {
             der,
             key,
         } = split(b)?;
+        // straight from the caller's (zeroizing) buffer, no copy of our own
         let key = KeyPair::from_pkcs8_der_and_sign_algo(
-            &PrivatePkcs8KeyDer::from(key.to_vec()),
+            &PrivatePkcs8KeyDer::from(key),
             &PKCS_ECDSA_P256_SHA256,
         )
         .ok()?;

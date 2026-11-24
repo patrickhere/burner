@@ -35,7 +35,7 @@ toml = "1.2.1"
 # with rcgen, the guest's tls ended by rustls, both on ring. no aws-lc-rs, no
 # x509-parser, no rustls defaults. the floors keep a lock regen off versions
 # with advisories (rustls < 0.23.46, ring < 0.17.12)
-rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto", "zeroize"] }
 ring = "0.17.12"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 zeroize = "1.9.2"
