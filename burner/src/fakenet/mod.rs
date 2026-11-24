@@ -525,6 +525,28 @@ pub(crate) mod tests {
         assert!(
             matches!(&lines[1], Line::First { bytes, .. } if bytes == "GET /x SPDY/3\\x0d\\x0a\\x0d\\x0a")
         );
+        // and what came after it, in the same read, in a later one, and
+        // inside tls
+        let want = "GET /x SPDY/3\\x0d\\x0a\\x0d\\x0asecret";
+        let first = |lines: &[Line]| {
+            lines.iter().find_map(|l| match l {
+                Line::First { bytes, .. } => Some(bytes.clone()),
+                _ => None,
+            })
+        };
+        let (_, lines, _) = run(&[b"GET /x SPDY/3\r\n\r\nsecret"]);
+        assert_eq!(first(&lines).as_deref(), Some(want));
+        let (_, lines, _) = run(&[b"GET /x SPDY/3\r\n\r\n", b"secret"]);
+        assert_eq!(first(&lines).as_deref(), Some(want));
+        let ca = ca::tests::ca();
+        let (_, lines) = tls_run(
+            ca.clone(),
+            &[ca.cert()],
+            "h.example",
+            &[],
+            b"GET /x SPDY/3\r\n\r\nsecret",
+        );
+        assert_eq!(first(&lines).as_deref(), Some(want));
         // a head too long to end: the request, cut
         let mut big = b"GET /big HTTP/1.1\r\n".to_vec();
         while big.len() < 30_000 {

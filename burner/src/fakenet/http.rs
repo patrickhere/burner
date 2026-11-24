@@ -215,8 +215,14 @@ impl Http {
                     };
                     let head: Vec<u8> = self.buf.drain(..end).collect();
                     if !self.head(&head) {
-                        out.raw = head;
-                        self.bad(&mut out);
+                        // not a request after all: it and whatever comes
+                        // after are the connection's bytes, their start
+                        // said when the guest stops
+                        self.after.clear();
+                        self.keep_after(&head);
+                        let rest = std::mem::take(&mut self.buf);
+                        self.keep_after(&rest);
+                        self.st = St::Over;
                         break;
                     }
                 }
@@ -526,9 +532,19 @@ mod tests {
         assert!(done[1].2 && !close);
         // http/1.0 is one request
         assert!(all(b"GET / HTTP/1.0\r\n\r\n").0[0].2);
-        // not http
-        let (done, close) = all(b"GET\x00 / SSH\r\n\r\n");
-        assert!(done.is_empty() && close);
+        // not http: its bytes, and what came after, at the end
+        for b in [
+            &b"GET\x00 / SSH\r\n\r\nsecret"[..],
+            b"GET /x SPDY/3\r\n\r\nsecret",
+        ] {
+            for at in [b.len() - 3, b.len()] {
+                let mut h = Http::default();
+                let mut r = h.feed(&b[..at]);
+                r.done.extend(h.feed(&b[at..]).done);
+                assert!(r.done.is_empty() && !r.close);
+                assert_eq!(h.end().raw, b, "{at}");
+            }
+        }
     }
 
     #[test]
