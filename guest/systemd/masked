@@ -6,8 +6,12 @@ console-getty.service
 emergency.service
 rescue.service
 systemd-firstboot.service
-# the guest kernel has no modules to load
+# the guest kernel has no modules to load. binfmt_misc's automount held
+# the boot up a second waiting for it, and nothing here registers formats
 systemd-modules-load.service
+systemd-binfmt.service
+proc-sys-fs-binfmt_misc.automount
+proc-sys-fs-binfmt_misc.mount
 # devtmpfs has every device already and nothing here hotplugs
 systemd-udevd.service
 systemd-udevd-control.socket
