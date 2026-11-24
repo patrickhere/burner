@@ -221,8 +221,10 @@ struct Counts {
     /// reply messages
     down: u64,
     /// the handle of the table they're in. the kernel never gives a table
-    /// handle out twice, and a reload makes the table again, so a new one
-    /// means new counters
+    /// handle out twice. a reload goes in place and keeps the table, so a
+    /// new handle means the table was made again (net down and up, which
+    /// stops the VMs first, or an older burner's table replaced) and these
+    /// are new counters
     table: u64,
 }
 
@@ -233,8 +235,8 @@ impl Counts {
         i128::from(self.tries) - i128::from(self.over) + i128::from(self.up) + i128::from(self.down)
     }
 
-    /// not the counters `before` read: a filter reload made the table
-    /// again, or one went down
+    /// not the counters `before` read: the table was made again, or one
+    /// went down
     fn reset_since(self, before: Counts) -> bool {
         self.table != before.table
             || self.tries < before.tries
@@ -290,14 +292,15 @@ impl Watch {
     /// looks just like a reader stuck right after one. that's stopped on
     /// purpose: its socket holds 4M, and the log rules' limits let a VM
     /// fill that in no less than tens of seconds, so a reader that overflows
-    /// wasn't reading, and messages did go unrecorded. a filter
-    /// reload makes the counters again from zero: what they say then was
-    /// all sent since the last read, and what was sent between the last
-    /// read and the reload is only in the counters the reload threw away.
-    /// what was owed before it stays owed, even the bit the last read may
-    /// have said too many (over-limit attempts between its two lists) that
-    /// the next read would have taken back: which part that was can't be
-    /// told, so it fails closed
+    /// wasn't reading, and messages did go unrecorded. a filter reload
+    /// goes in place and keeps the counters, so across one this is the
+    /// plain difference like any other read. only a table made again
+    /// starts them from zero: what they say then was all sent since the
+    /// last read, and what was sent between the last read and that is
+    /// only in the counters it threw away. what was owed before stays
+    /// owed, even the bit the last read may have said too many (over-limit
+    /// attempts between its two lists) that the next read would have taken
+    /// back: which part that was can't be told, so it fails closed
     fn tick(&mut self, now: Instant, before: Seen, counts: Option<Counts>, after: Seen) -> Health {
         let Some(c) = counts else {
             if now.duration_since(self.at) >= BLIND_AFTER {
@@ -336,9 +339,9 @@ impl Watch {
 /// from the next, so it's read before the attempts and traffic between can
 /// only make what was sent look more, never fewer (the next read takes it
 /// back). each list is one ruleset generation, nft starts over when the
-/// ruleset changes under it, and a filter reload between the two shows as a
-/// table with another handle (or a count that went down): then it reads
-/// again, so a sample never mixes an old count with a new one
+/// ruleset changes under it. a reload between the two keeps the counters;
+/// a table made again shows as another handle (or a count that went down):
+/// then it reads again, so a sample never mixes an old count with a new one
 #[cfg(target_os = "linux")]
 fn live_counts(tap: &str) -> Option<Counts> {
     let mut first = list_counts(tap)?;
@@ -884,8 +887,10 @@ mod tests {
         // first, so the sample says 100 more sent, never fewer
         let got = combine(c(100, 0, 5), c(200, 100, 5)).unwrap();
         assert_eq!((got.tries, got.over, got.up), (200, 0, 5));
-        // a reload between them: the table has another handle, even when
-        // every count went up, or a count went down. read again
+        // the table made again between them: it has another handle, even
+        // when every count went up, or a count went down. read again.
+        // a reload in place between them is the same table, counting on
+        assert!(combine(c(100, 0, 5), c(300, 50, 9)).is_some());
         assert!(combine(c(100, 0, 5), table_gen(2, 300, 50, 9)).is_none());
         assert!(combine(c(100, 0, 5), c(3, 0, 0)).is_none());
 
@@ -911,8 +916,24 @@ mod tests {
                 .all(|i| w.tick(at(3 * i), p(105), Some(c(200, 100, 5)), p(105)) == Health::Fine)
         );
         // the same with a reload before the read that would take it back:
-        // which part of what's owed that was can't be told, so all of it
-        // stays owed and the VM is stopped. fail closed
+        // it went in place, the counters ran on, so the next read takes it
+        // back as if there'd been none
+        let mut w = Watch::new(t0, c(100, 0, 5), p(105));
+        w.tick(at(3), p(105), Some(got), p(105));
+        assert_eq!(w.owed, 100);
+        assert_eq!(
+            w.tick(at(6), p(105), Some(c(200, 100, 5)), p(105)),
+            Health::Fine
+        );
+        assert_eq!(w.owed, 0);
+        assert!(
+            (3..10)
+                .all(|i| w.tick(at(3 * i), p(105), Some(c(200, 100, 5)), p(105)) == Health::Fine)
+        );
+        // the table made again there instead (net down and up, or an older
+        // burner's table replaced): which part of what's owed that was
+        // can't be told, so all of it stays owed and the VM is stopped.
+        // fail closed
         let mut w = Watch::new(t0, c(100, 0, 5), p(105));
         w.tick(at(3), p(105), Some(got), p(105));
         w.tick(at(6), p(105), Some(table_gen(2, 0, 0, 0)), p(105));
@@ -921,8 +942,8 @@ mod tests {
             w.tick(at(9), p(105), Some(table_gen(2, 0, 0, 0)), p(105)),
             Health::Stalled
         );
-        // debt owed by a stuck reader stays owed through a flood and a
-        // reload, and it's stopped
+        // debt owed by a stuck reader stays owed through a flood and the
+        // table made again, and it's stopped
         let mut w = Watch::new(t0, c(0, 0, 0), p(0));
         w.tick(at(3), p(0), Some(c(10, 0, 0)), p(0));
         let flood = combine(c(10, 100, 0), c(110, 200, 0)).unwrap();
@@ -933,9 +954,9 @@ mod tests {
             w.tick(at(9), p(0), Some(table_gen(2, 0, 0, 0)), p(0)),
             Health::Stalled
         );
-        // a reload whose new counts passed the old ones, with the same
-        // counter handles inside the new table: the table handle says it's
-        // new, so what it says was all sent since. a reader that keeps up...
+        // a table made again whose new counts passed the old ones, with the
+        // same counter handles inside it: the table handle says it's new,
+        // so what it says was all sent since. a reader that keeps up...
         // (passed on while the counters were read: off what's owed at the next)
         let mut w = Watch::new(t0, c(50, 40, 0), p(10));
         assert_eq!(
@@ -965,12 +986,30 @@ mod tests {
             w.tick(at(9), p(10), Some(table_gen(2, 200, 100, 0)), p(10)),
             Health::Stalled
         );
-        // the reload gap, deferred to 0.4: a message passed on just before
-        // a reload comes off one sent just after it, so a reader stuck on
-        // that second one isn't caught by the counters. here so it's known
+        // the reload gap 0.3.1 had, closed: a message passed on just before
+        // a reload and one sent just after it are two messages, since the
+        // counters ran through the reload. a reader stuck on the second is
+        // caught
         let mut w = Watch::new(t0, c(0, 0, 0), p(0));
+        assert_eq!(w.tick(at(3), p(1), Some(c(1, 0, 0)), p(1)), Health::Fine);
+        assert_eq!(w.owed, 0);
+        assert_eq!(w.tick(at(6), p(1), Some(c(2, 0, 0)), p(1)), Health::Fine);
+        assert_eq!(w.owed, 1);
+        assert_eq!(w.tick(at(9), p(1), Some(c(2, 0, 0)), p(1)), Health::Fine);
         assert_eq!(
-            w.tick(at(3), p(1), Some(table_gen(2, 1, 0, 0)), p(1)),
+            w.tick(at(12), p(1), Some(c(2, 0, 0)), p(1)),
+            Health::Stalled
+        );
+        // and a flood across a reload, with a reader that keeps up: the
+        // counts run on, nothing is owed, it's never stopped
+        let mut w = Watch::new(t0, c(0, 0, 0), p(0));
+        assert!((1..20).all(|i| {
+            let n = 300 * i;
+            w.tick(at(3 * i), p(n - 100), Some(c(n, 0, 0)), p(n)) == Health::Fine
+        }));
+        assert_eq!(w.owed, 100);
+        assert_eq!(
+            w.tick(at(60), p(5700), Some(c(5700, 0, 0)), p(5700)),
             Health::Fine
         );
         assert_eq!(w.owed, 0);
@@ -1058,7 +1097,8 @@ mod tests {
         let mut w = new(0, 0);
         assert_eq!(w.tick(at(3), p(0), c(0), s(1, 1, 1)), Fine);
         assert!((2..10).all(|i| w.tick(at(3 * i), s(1, 1, 1), c(2), s(1, 1, 1)) == Fine));
-        // a reload: the counters start over. the 3 since were passed on
+        // the table made again: the counters start over. the 3 since were
+        // passed on
         let mut w = new(50, 50);
         assert_eq!(w.tick(at(3), p(50), c(3), p(53)), Fine);
         assert!((2..10).all(|i| w.tick(at(3 * i), p(53), c(3), p(53)) == Fine));

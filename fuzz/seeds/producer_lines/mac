@@ -1,0 +1,9 @@
+{"k":"conn","proto":"tcp","sport":5,"dst":"140.82.112.3","port":443,"verdict":"allowed","reason":null}
+{"k":"outcome","sport":5,"dst":"140.82.112.3","port":443,"outcome":"answered"}
+{"k":"bytes","sport":5,"dst":"140.82.112.3","port":443,"up":517,"down":4096}
+{"k":"conn","proto":"tcp","sport":6,"dst":"192.168.1.1","port":80,"verdict":"blocked","reason":"host"}
+{"k":"conn","proto":"icmp","sport":0,"dst":"1.1.1.1","port":0,"verdict":"blocked","reason":"proto"}
+{"k":"dns","dst":"9.9.9.9","sport":7,"verdict":"allowed","reason":null,"dns":{"id":1,"name":"a\\027b","qtype":1,"rcode":null}}
+{"k":"answer","dst":"9.9.9.9","sport":7,"dns":{"id":1,"name":"a\\027b","qtype":1,"rcode":0,"answers":["1.2.3.4"]}}
+{"k":"dns","dst":"8.8.8.8","sport":8,"verdict":"blocked","reason":"not_resolver","dns":{"id":2,"name":null,"qtype":null,"rcode":null,"malformed":true}}
+{"k":"counts","blocked":3,"not_itemized":1}

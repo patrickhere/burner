@@ -1,0 +1,4 @@
+	dout text
+burner-0123456789abcdef0123456789abcdef wrap linux 1000 sudo burner 0.3.1
+burner-0123456789abcdef0123456789abcdef start burner-3fa1c2b7d10e
+moreburner-0123456789abcdef0123456789abcdef status {"ok":true,"command":"run"}

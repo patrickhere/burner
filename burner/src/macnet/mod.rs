@@ -5,7 +5,7 @@
 //! starts it in the VMM's process group, so it goes when the VM does, and it
 //! exits on its own once the VM's end of the socket closes.
 
-mod net;
+pub(crate) mod net;
 pub(crate) mod policy;
 pub(crate) mod route;
 pub(crate) mod sandbox;

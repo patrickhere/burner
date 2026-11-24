@@ -27,6 +27,90 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "result_tar"
+path = "fuzz_targets/result_tar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "result_clean"
+path = "fuzz_targets/result_clean.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "term_filter"
+path = "fuzz_targets/term_filter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tty_escape"
+path = "fuzz_targets/tty_escape.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "console_markers"
+path = "fuzz_targets/console_markers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "halt_line"
+path = "fuzz_targets/halt_line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nflog_batch"
+path = "fuzz_targets/nflog_batch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "producer_lines"
+path = "fuzz_targets/producer_lines.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "remote_frames"
+path = "fuzz_targets/remote_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "remote_envelope"
+path = "fuzz_targets/remote_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "macnet_classify"
+path = "fuzz_targets/macnet_classify.rs"
+test = false
+doc = false
+bench = false
+
 # the guest side's and the report's go under this one, each calling
 # burnervm::fuzzcheck::guest
 
