@@ -813,9 +813,16 @@ impl Gw<'_> {
             return;
         }
         if self.pol.mode == Mode::Fake || to_dns {
-            if self.conns.len() + self.pending.len() + self.locals.len() >= MAX_FLOWS
-                || !self.new_conns.take()
-            {
+            let full = self.conns.len() + self.pending.len() + self.locals.len() >= MAX_FLOWS;
+            if full || !self.new_conns.take() {
+                self.events.blocked(Line::Conn {
+                    proto: Proto::Tcp,
+                    sport,
+                    dst,
+                    port,
+                    verdict: crate::netmodel::Verdict::Blocked,
+                    reason: Some(if full { Reason::Flows } else { Reason::Rate }),
+                });
                 self.reset(frame.to_vec());
                 return;
             }

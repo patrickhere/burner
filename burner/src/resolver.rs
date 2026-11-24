@@ -74,7 +74,11 @@ pub struct Resolver {
     pending: HashMap<u16, Pending>,
     tokens: f64,
     filled: Instant,
-    next_id: u16,
+    /// burner's query ids: a keyed hash of a counter, with keys the OS's
+    /// random gave this process, so one id seen upstream says nothing of
+    /// the next
+    ids: std::collections::hash_map::RandomState,
+    next_id: u64,
 }
 
 impl Resolver {
@@ -87,7 +91,8 @@ impl Resolver {
             pending: HashMap::new(),
             tokens: BURST,
             filled: now,
-            next_id: seed,
+            ids: std::collections::hash_map::RandomState::new(),
+            next_id: u64::from(seed),
         }
     }
 
@@ -115,13 +120,24 @@ impl Resolver {
 
     /// a ticket no pending query has
     fn ticket(&mut self) -> u16 {
+        use std::hash::BuildHasher;
         loop {
-            // an odd step through every u16, from a random start
-            self.next_id = self.next_id.wrapping_add(0x9e37);
-            if !self.pending.contains_key(&self.next_id) {
-                return self.next_id;
+            self.next_id = self.next_id.wrapping_add(1);
+            let t = self.ids.hash_one(self.next_id) as u16;
+            if !self.pending.contains_key(&t) {
+                return t;
             }
         }
+    }
+
+    /// what a pending query asks upstream: more room for a guest on tcp
+    fn query(p: &Pending, ticket: u16) -> Vec<u8> {
+        let udp = if p.from.tcp {
+            dns::TCP_UPSTREAM
+        } else {
+            dns::UDP_MAX as u16
+        };
+        dns::build_query_for(ticket, &p.q.labels, p.q.qtype, udp)
     }
 
     fn take_token(&mut self, now: Instant) -> bool {
@@ -205,18 +221,16 @@ impl Resolver {
             );
         }
         let ticket = self.ticket();
-        let bytes = dns::build_query(ticket, &q.labels, q.qtype);
-        self.pending.insert(
-            ticket,
-            Pending {
-                from,
-                q,
-                rd,
-                max,
-                upstream: 0,
-                asked: now,
-            },
-        );
+        let p = Pending {
+            from,
+            q,
+            rd,
+            max,
+            upstream: 0,
+            asked: now,
+        };
+        let bytes = Self::query(&p, ticket);
+        self.pending.insert(ticket, p);
         (
             vec![Out::Upstream { upstream: 0, bytes }],
             vec![self.line(from, Verdict::Allowed, None, info)],
@@ -266,7 +280,7 @@ impl Resolver {
                 let ticket = self.ticket();
                 out.push(Out::Upstream {
                     upstream: p.upstream,
-                    bytes: dns::build_query(ticket, &p.q.labels, p.q.qtype),
+                    bytes: Self::query(&p, ticket),
                 });
                 self.pending.insert(ticket, p);
             } else {

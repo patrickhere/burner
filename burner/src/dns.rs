@@ -311,10 +311,18 @@ pub fn parse_question(b: &[u8]) -> Result<Question, (Option<u16>, Refusal)> {
     })
 }
 
+/// the udp size burner offers upstream for a guest that asked over tcp
+pub const TCP_UPSTREAM: u16 = 4096;
+
 /// a query burner sends upstream for a guest's question: its own id, RD,
 /// the one question in class IN, and an EDNS record offering UDP_MAX with
 /// no options. built from the labels alone
 pub fn build_query(id: u16, labels: &[Vec<u8>], qtype: u16) -> Vec<u8> {
+    build_query_for(id, labels, qtype, UDP_MAX as u16)
+}
+
+/// build_query, offering `udp` bytes in its EDNS record
+pub fn build_query_for(id: u16, labels: &[Vec<u8>], qtype: u16, udp: u16) -> Vec<u8> {
     let mut v = Vec::with_capacity(32 + labels.iter().map(|l| l.len() + 1).sum::<usize>());
     v.extend(id.to_be_bytes());
     v.extend([0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1]);
@@ -327,7 +335,7 @@ pub fn build_query(id: u16, labels: &[Vec<u8>], qtype: u16) -> Vec<u8> {
     v.extend([0, 1]);
     // OPT: the root name, type 41, the udp size as its class, no ttl, no data
     v.extend([0, 0, 41]);
-    v.extend((UDP_MAX as u16).to_be_bytes());
+    v.extend(udp.to_be_bytes());
     v.extend([0, 0, 0, 0, 0, 0]);
     v
 }

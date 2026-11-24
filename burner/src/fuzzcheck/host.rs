@@ -873,7 +873,14 @@ pub fn resolver(data: &[u8]) {
                 Out::Upstream { upstream, bytes } => {
                     assert!(upstream < 3);
                     let q = crate::dns::parse_question(&bytes).expect("burner's own query");
-                    assert_eq!(bytes, crate::dns::build_query(q.id, &q.labels, q.qtype));
+                    // the room it offers: udp's, or more for a guest on tcp
+                    assert!(
+                        [crate::dns::UDP_MAX as u16, crate::dns::TCP_UPSTREAM]
+                            .iter()
+                            .any(|&u| bytes
+                                == crate::dns::build_query_for(q.id, &q.labels, q.qtype, u)),
+                        "{bytes:02x?}"
+                    );
                     last = Some((upstream, bytes));
                 }
                 Out::Guest { to, bytes } => {
