@@ -295,6 +295,10 @@ impl Config {
         if crate::net::Mode::parse(&l.net).is_none() && l.net != "fake" {
             bail!("limits.net must be none, fake, web or open");
         }
+        // not built yet: a setting that would quietly do nothing is refused
+        if self.net.dns.is_some() {
+            bail!("net.dns: not yet, leave it out for now");
+        }
         if l.vcpus == 0
             || l.mem_mib < 128
             || l.disk_gib == 0
@@ -320,10 +324,7 @@ impl Config {
         if self.log.keep_mib.is_some_and(|m| m > KEEP_MIB_MAX) {
             bail!("log.keep_mib goes up to {KEEP_MIB_MAX}, 10 GiB");
         }
-        // a setting that would quietly do nothing is refused instead
-        if self.net.dns.is_some() {
-            bail!("net.dns: not yet, leave it out for now");
-        }
+        // not built yet: a setting that would quietly do nothing is refused
         if self.log.keep_mib.is_some() {
             bail!("log.keep_mib: not yet, leave it out for now");
         }
