@@ -506,9 +506,22 @@ pub(super) fn image_proto(cfg: &Config, img: &str) -> u32 {
     if crate::config::trusted_file(&path).is_err() {
         return GUEST_PROTO_MIN;
     }
+    // nonblocking, so a fifo there can't hold the run up, and then only a
+    // regular file counts
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(f) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+    else {
+        return GUEST_PROTO_MIN;
+    };
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
+        return GUEST_PROTO_MIN;
+    }
     let mut b = Vec::new();
-    match fs::File::open(&path).map(|f| f.take(INIT_CAP + 1).read_to_end(&mut b)) {
-        Ok(Ok(n)) if n as u64 <= INIT_CAP => proto_of(&b),
+    match f.take(INIT_CAP + 1).read_to_end(&mut b) {
+        Ok(n) if n as u64 <= INIT_CAP => proto_of(&b),
         _ => GUEST_PROTO_MIN,
     }
 }
@@ -994,6 +1007,15 @@ mod tests {
         big.resize(INIT_CAP as usize + 1, b'\n');
         fs::write(img.join("init"), big).unwrap();
         assert_eq!(image_proto(&cfg, "x"), GUEST_PROTO_MIN, "too big");
+        // a fifo is never waited on, a dir isn't a copy
+        fs::remove_file(img.join("init")).unwrap();
+        let c = std::ffi::CString::new(img.join("init").to_str().unwrap()).unwrap();
+        // SAFETY: a valid C string path
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(image_proto(&cfg, "x"), GUEST_PROTO_MIN, "fifo");
+        fs::remove_file(img.join("init")).unwrap();
+        fs::create_dir(img.join("init")).unwrap();
+        assert_eq!(image_proto(&cfg, "x"), GUEST_PROTO_MIN, "dir");
         fs::remove_dir_all(&d).unwrap();
     }
 
