@@ -222,7 +222,9 @@ check "  everything as it was" diff /tmp/m-before <(manifest)
 touch /tmp/slow-reap-0.4.1
 rm -f /tmp/in-reap
 setsid sh "$i041" > /tmp/inst.log 2>&1 & ipid=$!
-for _ in $(seq 100); do [ -e /tmp/in-reap ] && break; sleep 0.1; done
+# up to a minute to get there: a slow box (a loaded VM) takes more than 10s
+for _ in $(seq 600); do [ -e /tmp/in-reap ] && break; sleep 0.1; done
+check "0.4.1 with a slow reap gets to it" test -e /tmp/in-reap
 kill -TERM -- "-$ipid"
 wait "$ipid"; rc=$?
 rm -f /tmp/slow-reap-0.4.1

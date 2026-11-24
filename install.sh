@@ -155,7 +155,8 @@ waiters() {
 # and don't count, nor do other commands, which never start a VM
 old_runs() {
     me=$(pgid $$)
-    owners=$(cat "$state"/vms/* 2>/dev/null | grep -o '"pid": *[0-9]*' | grep -o '[0-9]*$')
+    # set -e: no VMs, and grep finding nothing, isn't the end of this
+    owners=$(cat "$state"/vms/* 2>/dev/null | grep -o '"pid": *[0-9]*' | grep -o '[0-9]*$') || owners=""
     for e in /proc/[0-9]*/exe; do
         [ "$(readlink "$e" 2>/dev/null)" = "$BIN (deleted)" ] || continue
         p=${e#/proc/}; p=${p%/exe}
