@@ -649,10 +649,14 @@ run_job() {
         # before that namespace exists, so the job's copy of /result can go
         # without an unmount reaching init's through a shared parent. where
         # that can't be, the job can reach it, and the host says so
+        # a namespace whose setup didn't take is never used: the job runs in
+        # init's own then, the weaker way the host warns about
         if [ "$proto" = 2 ]; then
-            { [ -n "$jobns" ] && mount --make-rprivate / 2>/dev/null \
-                && mount --bind /out /out 2>/dev/null && mount --make-shared /out 2>/dev/null; } \
-                || echo shared > /result/ctl
+            if [ -z "$jobns" ] || ! { mount --make-rprivate / && mount --bind /out /out \
+                && mount --make-shared /out; } 2>/dev/null; then
+                jobns=""
+                echo shared > /result/ctl
+            fi
         fi
         # whether this image can be looked at after (--report)
         [ "$proto" = 2 ] && [ -x "$GUEST" ] && echo yes > /result/helper
