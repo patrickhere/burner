@@ -334,8 +334,14 @@ pub(crate) fn classify(frame: &[u8], guest: Ipv4Addr, known: impl Fn(&Key) -> bo
     let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) else {
         return Verdict::Drop;
     };
-    // smoltcp 0.12 doesn't refuse a header length under 20 itself
-    if ip.header_len() < 20 || ip.src_addr() != guest || ip.more_frags() || ip.frag_offset() != 0 {
+    // smoltcp 0.12's checked packet doesn't refuse a version other than 4
+    // or a header length under 20 itself
+    if ip.version() != 4
+        || ip.header_len() < 20
+        || ip.src_addr() != guest
+        || ip.more_frags()
+        || ip.frag_offset() != 0
+    {
         return Verdict::Drop;
     }
     match ip.next_header() {
