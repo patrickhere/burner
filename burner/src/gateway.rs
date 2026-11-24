@@ -118,6 +118,30 @@ struct Stream {
     eof: bool,
 }
 
+/// every fd this process has is one of `want`, by /proc/self/fd (the
+/// listing's own fd aside). false when that can't be read
+fn only_these_fds(want: &[i32]) -> bool {
+    let Ok(rd) = std::fs::read_dir("/proc/self/fd") else {
+        return false;
+    };
+    for e in rd {
+        let Ok(e) = e else { return false };
+        let Some(fd) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            return false;
+        };
+        if want.contains(&fd) {
+            continue;
+        }
+        // the directory this is reading, and nothing else
+        let link = std::fs::read_link(e.path()).unwrap_or_default();
+        let s = link.to_string_lossy();
+        if !(s.starts_with("/proc/") && s.ends_with("/fd")) {
+            return false;
+        }
+    }
+    true
+}
+
 fn errno() -> i32 {
     io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
@@ -266,6 +290,18 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
         || upstreams > crate::resolver::UPSTREAMS
     {
         eprintln!("burner: {GATEWAY_ARG} is internal, run by burner run");
+        return ExitCode::from(2);
+    }
+    // nothing open but what burner run gave it: an fd it inherited past
+    // those (a socket the caller left open) would be one more way out, and
+    // the filter can't tell one socket from another
+    let mut want: Vec<i32> = vec![0, 1, 2, UDP, TCP];
+    if fake {
+        want.push(FAKE);
+    }
+    want.extend(&ups);
+    if !only_these_fds(&want) {
+        eprintln!("burner: {GATEWAY_ARG} has an fd it wasn't given, refusing to run");
         return ExitCode::from(2);
     }
     // exec made it dumpable again: nothing else may attach to it or read

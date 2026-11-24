@@ -36,7 +36,7 @@ pub fn hello(b: &[u8]) -> Option<TlsInfo> {
     if b.len() < (5 + len).min(RECORD_MAX) {
         return None;
     }
-    let rec = &b[5..(5 + len).min(b.len())];
+    let rec = &b[5..(5 + len).min(b.len()).min(RECORD_MAX)];
     Some(parse(rec).unwrap_or(TlsInfo {
         sni: None,
         alpn: Vec::new(),
