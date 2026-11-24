@@ -40,7 +40,7 @@ const LIST_COMMAND: usize = 60;
 
 impl LogArgs {
     /// a flag that parses but isn't built yet
-    fn unbuilt(&self) -> Option<&'static str> {
+    pub fn unbuilt(&self) -> Option<&'static str> {
         self.report.then_some("burner log --report: not yet")
     }
 

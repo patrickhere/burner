@@ -57,6 +57,11 @@ const IMAGES: [&str; 2] = ["alpine", "debian"];
 /// what setup takes as an image name: those, and the ones not built yet
 const NAMES: [&str; 3] = ["alpine", "debian", "debian-systemd"];
 
+/// what setup can't do yet, checked before the config loads
+pub fn not_yet(a: &SetupArgs) -> Option<String> {
+    unbuilt(&a.images)
+}
+
 /// an image setup knows the name of but can't install yet
 fn unbuilt(images: &[String]) -> Option<String> {
     let i = images.iter().find(|i| !IMAGES.contains(&i.as_str()))?;

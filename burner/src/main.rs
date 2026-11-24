@@ -521,6 +521,20 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Man(a) => return Ok(completions::man(Cli::command(), a)),
         _ => {}
     }
+    // flags that aren't built yet are refused whatever the config says
+    let not_yet = match &cli.cmd {
+        Cmd::Log(a) => a.unbuilt().map(String::from),
+        Cmd::Setup(a) => setup::not_yet(a),
+        _ => None,
+    };
+    if let Some(why) = not_yet {
+        return Ok(json::fail(
+            cli.cmd.name(),
+            exit::EXIT_USAGE,
+            Kind::Usage,
+            why,
+        ));
+    }
     let t0 = Instant::now();
     // a shell is a run with the caller's terminal from here on
     let run_args = match &cli.cmd {
