@@ -1049,7 +1049,12 @@ mod linux {
         (0..ts.len()).filter(|&i| rule(&ts[i]).is_some()).collect()
     }
 
+    /// w_in counts what reaches the host from any tap but burner's own dns
+    /// and fake mode's port at a gateway address, which burner's input chain
+    /// lets in only at a VM's own gateway and drops everywhere else in the
+    /// subnet before this sees it
     pub fn table_text(name: &str, subnet: &str, uplink: &str, ts: &[Target]) -> String {
+        let fake = crate::net::FAKE_PORT;
         let mut fwd = String::new();
         for (i, t) in ts.iter().enumerate() {
             let Some(rule) = rule(t) else { continue };
@@ -1058,7 +1063,7 @@ mod linux {
         format!(
             "table inet {name} {{\n\
              \x20   chain w_fwd {{\n        type filter hook forward priority filter - 5; policy accept;\n{fwd}    }}\n\
-             \x20   chain w_in {{\n        type filter hook input priority filter + 50; policy accept;\n        iifname \"bn*\" counter comment \"in\"\n    }}\n\
+             \x20   chain w_in {{\n        type filter hook input priority filter + 50; policy accept;\n        iifname \"bn*\" ip daddr {subnet} meta l4proto {{ tcp, udp }} th dport {{ 53, {fake} }} return\n        iifname \"bn*\" counter comment \"in\"\n    }}\n\
              \x20   chain w_post {{\n        type filter hook postrouting priority filter; policy accept;\n        ip saddr {subnet} oifname != \"{uplink}\" oifname != \"bn*\" counter comment \"post\"\n    }}\n\
              \x20   chain w_v6sent {{\n        type filter hook prerouting priority -451; policy accept;\n        iifname \"bn*\" meta nfproto ipv6 counter comment \"v6sent\"\n    }}\n\
              \x20   chain w_v6past {{\n        type filter hook prerouting priority -449; policy accept;\n        iifname \"bn*\" meta nfproto ipv6 counter comment \"v6past\"\n    }}\n\
@@ -1571,6 +1576,8 @@ mod tests {
             "ip saddr 172.29.217.0/24 ip daddr 192.168.1.1 tcp dport 80 counter comment"
         ));
         assert!(!t.contains("198.51"), "names aren't witnessed");
+        // burner's own dns and fake port at a gateway aren't a way in
+        assert!(t.contains("iifname \"bn*\" ip daddr 172.29.217.0/24 meta l4proto { tcp, udp } th dport { 53, 29217 } return\n        iifname \"bn*\" counter comment \"in\""));
         let mut c = std::collections::HashMap::new();
         assert_eq!(linux::v6_saw(None), "inconclusive");
         c.insert("v6sent".to_string(), 4u64);
