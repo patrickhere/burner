@@ -597,20 +597,25 @@ fi
 
 # 34 the systemctl stand-in: it says yes and keeps a pretend state, so the
 # check after enable --now agrees, and a run it answered says so at the end
-# with a services warning, without --report too
-# debian-systemd has the real systemctl, no stand-in (systemd.sh)
-if [ "$IMG" = debian-systemd ]; then
-    echo "SKIP  the systemctl stand-in  (none on $IMG)"
-else
-    sudo burner run --img "$IMG" --json-fd 2 -- 'systemctl enable --now foo && systemctl is-active foo; systemctl is-enabled bar; echo "rc=$?"; [ -d /run/systemd/system ] && echo sd' \
-      </dev/null > "$T/st.out" 2> "$T/st.err"; rs=$?
-    w=$(tail -n 1 "$T/st.err" | python3 -I -c 'import json, sys; print(" ".join(x["message"] for x in json.load(sys.stdin)["warnings"] if x["kind"] == "services"))' 2>/dev/null)
+# with a services warning, without --report too. an image with systemd as
+# pid 1 has no stand-in: systemd itself answers (no unit foo), and the run
+# says nothing about a stand-in (systemd.sh checks systemd's own rows)
+sudo burner run --img "$IMG" --json-fd 2 -- 'systemctl enable --now foo && systemctl is-active foo; systemctl is-enabled bar; echo "rc=$?"; [ -d /run/systemd/system ] && echo sd' \
+  </dev/null > "$T/st.out" 2> "$T/st.err"; rs=$?
+w=$(tail -n 1 "$T/st.err" | python3 -I -c 'import json, sys; print(" ".join(x["message"] for x in json.load(sys.stdin)["warnings"] if x["kind"] == "services"))' 2>/dev/null)
+case $IMG in
+*-systemd)
+    [ "$rs" = 0 ] && [ "$(tr '\n' ' ' < "$T/st.out")" = "not-found rc=4 sd " ] \
+      && ! grep -q 'stand-in' "$T/st.err" && [ -z "$w" ] \
+      && ok "no stand-in on $IMG: systemd answers, no stand-in line or warning" \
+      || bad "systemctl on $IMG" "rc=$rs out=$(tr '\n' ' ' < "$T/st.out") w=$w err=$(grep stand-in "$T/st.err")" ;;
+*)
     [ "$rs" = 0 ] && [ "$(tr '\n' ' ' < "$T/st.out")" = "active disabled rc=1 sd " ] \
       && grep -qx 'burner: the systemctl stand-in got 3 calls and started nothing: enable --now foo, is-active foo, +1 more (--report lists them)' "$T/st.err" \
       && [ "$w" = "the systemctl stand-in got 3 calls and started nothing" ] \
       && ok "the systemctl stand-in: enable --now, is-active says active, the end line and the warning" \
-      || bad "the systemctl stand-in" "rc=$rs out=$(tr '\n' ' ' < "$T/st.out") w=$w err=$(grep stand-in "$T/st.err")"
-fi
+      || bad "the systemctl stand-in" "rc=$rs out=$(tr '\n' ' ' < "$T/st.out") w=$w err=$(grep stand-in "$T/st.err")" ;;
+esac
 
 # 35 --user: the job runs as the image's burner user, with passwordless sudo,
 # its home as HOME, and /work and /out its own before it starts
@@ -646,19 +651,26 @@ print(" ".join("1" if o else "0" for o in ok))' 2>/dev/null)
   || bad "--report files" "rc=$rf checks=$fl $(grep '^burner:   files' "$T/f.err")"
 
 # 37 the inspector's lifecycle: ls shows it inspecting, burner kill during it
-# ends the run 130, and its cgroup and jail go with the run's
-( sudo burner run --img "$IMG" --disk 4 --report --tag insp -- \
-    'for i in $(seq 280); do head -c 8000000 /dev/urandom > /var/tmp/f$i; done' </dev/null >/dev/null 2>&1; echo $? > "$T/insp.rc" ) &
-seen=""; for _ in $(seq 240); do
-    sudo burner ls 2>/dev/null | grep ' insp ' | grep -q inspecting && { seen=1; break; }
+# ends the run 130, and its cgroup and jail go with the run's. ls is asked
+# until the run ends, however long the job's writes take on this box (10
+# minutes at most); the statuses it saw say where it got to if it fails
+rm -f "$T/insp.rc"
+( sudo burner run --img "$IMG" --disk 4 --report --tag insp --json-fd 2 -- \
+    'for i in $(seq 280); do head -c 8000000 /dev/urandom > /var/tmp/f$i; done' </dev/null >/dev/null 2>"$T/insp.err"; echo $? > "$T/insp.rc" ) &
+seen=""; saw=""; s0=$(date +%s)
+while [ ! -s "$T/insp.rc" ] && [ $(($(date +%s) - s0)) -lt 600 ]; do
+    st=$(sudo burner ls 2>/dev/null | awk '$2 == "insp" { print $8 }')
+    case "$saw " in *" ${st:-none}@"*) ;; *) saw="$saw ${st:-none}@$(($(date +%s) - s0))s" ;; esac
+    [ "$st" = inspecting ] && { seen=1; break; }
     sleep 0.5
 done
 [ -n "$seen" ] && sudo burner kill --tag insp >/dev/null 2>&1
 wait
 left=$(sudo sh -c 'ls -d /sys/fs/cgroup/burner/*-i /var/lib/burner/jail/firecracker/*-i 2>/dev/null' | wc -l)
+tm=$(tail -n 1 "$T/insp.err" | python3 -I -c 'import json, sys; t = json.load(sys.stdin)["result"]["timing_secs"]; print(t["command"], t["inspect"])' 2>/dev/null)
 [ -n "$seen" ] && [ "$(cat "$T/insp.rc")" = 130 ] && [ "$left" = 0 ] \
   && ok "the inspector shows as inspecting, burner kill during it is 130, nothing of it is left" \
-  || bad "the inspector's lifecycle" "seen=$seen rc=$(cat "$T/insp.rc") left=$left"
+  || bad "the inspector's lifecycle" "seen=$seen rc=$(cat "$T/insp.rc") left=$left ls:$saw command,inspect=$tm"
 
 # 38 processes from the guest's exec listener: what ran, what was left
 # running and stopped, an argv with a newline escaped

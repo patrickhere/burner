@@ -28,8 +28,12 @@ pub const REPORT_CAP: u64 = 2 << 20;
 pub struct GuestReport {
     /// the calls, the first SERVICE_ROWS of them
     pub services: Vec<Service>,
-    /// every call the stand-in wrote down, rows or not
+    /// every record of result/services, rows or not: the stand-in's calls,
+    /// and on an image with systemd as pid 1 the units systemd started
     pub services_calls: u64,
+    /// the ones of those that were the stand-in's (source stand-in)
+    #[serde(default)]
+    pub stand_in_calls: u64,
     /// guest init cut its copy at SERVICES_CAP
     pub services_cut: bool,
     /// lines that didn't parse, dropped
@@ -198,6 +202,9 @@ pub fn services(raw: &[u8], t0: Option<f64>, cut: bool) -> GuestReport {
         match service_line(l, t0) {
             Some(s) => {
                 r.services_calls += 1;
+                if s.source == "stand-in" {
+                    r.stand_in_calls += 1;
+                }
                 if r.services.len() < SERVICE_ROWS {
                     r.services.push(s);
                 }
@@ -228,8 +235,12 @@ pub fn reread(b: &[u8]) -> Option<GuestReport> {
                 .all(|a| a.chars().count() <= ARG_CHARS && guesttext::is_escaped(a))
             && s.t.is_none_or(|t| t.is_finite() && t >= 0.0)
     };
+    let stand_in_rows = r.services.iter().filter(|s| s.source == "stand-in").count() as u64;
     let fits = r.services.len() <= SERVICE_ROWS
         && r.services.len() as u64 <= r.services_calls
+        && r.stand_in_calls <= r.services_calls
+        && stand_in_rows <= r.stand_in_calls
+        && r.services.len() as u64 - stand_in_rows <= r.services_calls - r.stand_in_calls
         && r.services.iter().all(ok_service);
     if !fits {
         return None;
@@ -245,9 +256,11 @@ pub fn reread(b: &[u8]) -> Option<GuestReport> {
 }
 
 /// the end line a run whose stand-in got calls gets without --report, and
-/// the json warning's words (burner's only: the calls are guest text)
+/// the json warning's words (burner's only: the calls are guest text).
+/// only the stand-in's: what systemd started on a systemd image is real,
+/// and --report lists it
 pub fn stand_in_line(r: &GuestReport) -> Option<(String, String)> {
-    let n = r.services_calls;
+    let n = r.stand_in_calls;
     // records it couldn't read are no proof of no calls
     if n == 0 && (r.services_bad > 0 || r.services_cut) {
         let w = format!(
@@ -265,6 +278,7 @@ pub fn stand_in_line(r: &GuestReport) -> Option<(String, String)> {
     let shown: Vec<String> = r
         .services
         .iter()
+        .filter(|s| s.source == "stand-in")
         .take(2)
         .map(|s| {
             let a = s.argv.join(" ");
@@ -508,15 +522,48 @@ fn files_lines(f: &serde_json::Value, out: &mut Vec<String>, limits: &mut Vec<St
     }
 }
 
-/// the services part: every call, 10 at most
+/// the services part: every call, 10 at most. on an image with systemd as
+/// pid 1 the rows are systemd's (source systemd): units it really ran
 fn services_lines(p: Option<&serde_json::Value>, out: &mut Vec<String>) {
-    let calls = p
+    let (units, calls): (Vec<serde_json::Value>, Vec<serde_json::Value>) = p
         .and_then(|p| p.get("services"))
         .and_then(|s| s.as_array())
         .cloned()
-        .unwrap_or_default();
-    out.push("  services, the systemctl stand-in (nothing was started):".into());
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|c| st(c, "source") == Some("systemd"));
     let whole = p.and_then(|p| p.get("complete")).and_then(|c| c.as_bool()) == Some(true);
+    if !units.is_empty() {
+        out.push("  services, as systemd ran them:".into());
+        for u in units.iter().take(SERVICE_LINES) {
+            let words = |k: &str| -> Vec<&str> {
+                u.get(k)
+                    .and_then(|a| a.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                    .unwrap_or_default()
+            };
+            let states = words("states");
+            out.push(format!(
+                "    {} ({})",
+                words("argv").join(" "),
+                if states.is_empty() {
+                    "no change".to_string()
+                } else {
+                    states.join(", ")
+                }
+            ));
+        }
+        if units.len() > SERVICE_LINES {
+            out.push(format!("    +{} more", units.len() - SERVICE_LINES));
+        }
+        if calls.is_empty() {
+            if !whole {
+                out.push("    (the list may be missing some)".into());
+            }
+            return;
+        }
+    }
+    out.push("  services, the systemctl stand-in (nothing was started):".into());
     if calls.is_empty() {
         out.push(if whole || p.is_none() {
             "    none were called".into()
@@ -853,6 +900,61 @@ mod tests {
         let (line, _) = stand_in_line(&services(b"S nope\n", None, false)).unwrap();
         assert!(line.contains("1 records burner couldn't read"), "{line}");
         assert!(stand_in_line(&services(b"", None, false)).is_none());
+    }
+
+    #[test]
+    fn systemd_rows_arent_the_stand_ins() {
+        // debian-systemd: init writes what systemd ran, source systemd
+        let raw = format!(
+            "S 3.000 0 systemd enabled,running systemd {}\nS 4.000 0 systemd failed systemd {}\n",
+            hex("held.service"),
+            hex("cron.service"),
+        );
+        let r = services(raw.as_bytes(), None, false);
+        assert_eq!((r.services_calls, r.stand_in_calls), (2, 0));
+        assert_eq!(reread(&serde_json::to_vec(&r).unwrap()), Some(r));
+        assert!(stand_in_line(&services(raw.as_bytes(), None, false)).is_none());
+        // one of each: the line counts and shows only the stand-in's
+        let mixed = format!(
+            "{raw}S 5.000 0 stand-in asked systemctl {} {}\n",
+            hex("restart"),
+            hex("foo")
+        );
+        let r = services(mixed.as_bytes(), None, false);
+        assert_eq!((r.services_calls, r.stand_in_calls), (3, 1));
+        let (line, warn) = stand_in_line(&r).unwrap();
+        assert_eq!(
+            line,
+            "the systemctl stand-in got 1 call and started nothing: restart foo (--report lists them)"
+        );
+        assert_eq!(
+            warn,
+            "the systemctl stand-in got 1 call and started nothing"
+        );
+        // the parent refuses counts the rows can't have come from
+        let mut forged = services(mixed.as_bytes(), None, false);
+        forged.stand_in_calls = 0;
+        assert_eq!(reread(&serde_json::to_vec(&forged).unwrap()), None);
+        let mut forged = services(mixed.as_bytes(), None, false);
+        forged.stand_in_calls = 3;
+        assert_eq!(reread(&serde_json::to_vec(&forged).unwrap()), None);
+        let mut forged = services(mixed.as_bytes(), None, false);
+        forged.stand_in_calls = 2;
+        assert_eq!(reread(&serde_json::to_vec(&forged).unwrap()), None);
+        // the text: systemd's units under their own heading, with their states
+        let p = serde_json::json!({"complete": true, "services": [
+            {"tool": "systemd", "argv": ["held.service"], "source": "systemd", "states": ["enabled", "running"]},
+            {"tool": "systemd", "argv": ["cron.service"], "source": "systemd", "states": []}]});
+        let mut out = Vec::new();
+        services_lines(Some(&p), &mut out);
+        assert_eq!(
+            out,
+            [
+                "  services, as systemd ran them:",
+                "    held.service (enabled, running)",
+                "    cron.service (no change)"
+            ]
+        );
     }
 
     fn head<'a>(outcome: &'a str) -> Head<'a> {

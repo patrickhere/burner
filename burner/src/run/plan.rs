@@ -770,10 +770,13 @@ fn build_image_here() -> bool {
     std::path::Path::new(BUILD_IMAGE).is_file()
 }
 
+/// the images burner setup fetches and tools/build-image builds
+const STOCK: [&str; 3] = ["alpine", "debian", "debian-systemd"];
+
 /// what to say for an image that isn't here: how to get one of the stock
 /// images, or where to look for the rest
 fn missing_image(img: &str) -> String {
-    if !["alpine", "debian"].contains(&img) {
+    if !STOCK.contains(&img) {
         return format!("unknown image {img:?} (burner images)");
     }
     #[cfg(target_os = "linux")]
@@ -785,7 +788,7 @@ fn missing_image(img: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn missing_how(img: &str, installed: bool) -> String {
-    let needs = if img == "debian" {
+    let needs = if img.starts_with("debian") {
         " (it needs mmdebstrap)"
     } else {
         ""
@@ -810,7 +813,7 @@ pub(super) fn image_fix(img: &str) -> String {
 #[cfg(target_os = "linux")]
 fn image_fix_linux(img: &str, installed: bool) -> String {
     let build = build_image(img, installed);
-    if ["alpine", "debian"].contains(&img) {
+    if STOCK.contains(&img) {
         format!("sudo burner setup {img} gets this version's, or rebuild it: {build}")
     } else {
         format!("rebuild it: {build}")
@@ -1007,6 +1010,24 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert_eq!(image_fix("alpine"), "run burner setup alpine");
         assert!(missing_image("alpine").contains("alpine"));
+        // debian-systemd is a stock image too, built like debian
+        let s = missing_image("debian-systemd");
+        assert!(
+            s.starts_with("no debian-systemd image here")
+                && s.contains("burner setup debian-systemd"),
+            "{s}"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                s.contains("tools/build-image debian-systemd") && s.contains("mmdebstrap"),
+                "{s}"
+            );
+            assert!(
+                image_fix_linux("debian-systemd", false)
+                    .starts_with("sudo burner setup debian-systemd gets")
+            );
+        }
         assert_eq!(
             missing_image("node"),
             "unknown image \"node\" (burner images)"
