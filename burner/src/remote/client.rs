@@ -179,6 +179,10 @@ pub(super) struct Seen {
     pub(super) wrap: Option<(String, u32, bool, String)>,
     pub(super) nobin: Option<String>,
     pub(super) nosudo: bool,
+    /// the remote protocol wrap.sh gave the far end, from its version
+    pub(super) remote: Option<u32>,
+    /// the far end's version, too old for --report or --user
+    pub(super) tooold: Option<String>,
     pub(super) sudo: Vec<(String, bool)>,
     pub(super) start: Option<String>,
     pub(super) status: Option<String>,
@@ -201,6 +205,8 @@ impl Seen {
             } => self.wrap = Some((os, uid, sudo, version)),
             Record::NoBin(p) => self.nobin = Some(p),
             Record::NoSudo => self.nosudo = true,
+            Record::Remote(p) => self.remote = Some(p),
+            Record::TooOld(v) => self.tooold = Some(v),
             Record::Sudo { cmd, ok } => self.sudo.push((cmd, ok)),
             Record::Start { id } => self.start = Some(id),
             Record::Status(v) => self.status = Some(v),
@@ -290,6 +296,12 @@ pub(super) fn remote_failed(c: &Conn, s: &Seen, what: &str) -> Option<Failed> {
             ),
         ));
     }
+    if let Some(v) = &s.tooold {
+        return Some(Failed::new(
+            Kind::RemoteError,
+            format!("--report and --user need burner 0.4.0 or later on {name}, it has {v}"),
+        ));
+    }
     if s.nosudo {
         return Some(Failed::new(
             Kind::RemoteError,
@@ -353,6 +365,22 @@ pub(crate) fn forward_json(reply: &str, host: &str) -> Option<String> {
 /// a run's or shell's argv for the far end with --config in it, right
 /// after the command word and --remote: after the `--` it would be part of
 /// the command
+/// wrap.sh's word for a run or shell, first: what it asks of the far end
+/// (remote protocol 2, --merge-output) and what it needs (0.4 for --report
+/// and --user)
+pub(super) fn wrap_words(a: &RunArgs, args: Vec<String>) -> Vec<String> {
+    let mut w = vec!["auto"];
+    if a.merge_output() {
+        w.push("merge");
+    }
+    if a.report() || a.user() {
+        w.push("need4");
+    }
+    std::iter::once(format!("--wrap={}", w.join(",")))
+        .chain(args)
+        .collect()
+}
+
 pub(super) fn with_config(mut args: Vec<String>, config: &[String]) -> Vec<String> {
     let at = 3.min(args.len());
     args.splice(at..at, config.iter().cloned());
@@ -830,7 +858,7 @@ pub fn run(host: &Host, a: &RunArgs, config: &[String]) -> ExitCode {
         Ok(c) => c,
         Err(f) => return ended(failed(RunOutcome::Unreachable, f)),
     };
-    let args = with_config(a.remote_argv(&c.nonce, json::on()), config);
+    let args = wrap_words(a, with_config(a.remote_argv(&c.nonce, json::on()), config));
     let o = Opts {
         no_stdin: !a.reads_stdin(),
         ..Default::default()
@@ -931,7 +959,10 @@ pub fn run(host: &Host, a: &RunArgs, config: &[String]) -> ExitCode {
     }
     if let (Some(sp), Some(env)) = (&spool, end.env.as_mut()) {
         let over = over.load(std::sync::atomic::Ordering::Relaxed);
-        if let Err(why) = sp.deliver(env, over, &host.name) {
+        // a far end on remote protocol 2 may send stderr's err.txt in the
+        // tar, and leaves it out with --merge-output
+        let v2 = seen.lock().map(|s| s.remote == Some(2)).unwrap_or(false);
+        if let Err(why) = sp.deliver(env, over, &host.name, v2) {
             if !json::on() {
                 eprintln!("burner: {why}");
             }
@@ -1053,10 +1084,10 @@ impl Spool {
 
     /// parse it again here and write the clean tar that comes out to stdout.
     /// Err says why nothing (or not all of it) was written
-    fn deliver(&self, env: &Value, over: bool, host: &str) -> Result<(), String> {
+    fn deliver(&self, env: &Value, over: bool, host: &str, v2: bool) -> Result<(), String> {
         let clean = self.path.with_extension("clean");
         let log = self.path.with_extension("log");
-        self.deliver_inner(env, over, host, &clean, &log)
+        self.deliver_inner(env, over, host, &clean, &log, v2)
     }
 
     fn deliver_inner(
@@ -1066,6 +1097,7 @@ impl Spool {
         host: &str,
         clean: &std::path::Path,
         log: &std::path::Path,
+        v2: bool,
     ) -> Result<(), String> {
         if over {
             return Err(format!(
@@ -1084,18 +1116,18 @@ impl Spool {
             };
         }
         let f = std::fs::File::open(&self.path).map_err(|e| e.to_string())?;
-        // the far end's err.txt is never in a clean tar asked for with
-        // remote protocol 1, so its stderr log only ever stays empty here
+        // err.txt comes only from a far end on remote protocol 2, which the
+        // check takes then, and it goes on into your tar
         let err = self.dir.join("err.bin");
         let report = self.dir.join("report.bin");
         let sinks = crate::result::Sinks {
             log,
             err: &err,
             tar: Some(clean),
-            tar_err: false,
+            tar_err: v2,
             report: &report,
         };
-        let meta = crate::result::recheck(f, &sinks, &self.dir, false);
+        let meta = crate::result::recheck(f, &sinks, &self.dir, v2);
         if meta.fatal {
             return Err(format!(
                 "the result tar from {host} didn't check out here ({}), nothing written",
@@ -1270,5 +1302,90 @@ mod tests {
         );
         assert!(forward_json("[1]", "x").is_none());
         assert!(forward_json("nope", "x").is_none());
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use std::process::Command;
+
+    /// wrap.sh against a stand-in burner that answers `--version` with
+    /// `ver` and otherwise prints its argv: (stdout, stderr, exit)
+    fn wrap(ver: &str, w: Option<&str>, args: &[&str]) -> (String, String, i32) {
+        // what version --json says: 0.4 and on name their remote protocol
+        let json = match ver {
+            "burnervm 0.4.0" | "burnervm 0.10.0" | "burnervm 1.0.0" => {
+                r#"{"schema":1,"result":{"version":"0.4.0","remote_proto":2}}"#
+            }
+            "burnervm 0.3.1" => r#"{"schema":1,"result":{"version":"0.3.1","guest_proto":1}}"#,
+            _ => "",
+        };
+        let d = std::env::temp_dir().join(format!(
+            "burner-wrap-{}-{}",
+            std::process::id(),
+            ver.len() + w.map_or(0, str::len) * 7 + args.len() * 31
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let b = d.join("burner");
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ printf '%s\\n' '{ver}'; exit 0; }}\n[ \"$1\" = version ] && {{ printf '%s\\n' '{json}'; exit 0; }}\nfor a do printf '[%s]' \"$a\"; done\n"
+        );
+        std::fs::write(&b, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let n = "0123456789abcdef0123456789abcdef";
+        let mut c = Command::new("sh");
+        c.args(["-c", super::super::ssh::WRAP, "burner-remote", n])
+            .arg(&b)
+            .arg("user");
+        if let Some(w) = w {
+            c.arg(format!("--wrap={w}"));
+        }
+        let out = c.args(args).output().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        (
+            String::from_utf8_lossy(&out.stdout).into(),
+            String::from_utf8_lossy(&out.stderr).replace(n, "N"),
+            out.status.code().unwrap_or(-1),
+        )
+    }
+
+    #[test]
+    fn far_end_versions() {
+        let n = "0123456789abcdef0123456789abcdef";
+        let two = format!("2:{n}");
+        let run = ["run", "--remote", two.as_str(), "--", "x"];
+        for v in ["burnervm 0.4.0", "burnervm 0.10.0", "burnervm 1.0.0"] {
+            let (out, err, rc) = wrap(v, Some("auto,merge"), &run);
+            assert_eq!(rc, 0, "{v}");
+            assert!(err.contains("burner-N remote 2"), "{v}: {err}");
+            assert_eq!(
+                out,
+                format!("[run][--merge-output][--remote][{two}][--][x]"),
+                "{v}"
+            );
+            let (out, _, _) = wrap(v, Some("auto,need4"), &run);
+            assert_eq!(out, format!("[run][--remote][{two}][--][x]"), "{v}");
+        }
+        for v in [
+            "burnervm 0.3.1",
+            "burnervm 0.3.10",
+            "",
+            "junk",
+            "burnervm x.y",
+        ] {
+            let (out, err, rc) = wrap(v, Some("auto,merge"), &run);
+            assert_eq!(rc, 0, "{v:?}");
+            assert!(err.contains("burner-N remote 1"), "{v:?}: {err}");
+            assert_eq!(out, format!("[run][--remote][1:{n}][--][x]"), "{v:?}");
+            let (out, err, rc) = wrap(v, Some("auto,need4"), &run);
+            assert_eq!((rc, out.as_str()), (125, ""), "{v:?}");
+            assert!(err.contains("burner-N tooold"), "{v:?}: {err}");
+        }
+        // no --wrap word (ls, log, doctor): nothing changes
+        let (out, err, _) = wrap("burnervm 0.3.1", None, &["ls"]);
+        assert_eq!(out, "[ls]");
+        assert!(!err.contains("remote "));
     }
 }

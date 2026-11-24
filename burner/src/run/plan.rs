@@ -156,16 +156,21 @@ fn json_nonce(s: &str) -> Result<String, String> {
     }
 }
 
-/// the remote protocol this burner speaks
-pub const REMOTE_PROTO: u32 = 1;
+/// the remote protocol this burner speaks, and the oldest it still takes.
+/// 2: the far end may put err.txt in a clean tar
+pub const REMOTE_PROTO: u32 = 2;
+pub const REMOTE_PROTO_MIN: u32 = 1;
 
-/// `1:` and 32 lowercase hex digits. a client asking for a protocol this
-/// burner doesn't know is refused before anything starts
+/// `1:` or `2:` and 32 lowercase hex digits, kept as given. a client asking
+/// for a protocol this burner doesn't know is refused before anything starts
 fn remote_nonce(s: &str) -> Result<String, String> {
     let (proto, nonce) = s.split_once(':').unwrap_or(("", s));
-    if proto != REMOTE_PROTO.to_string() {
+    let known = proto
+        .parse::<u32>()
+        .is_ok_and(|p| (REMOTE_PROTO_MIN..=REMOTE_PROTO).contains(&p) && proto.len() == 1);
+    if !known {
         return Err(format!(
-            "this burner ({}) speaks remote protocol {REMOTE_PROTO}, the caller asked for {}",
+            "this burner ({}) speaks remote protocols {REMOTE_PROTO_MIN} to {REMOTE_PROTO}, the caller asked for {}",
             env!("CARGO_PKG_VERSION"),
             if proto.is_empty() { "none" } else { proto }
         ));
@@ -177,7 +182,7 @@ fn remote_nonce(s: &str) -> Result<String, String> {
     {
         return Err("the nonce is 32 lowercase hex digits".into());
     }
-    Ok(nonce.into())
+    Ok(s.into())
 }
 
 impl RunArgs {
@@ -206,7 +211,20 @@ impl RunArgs {
 
     /// the remote protocol the -H client asked for, on the far end
     pub fn remote_proto(&self) -> Option<u32> {
-        self.remote.as_ref().map(|_| REMOTE_PROTO)
+        self.remote.as_ref()?.split_once(':')?.0.parse().ok()
+    }
+
+    /// the -H client's nonce, on the far end
+    pub fn remote_nonce(&self) -> Option<&str> {
+        Some(self.remote.as_ref()?.split_once(':')?.1)
+    }
+
+    pub fn merge_output(&self) -> bool {
+        self.merge_output
+    }
+
+    pub fn user(&self) -> bool {
+        self.user
     }
 
     pub fn status_fd(&self) -> Option<i32> {
@@ -1243,7 +1261,7 @@ mod tests {
             [
                 "run",
                 "--remote",
-                &format!("1:{n}"),
+                &format!("2:{n}"),
                 "--mem",
                 "1024",
                 "--ttl",
@@ -1265,7 +1283,7 @@ mod tests {
         assert_eq!(back.img, "alpine --net open");
         assert_eq!((back.status_fd, back.json_fd), (None, None));
         assert_eq!(back.cmd, ["echo", "--net open", "a b"]);
-        assert_eq!(back.remote.as_deref(), Some(n));
+        assert_eq!(back.remote_nonce(), Some(n));
         assert!(a.check_local().is_err(), "a bad image name is caught here");
         let j = parse(&["--in", "tar", "--result", "tar", "--", "x"]).remote_argv(n, true);
         assert_eq!(
@@ -1323,11 +1341,18 @@ mod tests {
     #[test]
     fn remote_flag() {
         let n = "0123456789abcdef0123456789abcdef";
-        assert_eq!(remote_nonce(&format!("1:{n}")).as_deref(), Ok(n));
-        let two = remote_nonce(&format!("2:{n}")).unwrap_err();
-        assert!(two.contains("speaks remote protocol 1, the caller asked for 2"));
+        for p in ["1", "2"] {
+            let r = format!("{p}:{n}");
+            assert_eq!(remote_nonce(&r).as_deref(), Ok(r.as_str()));
+        }
+        let three = remote_nonce(&format!("3:{n}")).unwrap_err();
+        assert!(three.contains("speaks remote protocols 1 to 2, the caller asked for 3"));
+        let a = parse(&["--remote", &format!("2:{n}"), "--", "x"]);
+        assert_eq!((a.remote_proto(), a.remote_nonce()), (Some(2), Some(n)));
         for bad in [
             n.to_string(),
+            format!("02:{n}"),
+            format!("12:{n}"),
             format!("1:{}", &n[1..]),
             format!("1:{}", n.to_uppercase()),
             format!("1:{n}0"),

@@ -45,6 +45,7 @@ pub(crate) use plan::image_fix;
 pub fn netlog_ready() -> &'static str {
     netwire::READY
 }
+pub use plan::REMOTE_PROTO;
 pub(crate) use plan::image_proto;
 pub use plan::{RunArgs, ShellArgs, images, images_result, shell_main, shell_run_args, valid_name};
 

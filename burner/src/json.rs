@@ -114,6 +114,8 @@ pub struct Version {
     pub guest_proto: u32,
     /// every guest protocol it boots, oldest first
     pub guest_protos: Vec<u32>,
+    /// the newest remote protocol (burner -H) it speaks
+    pub remote_proto: u32,
     pub backend: &'static str,
     pub os: &'static str,
     pub arch: &'static str,
@@ -126,6 +128,7 @@ impl Version {
             schema: SCHEMA,
             guest_proto: crate::run::GUEST_PROTO,
             guest_protos: (crate::run::GUEST_PROTO_MIN..=crate::run::GUEST_PROTO).collect(),
+            remote_proto: crate::run::REMOTE_PROTO,
             backend: crate::run::VMM,
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
@@ -258,6 +261,7 @@ mod tests {
                 "guest_proto",
                 "guest_protos",
                 "os",
+                "remote_proto",
                 "schema",
                 "version"
             ]

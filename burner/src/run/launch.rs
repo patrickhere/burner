@@ -137,7 +137,7 @@ pub fn json_line(a: &RunArgs, env: &str) -> String {
 /// a line for the burner -H client on the far end of ssh, on stderr. sudo
 /// closes every other fd, and stdout is the command's
 fn to_client(a: &RunArgs, kind: &str, body: &str) {
-    if let Some(n) = &a.remote {
+    if let Some(n) = a.remote_nonce() {
         // a shell's client only looks for these at the start of a line, and
         // the session can end anywhere
         let nl = if a.shell && kind == "status" {
