@@ -625,6 +625,7 @@ run_job() {
 # once the job's output has stopped: the end marker, the log out of what
 # capture kept, and rc
 end_job() {
+    [ -z "${UNIT:-}" ] || unit_services
     # what the job asked the stand-in for, the first 256K of it
     if [ "$proto" = 2 ] && [ -s /run/burner/services ]; then
         head -c 262144 /run/burner/services > /result/services
@@ -753,6 +754,36 @@ unit_stop() {
     strays
 }
 
+# the units as systemd sees them: name, active state, and the enabled ones
+unit_snapshot() { # suffix
+    systemctl list-units --type=service,socket,timer --all --no-legend --plain 2>/dev/null \
+        | awk '{ print $1, $3 }' | LC_ALL=C sort > "/run/burner-units.$1"
+    systemctl list-unit-files --state=enabled --no-legend --plain 2>/dev/null \
+        | awk '{ print $1 }' | LC_ALL=C sort > "/run/burner-enabled.$1"
+}
+
+# the report's services rows from systemd itself, in the stand-in's line
+# format with source systemd: every unit that's new, changed state or got
+# enabled since the job started, as it is now
+unit_services() {
+    [ "$proto" = 2 ] && [ -e /run/burner-units.0 ] || return 0
+    unit_snapshot 1
+    mkdir -p /run/burner
+    up=$(cut -d ' ' -f 1 /proc/uptime 2>/dev/null)
+    { LC_ALL=C comm -13 /run/burner-units.0 /run/burner-units.1 | awk '{ print $1 }'
+      LC_ALL=C comm -13 /run/burner-enabled.0 /run/burner-enabled.1; } | LC_ALL=C sort -u | while read -r u; do
+        [ "$u" != burner.service ] || continue
+        case $u in *[!A-Za-z0-9@._:-]*) continue ;; esac
+        st=""
+        grep -qxF "$u" /run/burner-enabled.1 && st=enabled
+        case $(awk -v u="$u" '$1 == u { print $2 }' /run/burner-units.1) in
+            active | activating | reloading) st=${st:+$st,}running ;;
+            failed) st=${st:+$st,}failed ;;
+        esac
+        printf 'S %s - systemd %s systemd %s\n' "${up:--}" "${st:--}" "$(printf '%s' "$u" | od -An -tx1 | tr -d ' \n')"
+    done >> /run/burner/services
+}
+
 unit_mode() {
     exec < /dev/console > /dev/console 2>&1
     # systemd resets the console when it starts, with no newline after
@@ -767,7 +798,11 @@ unit_mode() {
         shell_mode
         return
     fi
+    # the boot all the way through first, so what changes from here is the
+    # job's doing
+    timeout 30 systemctl is-system-running --wait >/dev/null 2>&1
     start_result
+    unit_snapshot 0
     ending=""
     trap unit_stop TERM
     # the job is OOM-killable as on the other images, this init isn't
