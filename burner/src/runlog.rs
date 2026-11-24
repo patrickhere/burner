@@ -1049,9 +1049,15 @@ pub fn clean(v: &mut Value) {
     }
 }
 
-/// text for a head: control characters escaped, cut to `max` characters
+/// text for a head: control characters escaped, a newline and a tab too
+/// (a far end's host, img or tag must never start a line of its own in
+/// burner log), cut to `max` characters
 fn text(s: &str, max: usize) -> String {
-    let e = crate::output::escape_controls(s.as_bytes());
+    let one = s
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+        .replace('\r', "\\r");
+    let e = crate::output::escape_controls(one.as_bytes());
     String::from_utf8_lossy(&e).chars().take(max).collect()
 }
 
@@ -1214,6 +1220,7 @@ mod tests {
         let long = "é".repeat(400);
         assert_eq!(command_of(&long).chars().count(), COMMAND_CAP);
         assert_eq!(command_of("echo \u{9b}x"), "echo \\u{9b}x");
+        assert_eq!(text("a\nb\tc\rd", 64), "a\\nb\\tc\\rd");
     }
 
     #[test]

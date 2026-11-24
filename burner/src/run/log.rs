@@ -350,7 +350,8 @@ fn when(unix: u64) -> String {
 /// what's printed passes the terminal filter: a copy's text came from
 /// another machine
 fn sanitize(s: &str) -> String {
-    String::from_utf8_lossy(&crate::output::escape_controls(s.as_bytes())).into_owned()
+    let one = s.replace('\n', "\\n").replace('\r', "\\r");
+    String::from_utf8_lossy(&crate::output::escape_controls(one.as_bytes())).into_owned()
 }
 
 #[cfg(test)]
