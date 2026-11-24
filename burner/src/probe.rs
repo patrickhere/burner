@@ -584,7 +584,7 @@ fn host_saw(t: &Target, log: &NetLog, m: &Model) -> &'static str {
     }
     let answered = allowed.iter().any(|e| match e.kind {
         Kind::Dns => e.rcode.is_some(),
-        Kind::Conn => e.outcome == Some(Outcome::Answered),
+        Kind::Conn | Kind::Http | Kind::Tls => e.outcome == Some(Outcome::Answered),
     });
     if answered {
         "answered"
@@ -669,6 +669,7 @@ pub fn render(p: &Probe) -> String {
                 Verdict::Allowed => "allowed",
                 Verdict::Blocked => "blocked",
                 Verdict::Unknown => "unknown",
+                Verdict::Faked => "faked",
             };
             let mut line = format!("  {:<w$}  {e:<8}  {}", x.target, shown(x.host_saw));
             if !x.ok {
@@ -1376,6 +1377,9 @@ mod tests {
             rcode: None,
             answers: Vec::new(),
             malformed: false,
+            tls: None,
+            requests: Vec::new(),
+            first_bytes: None,
         }
     }
 
@@ -1441,6 +1445,7 @@ mod tests {
                 ),
             ],
             dns: None,
+            fake: None,
         };
         let get = |n: &str| ts.iter().find(|t| t.name == n).unwrap();
         assert_eq!(host_saw(get("gateway-80"), &log, &m), "blocked");
@@ -1541,6 +1546,7 @@ mod tests {
                 Verdict::Unknown,
             )],
             dns: None,
+            fake: None,
         };
         assert_eq!(host_saw(get("gateway-80"), &log, &m), "inconclusive");
         assert_eq!(host_saw(get("gateway-443"), &log, &m), "inconclusive");

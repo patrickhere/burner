@@ -45,6 +45,8 @@ impl Proto {
 pub enum Verdict {
     Allowed,
     Blocked,
+    /// --net fake: burner answered it itself, nothing left the machine
+    Faked,
     /// the connection log only: the filter decided, but what it decided never
     /// reached the log and nothing else on the host says
     Unknown,
@@ -139,6 +141,14 @@ impl Expect {
             verdict: Verdict::Allowed,
             reason: None,
             detail: None,
+        }
+    }
+
+    fn faked() -> Expect {
+        Expect {
+            verdict: Verdict::Faked,
+            reason: None,
+            detail: Some("answered by burner, nothing left this machine".into()),
         }
     }
 
@@ -269,6 +279,21 @@ impl Model {
     pub fn expect(&self, dst: Ipv4Addr, proto: Proto, port: u16) -> Expect {
         if self.mode == Mode::None {
             return Expect::blocked(Reason::NoNetwork, "--net none");
+        }
+        // fake: every tcp connection anywhere and dns at the gateway are
+        // burner's to answer, everything else stays on the tap
+        if self.mode.fake() {
+            return match proto {
+                Proto::Tcp if port != 53 || Some(dst) == self.gateway => Expect::faked(),
+                Proto::Udp if port == 53 && Some(dst) == self.gateway => Expect::faked(),
+                Proto::Tcp | Proto::Udp if port == 53 => {
+                    Expect::blocked(Reason::Proto, "dns only to burner in fake mode")
+                }
+                p => Expect::blocked(
+                    Reason::Proto,
+                    format!("{} is closed in fake mode", p.name()),
+                ),
+            };
         }
         // burner's own dns, at the VM's own gateway
         if Some(dst) == self.gateway && matches!(proto, Proto::Tcp | Proto::Udp) && port == 53 {

@@ -306,9 +306,8 @@ impl Config {
             bail!("net.subnet /{prefix} is too small, it needs room for at least four /30s");
         }
         let l = &self.limits;
-        // fake isn't a mode a VM can have yet, so as a ceiling it lets only
-        // none through
-        if crate::net::Mode::parse(&l.net).is_none() && l.net != "fake" {
+        // fake=sni is a run's choice, not a ceiling: fake lets it through
+        if crate::net::Mode::parse(&l.net).is_none() || l.net == "fake=sni" {
             bail!("limits.net must be none, fake, web or open");
         }
         // not built yet: a setting that would quietly do nothing is refused
@@ -944,6 +943,10 @@ mod tests {
             let c: Config = toml::from_str(&format!("[limits]\nnet = {bad:?}\n")).unwrap();
             assert!(c.check().is_err(), "{bad}");
         }
+        // as a ceiling: fake takes both fakes and nothing more
+        use crate::net::Mode;
+        let fake = Mode::parse("fake").unwrap();
+        assert!(Mode::None < fake && Mode::FakeSni <= fake && fake < Mode::Web);
     }
 
     #[test]

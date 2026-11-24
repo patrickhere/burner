@@ -27,7 +27,9 @@ impl ExplainArgs {
         let mut v = vec!["explain".to_string()];
         if let Some(n) = &self.net {
             if net::Mode::parse(n).is_none() {
-                return Err(format!("--net {n:?}: use none, web or open"));
+                return Err(format!(
+                    "--net {n:?}: use none, fake, fake=sni, web or open"
+                ));
             }
             v.extend(["--net".to_string(), n.clone()]);
         }
@@ -157,6 +159,21 @@ fn mbs(rate: u64) -> String {
 pub fn allowed(cfg: &Config, mode: Mode, platform: Platform, way: &str) -> Vec<Allowed> {
     let mut out = Vec::new();
     if mode == Mode::None {
+        return out;
+    }
+    if mode.fake() {
+        out.push(Allowed {
+            what: "internet",
+            detail: "nothing: burner answers every tcp connection itself, to any address and port, and nothing leaves this machine".into(),
+        });
+        out.push(Allowed {
+            what: "dns",
+            detail: "dns to burner at the VM's gateway, which answers every name with the gateway and asks nobody".into(),
+        });
+        out.push(Allowed {
+            what: "logged",
+            detail: "http requests whole, and for https the name the client asked for (its sni). ping and other udp stay blocked".into(),
+        });
         return out;
     }
     let (ports, rate) = match mode {
@@ -800,8 +817,7 @@ mod mac {
              3. refused: the special ranges, net.block, net.block_public_ip, the VM's own network\n\
              4. refused: anything the mac doesn't route through its default route (a vpn, a tailnet, a lan route).\n\
              \x20  what's left is connected bound to the default route's interface\n\
-             5. port 53 (udp and tcp): to the gateway, where burner's own dns answers (udp only for now),\n\
-             \x20  or straight to {}\n\
+             5. port 53 (udp and tcp): to the gateway, where burner's own dns answers, or straight to {}\n\
              6. {ports}\n\
              7. meters: new connections {meter}, dns 20 a second burst 50, at most 256 connections\n\
              \x20  and 64 dns flows open, bandwidth {rate} (net.rate)\n",

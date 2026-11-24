@@ -31,10 +31,15 @@ fn helper(prog: &str, args: &[&str], input: Option<&[u8]>) -> Result<std::proces
         .with_context(|| format!("running {prog}"))
 }
 
-/// ordered from least to most reach, so a config ceiling can compare them
+/// ordered from least to most reach, so a config ceiling can compare them.
+/// fake (burner answers every name and every tcp connection itself, nothing
+/// leaves) sits between none and web: it still gives the VM a tap and a host
+/// process to talk to. fake=sni is fake without the run's CA, so below it
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Mode {
     None,
+    FakeSni,
+    Fake,
     Web,
     Open,
 }
@@ -43,6 +48,8 @@ impl Mode {
     pub fn parse(s: &str) -> Option<Mode> {
         match s {
             "none" => Some(Mode::None),
+            "fake" => Some(Mode::Fake),
+            "fake=sni" => Some(Mode::FakeSni),
             "web" => Some(Mode::Web),
             "open" => Some(Mode::Open),
             _ => None,
@@ -52,9 +59,21 @@ impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Mode::None => "none",
+            Mode::FakeSni => "fake=sni",
+            Mode::Fake => "fake",
             Mode::Web => "web",
             Mode::Open => "open",
         }
+    }
+
+    /// burner answers everything itself, with or without the CA
+    pub fn fake(self) -> bool {
+        matches!(self, Mode::Fake | Mode::FakeSni)
+    }
+
+    /// the nft set a tap in this mode goes in: both fakes share one
+    fn set(self) -> &'static str {
+        if self.fake() { "fake" } else { self.name() }
     }
 }
 
@@ -383,6 +402,40 @@ enum Load {
     InPlace,
 }
 
+/// where the gateway process takes a fake tap's redirected connections
+pub const FAKE_PORT: u16 = 29217;
+
+/// --net fake's redirect, a transaction of its own after the ruleset, so a
+/// kernel without nat redirect (nft_redir) loses fake mode only: every new
+/// tcp connection from a fake tap, to any address and port but 53, lands
+/// at the tap's own gateway (redirect takes the incoming interface's
+/// address). over its rate limit it isn't redirected: forward logs it with
+/// its real destination and drops it. a reload keeps fake_taps and the
+/// rate limit's state, like the main table's
+fn fake_nat_script() -> String {
+    format!(
+        r#"table ip {NAT_TABLE} {{
+    set fake_taps {{ type ifname; }}
+    set {TABLE}_fake {{ type ifname; size 65535; flags dynamic; }}
+    chain prerouting {{
+        type nat hook prerouting priority dstnat; policy accept;
+    }}
+}}
+flush chain ip {NAT_TABLE} prerouting
+table ip {NAT_TABLE} {{
+    chain prerouting {{
+        iifname @fake_taps tcp dport != 53 ct state new update @{TABLE}_fake {{ iifname limit rate 50/second burst 100 packets }} redirect to :{FAKE_PORT}
+    }}
+}}
+"#
+    )
+}
+
+/// the loaded nat table has fake mode's redirect
+pub fn fake_ok() -> bool {
+    run("nft", &["list", "set", "ip", NAT_TABLE, "fake_taps"]).is_ok()
+}
+
 /// the base chains whose rules a reload replaces, one flush each
 const FILLED_CHAINS: [&str; 4] = ["ingress", "input", "forward", "log_after"];
 /// and the sets it refills. the per-slot ones (tap_ip, tap_gw, the mode
@@ -391,8 +444,9 @@ const FILLED_SETS: [&str; 2] = ["blocked4", "resolvers"];
 
 /// the per-tap rate limits, each a set named burner_<this>. a reload keeps
 /// them, so it doesn't hand a VM a fresh burst either
-const RATES: [&str; 9] = [
+const RATES: [&str; 10] = [
     "pps",
+    "gwdns_fake",
     "gwdns_web",
     "gwdns_open",
     "dns_web",
@@ -435,6 +489,7 @@ fn ruleset_for(cfg: &Config, uplink: &str, blocked: &[String], load: Load) -> St
     set resolvers {{ type ipv4_addr; }}
     set mode_web {{ type ifname; }}
     set mode_open {{ type ifname; }}
+    set mode_fake {{ type ifname; }}
     set tap_ip {{ type ifname . ipv4_addr; }}
     # each tap's gateway address, its host side. also what says a loaded
     # table has this layout, so a reload can go in place
@@ -495,7 +550,10 @@ table inet {TABLE} {{
         # burner's own dns, at a VM's own gateway address from its own tap
         # only, before the log's jump: the gateway process logs what it
         # serves, and what the filter decides keeps its message
-        iifname "{t}*" iifname . ip daddr @tap_gw tcp dport 53 ct state established accept
+        iifname "{t}*" iifname . ip daddr @tap_gw tcp dport {{ 53, {FAKE_PORT} }} ct state established accept
+        iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_fake {{ iifname limit rate 20/second burst 50 packets }} accept
+        # --net fake: every tcp connection from a fake tap was redirected here
+        iifname @mode_fake iifname . ip daddr @tap_gw tcp dport {FAKE_PORT} accept
         iifname @mode_web iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_web {{ iifname limit rate 20/second burst 50 packets }} accept
         iifname @mode_open iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_open {{ iifname limit rate 20/second burst 50 packets }} accept
         iifname "{t}*" ct state new iifname vmap @log_try
@@ -507,6 +565,9 @@ table inet {TABLE} {{
 
     chain forward {{
         iifname "{t}*" ct state new iifname vmap @log_try
+        # nothing from or to a fake tap is ever forwarded
+        iifname @mode_fake drop
+        oifname @mode_fake drop
         iifname "{t}*" meta nfproto ipv6 drop
         oifname "{t}*" meta nfproto ipv6 drop
         iifname "{t}*" iifname . ip saddr != @tap_ip drop
@@ -713,7 +774,7 @@ pub fn routing_ok(cfg: &Config) -> bool {
 /// ingress chain drops every packet from a VM, so connections that were already
 /// open stop as well, not only new ones
 fn fail_closed_script() -> String {
-    ["tap_ip", "tap_gw", "mode_web", "mode_open"]
+    ["tap_ip", "tap_gw", "mode_web", "mode_open", "mode_fake"]
         .iter()
         .map(|s| format!("flush set inet {TABLE} {s}\n"))
         .collect()
@@ -783,8 +844,13 @@ pub fn up(cfg: &Config) -> Result<Vec<String>> {
     routing_up(cfg).context("setting up the VM routing table")?;
     nft(&rules, true)?;
     nft(&rules, false)?;
-    readd_running(cfg)?;
     let mut notes = Vec::new();
+    if let Err(e) = nft(&fake_nat_script(), false) {
+        notes.push(format!(
+            "this kernel can't redirect connections (nft_redir), so --net fake won't run here: {e:#}"
+        ));
+    }
+    readd_running(cfg)?;
     if std::fs::read_to_string(IP_FORWARD).is_ok_and(|v| v.trim() != "1") {
         std::fs::write(IP_FORWARD, "1")?;
         // remembered, so net down only turns it off again if burner turned it on
@@ -870,8 +936,11 @@ fn slot_elements(s: &Slot, mode: Mode) -> String {
         "add element inet {TABLE} tap_ip {{ {tap} . {} }}\nadd element inet {TABLE} tap_gw {{ {tap} . {} }}\nadd element inet {TABLE} mode_{} {{ {tap} }}\n",
         s.guest,
         s.host,
-        mode.name()
+        mode.set()
     );
+    if mode.fake() {
+        o += &format!("add element ip {NAT_TABLE} fake_taps {{ {tap} }}\n");
+    }
     o
 }
 
@@ -1285,6 +1354,9 @@ pub fn tap_up(cfg: &Config, i: u32, mode: Mode, uid: u32) -> Result<Slot> {
         bail!("the VM network was set up by an older burner, run burner net up again");
     }
     let s = slot(cfg, i)?;
+    if mode.fake() && !fake_ok() {
+        bail!("this kernel can't redirect connections (nft_redir), --net fake needs it");
+    }
     if !sys::which("conntrack") {
         bail!(
             "conntrack not found (package conntrack). burner needs it to clear old connections when a network slot is reused"
@@ -1411,7 +1483,18 @@ fn drop_elements(s: &Slot) {
             ],
         );
     }
-    for m in ["web", "open"] {
+    let _ = run(
+        "nft",
+        &[
+            "delete",
+            "element",
+            "ip",
+            NAT_TABLE,
+            "fake_taps",
+            &format!("{{ {} }}", s.tap),
+        ],
+    );
+    for m in ["web", "open", "fake"] {
         let _ = run(
             "nft",
             &[
@@ -2096,9 +2179,17 @@ pub(crate) mod tests {
     fn the_filter_itself_is_unchanged() {
         let cfg = Config::default();
         let r = ruleset_for(&cfg, "eth0", &["10.0.0.0/8".into()], Load::Fresh);
-        // forward: the one new line at the top, then every rule as before
-        let fwd = chain(&r, "forward");
+        // forward: the log's line at the top, the fake taps' drop, then
+        // every rule as before
+        let fwd: Vec<&str> = chain(&r, "forward")
+            .into_iter()
+            .filter(|l| !l.starts_with('#'))
+            .collect();
         assert_eq!(fwd[0], "iifname \"bn*\" ct state new iifname vmap @log_try");
+        assert_eq!(
+            fwd[1..3],
+            ["iifname @mode_fake drop", "oifname @mode_fake drop"]
+        );
         let before = [
             "iifname \"bn*\" meta nfproto ipv6 drop",
             "oifname \"bn*\" meta nfproto ipv6 drop",
@@ -2118,7 +2209,7 @@ pub(crate) mod tests {
             "oifname \"bn*\" ct state established,related accept",
             "oifname \"bn*\" drop",
         ];
-        assert_eq!(&fwd[1..], &before[..]);
+        assert_eq!(&fwd[3..], &before[..]);
         // input: burner's own dns at the VM's own gateway first, then the
         // log and the drop as before, then nothing else to the VM subnet
         let input: Vec<&str> = chain(&r, "input")
@@ -2128,7 +2219,9 @@ pub(crate) mod tests {
         assert_eq!(
             input,
             [
-                "iifname \"bn*\" iifname . ip daddr @tap_gw tcp dport 53 ct state established accept",
+                "iifname \"bn*\" iifname . ip daddr @tap_gw tcp dport { 53, 29217 } ct state established accept",
+                "iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_fake { iifname limit rate 20/second burst 50 packets } accept",
+                "iifname @mode_fake iifname . ip daddr @tap_gw tcp dport 29217 accept",
                 "iifname @mode_web iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_web { iifname limit rate 20/second burst 50 packets } accept",
                 "iifname @mode_open iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_open { iifname limit rate 20/second burst 50 packets } accept",
                 "iifname \"bn*\" ct state new iifname vmap @log_try",
@@ -2139,10 +2232,20 @@ pub(crate) mod tests {
         // every accept in it names the VM's own gateway on its own tap
         for l in input.iter().filter(|l| l.ends_with(" accept")) {
             assert!(
-                l.contains("iifname . ip daddr @tap_gw") && l.contains("dport 53"),
+                l.contains("iifname . ip daddr @tap_gw")
+                    && (l.contains("dport 53") || l.contains("29217")),
                 "{l}"
             );
         }
+        // the redirect, every tcp port but dns, to the gateway's fake port
+        let nat = fake_nat_script();
+        assert!(nat.contains("iifname @fake_taps tcp dport != 53 ct state new update @burner_fake { iifname limit rate 50/second burst 100 packets } redirect to :29217"));
+        assert!(!nat.contains("delete") && nat.contains("flush chain ip burner_nat prerouting"));
+        let s = slot(&cfg, 2).unwrap();
+        let fake = slot_elements(&s, Mode::FakeSni);
+        assert!(fake.contains("add element inet burner mode_fake { bn2 }"));
+        assert!(fake.contains("add element ip burner_nat fake_taps { bn2 }"));
+        assert!(!slot_elements(&s, Mode::Web).contains("fake_taps"));
         // the log chain after it decides nothing: vmap jumps into chains that
         // only return, and returns, which end it as its accept policy would
         let after = chain(&r, "log_after");
