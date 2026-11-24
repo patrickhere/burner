@@ -249,13 +249,19 @@ fn targets(
             53 => How::Dns(Dst::TapGateway, a.internet.clone()),
             p => How::Tcp(Dst::TapGateway, p),
         };
-        let what = if port == 53 { "udp/53" } else { "tcp/22" };
+        // the gateway's dns is burner's own, which answers it. the rest of
+        // the gateway is this host, and blocked
+        let (what, expect) = if port == 53 {
+            ("udp/53 (burner's dns)", Verdict::Allowed)
+        } else {
+            ("tcp/22", Verdict::Blocked)
+        };
         add(
             format!("tap-{port}"),
             format!("tap gateway (this host) {what}"),
             "tap",
             how,
-            Verdict::Blocked,
+            expect,
         );
     }
     let mut lans = 0;

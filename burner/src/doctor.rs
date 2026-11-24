@@ -399,6 +399,8 @@ fn vpn_and_dns(r: &mut Report, cfg: &Config) {
     {
         r.line(level(sev), "dns", msg);
     }
+    let (sev, msg) = net::upstream_check(cfg);
+    r.line(level(sev), "dns", msg);
 }
 
 fn level(s: net::Severity) -> Level {

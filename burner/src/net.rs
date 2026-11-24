@@ -1668,6 +1668,64 @@ pub fn resolver_checks(
     })
 }
 
+/// doctor's line for burner's own dns: the resolvers it asks for VMs, and
+/// whether one answers from here. none at all fails, none answering warns
+pub fn upstream_check(cfg: &Config) -> (Severity, String) {
+    upstream_check_asking(
+        cfg,
+        dns_upstreams(cfg).map_err(|e| format!("{e:#}")),
+        |ip| ask_resolver(ip, Duration::from_secs(2)),
+    )
+}
+
+fn upstream_check_asking(
+    cfg: &Config,
+    ups: std::result::Result<Vec<std::net::IpAddr>, String>,
+    ask: impl Fn(Ipv4Addr) -> std::result::Result<Duration, String>,
+) -> (Severity, String) {
+    let ups = match ups {
+        Ok(u) => u,
+        Err(e) => {
+            return (
+                Severity::Fail,
+                format!("burner's dns has nobody to ask: {e}"),
+            );
+        }
+    };
+    let from = match cfg.net.dns {
+        config::Dns::Host => "this host's, from /etc/resolv.conf",
+        config::Dns::Resolvers => "net.resolvers",
+    };
+    let list: Vec<String> = ups.iter().map(|u| u.to_string()).collect();
+    let mut tried = Vec::new();
+    for u in &ups {
+        let std::net::IpAddr::V4(v4) = u else {
+            continue;
+        };
+        match ask(*v4) {
+            Ok(t) => {
+                return (
+                    Severity::Ok,
+                    format!(
+                        "VMs ask burner, which asks {} ({from}): {v4} answered in {}ms",
+                        list.join(", "),
+                        t.as_millis()
+                    ),
+                );
+            }
+            Err(e) => tried.push(format!("{v4}: {e}")),
+        }
+    }
+    (
+        Severity::Warn,
+        format!(
+            "VMs ask burner, which asks {} ({from}), and none answered from here ({})",
+            list.join(", "),
+            tried.join("; ")
+        ),
+    )
+}
+
 /// resolver_checks with the question asked by `ask`, for tests
 fn checks_asking(
     cfg: &Config,
@@ -2601,6 +2659,23 @@ pub(crate) mod tests {
         // nothing on a loopback port that never answers
         let e = ask_resolver(Ipv4Addr::new(127, 0, 0, 1), Duration::from_millis(300));
         assert!(e.is_err(), "{e:?}");
+    }
+
+    #[test]
+    fn doctors_dns_line() {
+        let cfg = Config::default();
+        let ups = || Ok(vec!["192.168.1.2".parse().unwrap(), "::1".parse().unwrap()]);
+        let (sev, msg) = upstream_check_asking(&cfg, ups(), |_| Ok(Duration::from_millis(12)));
+        assert_eq!(sev, Severity::Ok);
+        assert!(msg.contains("asks 192.168.1.2, ::1 (this host's, from /etc/resolv.conf): 192.168.1.2 answered in 12ms"), "{msg}");
+        let (sev, msg) = upstream_check_asking(&cfg, ups(), |_| Err("no answer in 2s".into()));
+        assert_eq!(sev, Severity::Warn);
+        assert!(
+            msg.contains("none answered from here (192.168.1.2: no answer in 2s)"),
+            "{msg}"
+        );
+        let (sev, _) = upstream_check_asking(&cfg, Err("no resolver".into()), |_| unreachable!());
+        assert_eq!(sev, Severity::Fail);
     }
 
     #[test]
