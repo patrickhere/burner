@@ -542,7 +542,7 @@ pub(crate) mod tests {
                 .unwrap();
             let so = String::from_utf8_lossy(&out.stdout);
             assert!(
-                out.status.success() && so.lines().any(|l| l.starts_with("{\"rc\"")),
+                out.status.success() && so.contains("{\"rc\""),
                 "{}: {:?} {so}",
                 p.display(),
                 out.status

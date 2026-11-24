@@ -387,6 +387,8 @@ pub fn parser_filter(pid: u32) -> Vec<libc::sock_filter> {
         .arg_in(libc::SYS_write, 0, &[1, 2, 3, 4])
         .arg_in(libc::SYS_writev, 0, &[1])
         .arg_in(libc::SYS_close, 0, &[0, 1, 3, 4])
+        // a debug build's std asks F_GETFD of an fd before it closes it
+        .arg_in(libc::SYS_fcntl, 1, &[libc::F_GETFD as u32])
         .arg_in(libc::SYS_tgkill, 0, &[pid])
         .no_exec_memory()
         .build()
