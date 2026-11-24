@@ -15,6 +15,9 @@ pub const SERVICES_CAP: u64 = 256 << 10;
 pub const SERVICE_ROWS: usize = 500;
 /// a guest line past this is dropped and counted
 const LINE_CAP: usize = 20 << 10;
+/// the shortest line that parses, `S - - systemd - systemd` and its newline:
+/// no more records than this fit in SERVICES_CAP
+const LINE_MIN: u64 = 24;
 /// arguments kept per call, and characters per argument after escaping
 const ARGS: usize = 64;
 const ARG_CHARS: usize = 256;
@@ -235,13 +238,19 @@ pub fn reread(b: &[u8]) -> Option<GuestReport> {
                 .all(|a| a.chars().count() <= ARG_CHARS && guesttext::is_escaped(a))
             && s.t.is_none_or(|t| t.is_finite() && t >= 0.0)
     };
+    // the child keeps every record as a row up to SERVICE_ROWS, so below
+    // that the counts are the rows' exactly; past it, what the cap can hold
+    let rows = r.services.len() as u64;
     let stand_in_rows = r.services.iter().filter(|s| s.source == "stand-in").count() as u64;
-    let fits = r.services.len() <= SERVICE_ROWS
-        && r.services.len() as u64 <= r.services_calls
-        && r.stand_in_calls <= r.services_calls
-        && stand_in_rows <= r.stand_in_calls
-        && r.services.len() as u64 - stand_in_rows <= r.services_calls - r.stand_in_calls
-        && r.services.iter().all(ok_service);
+    let counts = if r.services.len() < SERVICE_ROWS {
+        r.services_calls == rows && r.stand_in_calls == stand_in_rows
+    } else {
+        r.services_calls <= SERVICES_CAP / LINE_MIN
+            && r.stand_in_calls <= r.services_calls
+            && stand_in_rows <= r.stand_in_calls
+            && rows - stand_in_rows <= r.services_calls - r.stand_in_calls
+    };
+    let fits = r.services.len() <= SERVICE_ROWS && counts && r.services.iter().all(ok_service);
     if !fits {
         return None;
     }
@@ -941,6 +950,30 @@ mod tests {
         let mut forged = services(mixed.as_bytes(), None, false);
         forged.stand_in_calls = 2;
         assert_eq!(reread(&serde_json::to_vec(&forged).unwrap()), None);
+        // below the row cap the counts are the rows', exactly
+        let forged = GuestReport {
+            services_calls: 1,
+            stand_in_calls: 1,
+            ..GuestReport::default()
+        };
+        assert_eq!(reread(&serde_json::to_vec(&forged).unwrap()), None);
+        // at it, no more records than the capped log can hold
+        let line = |src: &str| format!("S 1 0 {src} - systemctl {}\n", hex("x"));
+        let full = line("stand-in").repeat(SERVICE_ROWS) + &line("systemd").repeat(10);
+        let r = services(full.as_bytes(), None, false);
+        assert_eq!(
+            (r.services_calls, r.stand_in_calls),
+            (SERVICE_ROWS as u64 + 10, SERVICE_ROWS as u64)
+        );
+        assert_eq!(reread(&serde_json::to_vec(&r).unwrap()), Some(r));
+        let mut forged = services(full.as_bytes(), None, false);
+        forged.services_calls = SERVICES_CAP / LINE_MIN + 1;
+        assert_eq!(reread(&serde_json::to_vec(&forged).unwrap()), None);
+        assert_eq!(
+            services(b"S - - systemd - systemd\n", None, false).services_calls,
+            1
+        );
+        assert_eq!("S - - systemd - systemd\n".len() as u64, LINE_MIN);
         // the text: systemd's units under their own heading, with their states
         let p = serde_json::json!({"complete": true, "services": [
             {"tool": "systemd", "argv": ["held.service"], "source": "systemd", "states": ["enabled", "running"]},
