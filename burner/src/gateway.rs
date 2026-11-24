@@ -154,6 +154,66 @@ fn only_these_fds(want: &[i32]) -> bool {
     true
 }
 
+/// reads of a socket that's going before what's left on it is called lost
+const DRAIN_READS: usize = 64;
+
+/// what's still queued on a caught connection that's going, through its
+/// session; past DRAIN_READS, a record lost
+fn drain_caught(c: &mut Caught, buf: &mut [u8], now: Instant) -> Vec<crate::netlog::Line> {
+    let mut lines = Vec::new();
+    for _ in 0..DRAIN_READS {
+        match recv(c.fd, buf, None) {
+            Got::Bytes(len) => lines.extend(c.s.input(&buf[..len], now).lines),
+            Got::End => {
+                if !c.s.closed() {
+                    lines.extend(c.s.eof(now).lines);
+                }
+                return lines;
+            }
+            Got::Again => return lines,
+        }
+    }
+    lines.push(crate::netlog::Line::Lost { n: 1 });
+    lines
+}
+
+/// what's still queued on a dns stream that's going: each whole question
+/// asked (and logged); past DRAIN_READS, a record lost
+fn drain_stream(
+    s: &mut Stream,
+    r: &mut Resolver,
+    buf: &mut [u8],
+    now: Instant,
+) -> Vec<crate::netlog::Line> {
+    let mut lines = Vec::new();
+    let mut reads = 0;
+    loop {
+        while s.inb.len() >= 2 {
+            let want = usize::from(u16::from_be_bytes([s.inb[0], s.inb[1]]));
+            if s.inb.len() < 2 + want {
+                break;
+            }
+            let msg: Vec<u8> = s.inb.drain(..2 + want).skip(2).collect();
+            lines.extend(r.guest_query(s.from, &msg, now).1);
+        }
+        if s.eof {
+            return lines;
+        }
+        if reads == DRAIN_READS {
+            lines.push(crate::netlog::Line::Lost { n: 1 });
+            return lines;
+        }
+        let room = STREAM_BUF.saturating_sub(s.inb.len()).min(buf.len());
+        match recv(s.fd, &mut buf[..room.max(1)], None) {
+            Got::Bytes(len) => {
+                reads += 1;
+                s.inb.extend_from_slice(&buf[..len]);
+            }
+            _ => return lines,
+        }
+    }
+}
+
 /// reads at the end, across every socket, before what's left is called lost
 const LAST_READS: usize = 4096;
 
@@ -820,7 +880,11 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
             while j < caught.len() {
                 if caught[j].closing && caught[j].out.is_empty() {
                     let mut c = caught.remove(j);
-                    if !log(&c.s.done(now)) {
+                    // what the guest sent before it went (a reset, a send
+                    // that failed) is still read before its last words
+                    let mut lines = drain_caught(&mut c, &mut buf, now);
+                    lines.extend(c.s.done(now));
+                    if !log(&lines) {
                         return ExitCode::SUCCESS;
                     }
                     // SAFETY: closing a caught connection's fd we own
@@ -862,7 +926,13 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
         gone.sort_unstable();
         gone.dedup();
         for j in gone.into_iter().rev() {
-            let s = streams.remove(j);
+            let mut s = streams.remove(j);
+            // its questions still queued are read and logged first, however
+            // it ended
+            let lines = drain_stream(&mut s, &mut r, &mut buf, now);
+            if !log(&lines) {
+                return ExitCode::SUCCESS;
+            }
             r.closed(s.from);
             // SAFETY: closing a stream fd we own
             unsafe { libc::close(s.fd) };
@@ -874,6 +944,76 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
 mod tests {
     use super::*;
     use crate::seccomp::tests::{attempt, refuses_the_basics};
+
+    /// a socket that's going (an error, a reset, a failed send) still has
+    /// what's queued on it read: a caught request's end, a dns question
+    #[test]
+    fn going_sockets_are_drained() {
+        use crate::netlog::Line;
+        let pair = || {
+            let mut sp = [0; 2];
+            // SAFETY: socketpair into a live array
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_NONBLOCK,
+                    0,
+                    sp.as_mut_ptr(),
+                )
+            };
+            sp
+        };
+        let send = |fd: i32, b: &[u8]| unsafe {
+            libc::write(fd, b.as_ptr().cast(), b.len());
+            libc::close(fd);
+        };
+        let t0 = Instant::now();
+        let mut buf = vec![0u8; 65536];
+        let sp = pair();
+        let (s, _) = crate::fakenet::Session::new(1, Ipv4Addr::new(203, 0, 113, 9), 80, t0);
+        let mut c = Caught {
+            fd: sp[0],
+            s,
+            out: Vec::new(),
+            closing: true,
+        };
+        send(sp[1], b"GET /late HTTP/1.1\r\nHost: h\r\n");
+        let lines = drain_caught(&mut c, &mut buf, t0);
+        assert!(
+            lines
+                .iter()
+                .any(|l| matches!(l, Line::Http { req, .. } if req.path == "/late" && req.cut)),
+            "{lines:?}"
+        );
+        let sp = pair();
+        let mut st = Stream {
+            fd: sp[0],
+            from: From { port: 5, tcp: true },
+            inb: Vec::new(),
+            out: Vec::new(),
+            last: t0,
+            eof: false,
+        };
+        let q = crate::dns::build_query(9, &[b"late".to_vec(), b"example".to_vec()], 1);
+        let mut framed = (q.len() as u16).to_be_bytes().to_vec();
+        framed.extend(q);
+        send(sp[1], &framed);
+        let mut r = Resolver::new(
+            Policy::Fake {
+                gateway: Ipv4Addr::LOCALHOST,
+            },
+            Ipv4Addr::LOCALHOST,
+            1,
+            t0,
+        );
+        let lines = drain_stream(&mut st, &mut r, &mut buf, t0);
+        assert!(lines.iter().any(|l| matches!(l, Line::Dns { dns, .. } if dns.name.as_deref() == Some("late.example"))), "{lines:?}");
+        // SAFETY: closing what the test opened
+        unsafe {
+            libc::close(c.fd);
+            libc::close(st.fd);
+        }
+    }
 
     /// what was queued when burner run said stop is read and logged: a
     /// caught connection's request, a question over udp
