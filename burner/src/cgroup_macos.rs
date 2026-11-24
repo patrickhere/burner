@@ -92,7 +92,10 @@ pub fn record(id: &str, pid: u32) -> io::Result<()> {
         start,
         boot: sys::boot_id(),
     };
-    write(id, &Record { vmm, net: None })
+    // a second VMM for the run (the inspector, --report) keeps the run's
+    // macnet in the record, so teardown and the reap still see it
+    let net = read(id).ok().and_then(|r| r.net);
+    write(id, &Record { vmm, net })
 }
 
 /// add macnet to the VM's record once it runs
