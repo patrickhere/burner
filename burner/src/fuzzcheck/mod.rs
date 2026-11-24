@@ -2,52 +2,20 @@
 //! fuzz/fuzz_targets are one line each and call these, and the test below
 //! runs every saved input through them, so plain `cargo test` on stable
 //! replays fuzz/seeds and fuzz/regressions. none of this is in a release
-//! build
+//! build. host.rs has the checks for what the host side parses (result
+//! tars, the console, the network log, -H), guest.rs the ones for the guest
+//! protocol and the report
 
-use crate::guesttext;
-use crate::result::accept_meta;
+pub mod guest;
+pub mod host;
 
 /// a target's check: the bytes libFuzzer made, or a saved input
 pub type Check = fn(&[u8]);
 
-/// the fuzz targets, each with the function it runs. a target in
+/// every target, each with the function it runs. a target in
 /// fuzz/fuzz_targets that isn't here fails the replay test
-pub const TARGETS: &[(&str, Check)] = &[("guest_text", guest_text), ("meta_json", meta_json)];
-
-/// guest bytes as burner shows them: whatever comes in, what goes out passes
-/// is_escaped, and is_escaped takes any string without panicking
-pub fn guest_text(data: &[u8]) {
-    let e = guesttext::escape(data);
-    assert!(guesttext::is_escaped(&e), "{e:?}");
-    if let Ok(s) = std::str::from_utf8(data) {
-        let _ = guesttext::is_escaped(s);
-    }
-}
-
-/// the parser child's answer on stdout, as the parent reads it: at most 64K
-/// of utf-8, anything else is already an error there
-pub fn meta_json(data: &[u8]) {
-    let Ok(s) = std::str::from_utf8(data) else {
-        return;
-    };
-    if s.len() > 64 << 10 {
-        return;
-    }
-    let Ok(m) = accept_meta(s) else {
-        return;
-    };
-    if let Some(rc) = m.rc {
-        assert!((0..=255).contains(&rc), "rc {rc}");
-        assert!(!m.fatal, "fatal with an rc");
-    } else {
-        assert!(m.fatal, "no rc and not fatal");
-    }
-    if let Some(p) = &m.problem {
-        assert!(p.chars().count() <= 300 && !p.chars().any(char::is_control));
-    }
-    for w in [&m.fail, &m.ended].into_iter().flatten() {
-        assert!(w.len() <= 16 && w.bytes().all(|b| b.is_ascii_lowercase()));
-    }
+pub fn targets() -> impl Iterator<Item = (&'static str, Check)> {
+    host::TARGETS.iter().chain(guest::TARGETS).copied()
 }
 
 #[cfg(test)]
@@ -55,7 +23,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::TARGETS;
+    use super::targets;
 
     fn fuzz_dir() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../fuzz")
@@ -91,7 +59,7 @@ mod tests {
             })
             .collect();
         names.sort();
-        let mut known: Vec<String> = TARGETS.iter().map(|(n, _)| n.to_string()).collect();
+        let mut known: Vec<String> = targets().map(|(n, _)| n.to_string()).collect();
         known.sort();
         assert_eq!(names, known, "fuzz_targets and fuzzcheck::TARGETS differ");
         for kind in ["seeds", "regressions"] {
@@ -107,7 +75,7 @@ mod tests {
         if !in_repo() {
             return;
         }
-        for (name, check) in TARGETS {
+        for (name, check) in targets() {
             let seeds = inputs("seeds", name);
             assert!(!seeds.is_empty(), "fuzz/seeds/{name} is empty");
             for p in seeds.iter().chain(&inputs("regressions", name)) {

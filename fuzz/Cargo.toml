@@ -17,16 +17,22 @@ libfuzzer-sys = "0.4.12"
 
 [workspace]
 
-[[bin]]
-name = "guest_text"
-path = "fuzz_targets/guest_text.rs"
-test = false
-doc = false
-bench = false
+# a [[bin]] per target. the host side's go under this line, each
+# calling burnervm::fuzzcheck::host
 
 [[bin]]
 name = "meta_json"
 path = "fuzz_targets/meta_json.rs"
+test = false
+doc = false
+bench = false
+
+# the guest side's and the report's go under this one, each calling
+# burnervm::fuzzcheck::guest
+
+[[bin]]
+name = "guest_text"
+path = "fuzz_targets/guest_text.rs"
 test = false
 doc = false
 bench = false
