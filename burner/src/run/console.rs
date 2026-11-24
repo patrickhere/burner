@@ -44,30 +44,13 @@ pub(super) fn stream(
     cfg: &Config,
     id: &str,
 ) -> Outcome {
-    let begin = format!("BURNER-{token}-BEGIN\n").into_bytes();
-    let end = format!("BURNER-{token}-END").into_bytes();
-    let end_n = [end.as_slice(), b"N"].concat();
     let fd = stdout.as_raw_fd();
     let _ = sys::set_nonblocking(fd);
-    #[derive(PartialEq)]
-    enum St {
-        Pre,
-        Body,
-        Capped,
-        Done,
-    }
-    let mut st = St::Pre;
-    // pre_line: whether pre[0] starts a line, kept across trims
-    let (mut pre, mut pre_line, mut pending) = (Vec::new(), true, Vec::new());
-    let (mut held_nl, mut at_line_start, mut raw_total) = (false, true, 0u64);
+    let mut sp = Splitter::new(token);
+    let mut emit = |b: &[u8]| out.put(b, None);
+    let mut raw_total = 0u64;
     let mut next_check = Instant::now();
     let mut chunk = vec![0u8; 65536];
-    let flush_held = |held: &mut bool| {
-        if *held {
-            out.put(b"\n", None);
-            *held = false;
-        }
-    };
     loop {
         if deadline.passed() {
             return Outcome::Timeout;
@@ -84,15 +67,13 @@ pub(super) fn stream(
         // a newline is held back in case the guest's own one before ENDN comes
         // next. the guest prints that newline and the marker in one printf, so
         // 200ms of quiet means it's real: let it out, or a line reader waits on it
-        let wait = if held_nl {
+        let wait = if sp.holding() {
             Duration::from_millis(200)
         } else {
             Duration::from_secs(1)
         };
         if !sys::readable(fd, deadline.left().min(wait)) {
-            if held_nl && st == St::Body {
-                flush_held(&mut held_nl);
-            }
+            sp.quiet(&mut emit);
             if matches!(child.try_wait(), Ok(Some(_))) {
                 break;
             }
@@ -112,76 +93,20 @@ pub(super) fn stream(
         // the part of this read still under the console cap
         let take = n.min(SERIAL_CAP.saturating_sub(raw_total) as usize);
         raw_total += n as u64;
-        let data = &chunk[..take];
-        match st {
-            St::Pre => {
-                pre.extend_from_slice(data);
-                if let Some(i) = find_at_line_start(&pre, &begin, pre_line) {
-                    record::mark(Mark::Begun);
-                    st = St::Body;
-                    pending = pre.split_off(i + begin.len());
-                    pre.truncate(i);
-                } else {
-                    let keep = 8192 + begin.len();
-                    if pre.len() > keep {
-                        let cut = pre.len() - keep;
-                        pre_line = pre[cut - 1] == b'\n';
-                        pre.drain(..cut);
-                    }
-                }
-            }
-            St::Body => pending.extend_from_slice(data),
-            _ => {}
+        if sp.feed(&chunk[..take], &mut emit) {
+            record::mark(Mark::Begun);
         }
-        if st == St::Body {
-            // scan with an offset and compact once, instead of draining per line
-            let mut start = 0;
-            loop {
-                let Some(off) = pending[start..].iter().position(|&b| b == b'\n') else {
-                    let rest = &pending[start..];
-                    if !rest.is_empty() && !(at_line_start && end_n.starts_with(rest)) {
-                        flush_held(&mut held_nl);
-                        out.put(rest, None);
-                        at_line_start = false;
-                        start = pending.len();
-                    }
-                    break;
-                };
-                let line = &pending[start..start + off];
-                start += off + 1;
-                if at_line_start && line == end.as_slice() {
-                    flush_held(&mut held_nl);
-                    st = St::Done;
-                    break;
-                }
-                if at_line_start && line == end_n.as_slice() {
-                    held_nl = false; // that newline was added by the guest init
-                    st = St::Done;
-                    break;
-                }
-                flush_held(&mut held_nl);
-                out.put(line, None);
-                held_nl = true;
-                at_line_start = true;
-            }
-            pending.drain(..start);
-        }
-        if raw_total >= SERIAL_CAP && st == St::Body {
-            flush_held(&mut held_nl);
-            out.put(&pending, None);
-            pending.clear();
+        if raw_total >= SERIAL_CAP && sp.cap(&mut emit) {
             let msg = "console over 1M, live output stopped";
             json::note_warning(Kind::Output, msg, false);
             diag.put(format!("burner: {msg}\n").as_bytes(), None);
-            st = St::Capped;
         }
     }
-    if st == St::Body {
-        flush_held(&mut held_nl);
-        out.put(&pending, None);
-    }
+    sp.finish(&mut emit);
     // a kill during boot ends the VM before the job, that's not worth the console tail
-    if st == St::Pre && !kill_requested(cfg, id) {
+    if let Some(pre) = sp.before()
+        && !kill_requested(cfg, id)
+    {
         // the console lines are the guest's, they stay out of the json
         json::note_warning(Kind::Vmm, "VM ended before the job started", false);
         diag.put(
@@ -193,6 +118,170 @@ pub(super) fn stream(
         diag.put(b"\n", None);
     }
     Outcome::Done
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum St {
+    Pre,
+    Body,
+    Capped,
+    Done,
+}
+
+/// a run's console, split: what's between BURNER-token-BEGIN and the END
+/// marker goes out through `emit` byte for byte, the rest stays here. no
+/// reads and no clock, so the same bytes give the same output however they're
+/// cut up; stream does the waiting
+pub(crate) struct Splitter {
+    begin: Vec<u8>,
+    end: Vec<u8>,
+    /// END for output that didn't end in a newline: guest init added one
+    end_n: Vec<u8>,
+    st: St,
+    /// before BEGIN, the console's last 8K or so
+    pre: Vec<u8>,
+    /// whether pre[0] starts a line, kept across trims
+    pre_line: bool,
+    pending: Vec<u8>,
+    /// a newline held back in case ENDN comes next
+    held_nl: bool,
+    at_line_start: bool,
+}
+
+fn let_out(held: &mut bool, emit: &mut impl FnMut(&[u8])) {
+    if *held {
+        emit(b"\n");
+        *held = false;
+    }
+}
+
+impl Splitter {
+    pub(crate) fn new(token: &str) -> Splitter {
+        let end = format!("BURNER-{token}-END").into_bytes();
+        Splitter {
+            begin: format!("BURNER-{token}-BEGIN\n").into_bytes(),
+            end_n: [end.as_slice(), b"N"].concat(),
+            end,
+            st: St::Pre,
+            pre: Vec::new(),
+            pre_line: true,
+            pending: Vec::new(),
+            held_nl: false,
+            at_line_start: true,
+        }
+    }
+
+    /// console bytes in, the job's output out. true when this call found BEGIN
+    pub(crate) fn feed(&mut self, data: &[u8], emit: &mut impl FnMut(&[u8])) -> bool {
+        let mut began = false;
+        match self.st {
+            St::Pre => {
+                self.pre.extend_from_slice(data);
+                if let Some(i) = find_at_line_start(&self.pre, &self.begin, self.pre_line) {
+                    began = true;
+                    self.st = St::Body;
+                    self.pending = self.pre.split_off(i + self.begin.len());
+                    self.pre.truncate(i);
+                } else {
+                    let keep = 8192 + self.begin.len();
+                    if self.pre.len() > keep {
+                        let cut = self.pre.len() - keep;
+                        self.pre_line = self.pre[cut - 1] == b'\n';
+                        self.pre.drain(..cut);
+                    }
+                }
+            }
+            St::Body => self.pending.extend_from_slice(data),
+            _ => {}
+        }
+        if self.st == St::Body {
+            self.lines(emit);
+        }
+        began
+    }
+
+    /// the whole lines in pending, and a partial one that can't be the end
+    fn lines(&mut self, emit: &mut impl FnMut(&[u8])) {
+        let Splitter {
+            end,
+            end_n,
+            st,
+            pending,
+            held_nl,
+            at_line_start,
+            ..
+        } = self;
+        // scan with an offset and compact once, instead of draining per line
+        let mut start = 0;
+        loop {
+            let Some(off) = pending[start..].iter().position(|&b| b == b'\n') else {
+                let rest = &pending[start..];
+                if !rest.is_empty() && !(*at_line_start && end_n.starts_with(rest)) {
+                    let_out(held_nl, emit);
+                    emit(rest);
+                    *at_line_start = false;
+                    start = pending.len();
+                }
+                break;
+            };
+            let line = &pending[start..start + off];
+            start += off + 1;
+            if *at_line_start && line == end.as_slice() {
+                let_out(held_nl, emit);
+                *st = St::Done;
+                break;
+            }
+            if *at_line_start && line == end_n.as_slice() {
+                *held_nl = false; // that newline was added by the guest init
+                *st = St::Done;
+                break;
+            }
+            let_out(held_nl, emit);
+            emit(line);
+            *held_nl = true;
+            *at_line_start = true;
+        }
+        pending.drain(..start);
+    }
+
+    /// a newline is waiting to see whether ENDN comes next
+    pub(crate) fn holding(&self) -> bool {
+        self.held_nl
+    }
+
+    /// the console went quiet long enough that a held newline was the job's
+    pub(crate) fn quiet(&mut self, emit: &mut impl FnMut(&[u8])) {
+        if self.st == St::Body {
+            let_out(&mut self.held_nl, emit);
+        }
+    }
+
+    /// the console went over its cap: what's held goes out and nothing after
+    /// it. false when there was no output going
+    pub(crate) fn cap(&mut self, emit: &mut impl FnMut(&[u8])) -> bool {
+        if self.st != St::Body {
+            return false;
+        }
+        let_out(&mut self.held_nl, emit);
+        emit(&self.pending);
+        self.pending.clear();
+        self.st = St::Capped;
+        true
+    }
+
+    /// the console ended without END: what's held goes out
+    pub(crate) fn finish(&mut self, emit: &mut impl FnMut(&[u8])) {
+        if self.st == St::Body {
+            let_out(&mut self.held_nl, emit);
+            emit(&self.pending);
+            self.pending.clear();
+        }
+    }
+
+    /// the console so far, while BEGIN hasn't come
+    pub(crate) fn before(&self) -> Option<&[u8]> {
+        (self.st == St::Pre).then_some(self.pre.as_slice())
+    }
 }
 
 /// first `needle` that starts a line. `first_is_line` says whether hay[0] does
@@ -1086,6 +1175,89 @@ mod tests {
         assert_eq!(e.feed(shell.as_bytes()), b"".to_vec());
         assert_eq!(e.proto, Some(2));
         e
+    }
+
+    /// the splitter's output for `parts` fed in order, then the end of the console
+    fn split(parts: &[&[u8]]) -> (Vec<u8>, usize) {
+        let mut sp = Splitter::new("t0k");
+        let (mut out, mut began) = (Vec::new(), 0);
+        for p in parts {
+            began += usize::from(sp.feed(p, &mut |b: &[u8]| out.extend_from_slice(b)));
+        }
+        sp.finish(&mut |b: &[u8]| out.extend_from_slice(b));
+        (out, began)
+    }
+
+    #[test]
+    fn run_console_markers() {
+        let cases: [(&[u8], &[u8]); 8] = [
+            (
+                b"[ 0.1] boot\nBURNER-t0k-BEGIN\nhello\nworld\nBURNER-t0k-END\nafter\n",
+                b"hello\nworld\n",
+            ),
+            // ENDN: guest init added the last newline, the job's output had none
+            (
+                b"BURNER-t0k-BEGIN\nno newline\nBURNER-t0k-ENDN\n",
+                b"no newline",
+            ),
+            // only at the start of a line, and only this run's token
+            (
+                b"BURNER-t0k-BEGIN\nab BURNER-t0k-END\nBURNER-x-END\nBURNER-t0k-END\n",
+                b"ab BURNER-t0k-END\nBURNER-x-END\n",
+            ),
+            (b"x BURNER-t0k-BEGIN\nhi\n", b""),
+            // something that looks like the start of END and isn't
+            (
+                b"BURNER-t0k-BEGIN\nBURNER-t0k-EN\nBURNER-t0k-ENDx\nBURNER-t0k-END\n",
+                b"BURNER-t0k-EN\nBURNER-t0k-ENDx\n",
+            ),
+            // the console ending without END lets everything out
+            (
+                b"BURNER-t0k-BEGIN\npartial\nBURNER-t0k-EN",
+                b"partial\nBURNER-t0k-EN",
+            ),
+            (b"BURNER-t0k-BEGIN\n\r\n\x00\xff\n", b"\r\n\x00\xff\n"),
+            (b"BURNER-t0k-BEGIN\nBURNER-t0k-END\n", b""),
+        ];
+        for (console, want) in cases {
+            let (out, began) = split(&[console]);
+            assert_eq!(out, want, "{:?}", String::from_utf8_lossy(console));
+            assert_eq!(
+                began,
+                usize::from(console.starts_with(b"BURNER") || console.starts_with(b"["))
+            );
+            // the same however the reads cut it
+            for i in 0..=console.len() {
+                for j in i..=console.len() {
+                    let (o, b) = split(&[&console[..i], &console[i..j], &console[j..]]);
+                    assert_eq!((o.as_slice(), b), (want, began), "cut at {i}, {j}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn run_console_holds_and_caps() {
+        let mut sp = Splitter::new("t0k");
+        let mut out = Vec::new();
+        let mut put = |b: &[u8]| out.extend_from_slice(b);
+        assert!(sp.before().is_some() && !sp.cap(&mut put));
+        sp.feed(b"BURNER-t0k-BEGIN\nline\n", &mut put);
+        // the newline waits: ENDN may come next
+        assert!(sp.holding() && sp.before().is_none());
+        sp.quiet(&mut put);
+        assert!(!sp.holding());
+        sp.feed(b"more", &mut put);
+        assert!(sp.cap(&mut put));
+        sp.feed(b" and more\nBURNER-t0k-END\n", &mut put);
+        sp.finish(&mut put);
+        assert_eq!(out, b"line\nmore");
+        // the console before BEGIN stays here, its tail for the message
+        let mut sp = Splitter::new("t0k");
+        sp.feed(&vec![b'x'; 20_000], &mut |_: &[u8]| panic!("nothing out"));
+        sp.feed(b"\nkernel panic\n", &mut |_: &[u8]| panic!("nothing out"));
+        let pre = sp.before().unwrap();
+        assert!(pre.len() < 9000 && pre.ends_with(b"kernel panic\n"));
     }
 
     #[test]
