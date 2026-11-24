@@ -369,7 +369,7 @@ pub(crate) fn classify(frame: &[u8], guest: Ipv4Addr, known: impl Fn(&Key) -> bo
             let key = (t.src_port(), ip.dst_addr(), t.dst_port());
             if known(&key) {
                 Verdict::Pass
-            } else if t.syn() && !t.ack() && !t.rst() && !t.fin() {
+            } else if t.syn() && !t.ack() && !t.rst() && !t.fin() && smoltcp_takes(&ip, &t) {
                 Verdict::Syn(key)
             } else {
                 Verdict::Drop
@@ -388,6 +388,22 @@ pub(crate) fn classify(frame: &[u8], guest: Ipv4Addr, known: impl Fn(&Key) -> bo
         }
         _ => Verdict::Drop,
     }
+}
+
+/// the syn is one smoltcp will take when it's replayed: a header and
+/// checksums it accepts. one it would drop gets no host connection either
+fn smoltcp_takes(ip: &Ipv4Packet<&[u8]>, t: &TcpPacket<&[u8]>) -> bool {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{IpAddress, Ipv4Repr, TcpRepr};
+    let caps = ChecksumCapabilities::default();
+    Ipv4Repr::parse(ip, &caps).is_ok()
+        && TcpRepr::parse(
+            t,
+            &IpAddress::Ipv4(ip.src_addr()),
+            &IpAddress::Ipv4(ip.dst_addr()),
+            &caps,
+        )
+        .is_ok()
 }
 
 fn outcome_of(e: &io::Error) -> Outcome {
@@ -783,6 +799,19 @@ impl Gw<'_> {
         // fake mode catches every connection, and dns over tcp to the
         // gateway is burner's in every mode: macnet ends those itself
         let to_dns = dst == self.args.gateway && port == 53;
+        // dns anywhere but the gateway stays shut in fake mode, as on linux
+        if self.pol.mode == Mode::Fake && port == 53 && !to_dns {
+            self.events.blocked(Line::Conn {
+                proto: Proto::Tcp,
+                sport,
+                dst,
+                port,
+                verdict: crate::netmodel::Verdict::Blocked,
+                reason: Some(Reason::Proto),
+            });
+            self.reset(frame.to_vec());
+            return;
+        }
         if self.pol.mode == Mode::Fake || to_dns {
             if self.conns.len() + self.pending.len() + self.locals.len() >= MAX_FLOWS
                 || !self.new_conns.take()

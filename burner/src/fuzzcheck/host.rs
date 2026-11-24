@@ -789,6 +789,22 @@ pub fn macnet_classify(data: &[u8]) {
                 assert_eq!(key, (be(l4, 0), dst, be(l4, 2)));
                 assert!(!known(&key));
                 assert_eq!(l4[13] & 0x17, 0x02, "flags {:#x}", l4[13]);
+                // and smoltcp, which gets the syn replayed, reads it the
+                // same: header and checksums good, the same ports
+                use smoltcp::phy::ChecksumCapabilities;
+                use smoltcp::wire::{IpAddress, Ipv4Packet, Ipv4Repr, TcpPacket, TcpRepr};
+                let caps = ChecksumCapabilities::default();
+                let p = Ipv4Packet::new_checked(ip).expect("smoltcp takes the ip header");
+                let r = Ipv4Repr::parse(&p, &caps).expect("smoltcp takes the ip header");
+                let t = TcpPacket::new_checked(p.payload()).expect("smoltcp takes the tcp header");
+                let tr = TcpRepr::parse(
+                    &t,
+                    &IpAddress::Ipv4(r.src_addr),
+                    &IpAddress::Ipv4(r.dst_addr),
+                    &caps,
+                )
+                .expect("smoltcp takes the tcp header");
+                assert_eq!((tr.src_port, r.dst_addr, tr.dst_port), key);
             }
             (V::Pass, 17) => assert_eq!(be(l4, 2), 53),
             (V::Refuse(Proto::Udp, d, sp, dp), 17) => {
