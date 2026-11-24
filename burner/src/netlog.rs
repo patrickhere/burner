@@ -1136,6 +1136,12 @@ fn plural(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// the network part of --report, lines as summary_lines words them. the
+/// summary for now: the rows burner answers itself go here once they exist
+pub fn report_lines(log: &NetLog) -> Vec<String> {
+    summary_lines(log)
+}
+
 /// the lines after a run, each starting "burner: "
 pub fn summary_lines(log: &NetLog) -> Vec<String> {
     let s = &log.summary;
@@ -1570,6 +1576,7 @@ mod tests {
 
     #[test]
     fn summary_words() {
+        assert_eq!(report_lines(&sample()), summary_lines(&sample()));
         let l = summary_lines(&sample());
         assert_eq!(
             l[0],
