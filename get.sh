@@ -157,6 +157,12 @@ mac() {
         run "fetching the debian image" burner setup debian
         ok "debian image" "installed"
     fi
+    # debian with systemd as pid 1 only ever comes from burner setup
+    # debian-systemd. once it's here, an upgrade brings it along
+    if burner images 2>/dev/null | grep -qx debian-systemd; then
+        run "updating the debian-systemd image" burner setup debian-systemd
+        ok "debian-systemd image" "updated"
+    fi
     if command -v limactl >/dev/null 2>&1 && limactl list -q 2>/dev/null | grep -qx burnervm; then
         printf '  %sthe lima VM from burner 0.1.x is still there: limactl delete burnervm%s\n' "$D" "$R"
     fi
@@ -167,6 +173,9 @@ mac() {
     printf "    burner run -- 'uname -a; cat /etc/alpine-release'\n"
     printf '    burner shell alpine\n'
     printf '    burner doctor\n'
+    if ! burner images 2>/dev/null | grep -qx debian-systemd; then
+        printf '\n  %sservices that need real systemd: burner setup debian-systemd%s\n' "$D" "$R"
+    fi
     printf '\n  %sdocs: https://github.com/%s%s\n\n' "$D" "$REPO" "$R"
 }
 
@@ -494,6 +503,16 @@ main() {
                 image debian
             fi
         fi
+        # debian with systemd as pid 1 is never fetched new, only brought
+        # along when it's here: from the release, or rebuilt by hand
+        if as_root /usr/local/bin/burner images 2>/dev/null | grep -qx debian-systemd \
+            && { grep -q 'rebuild debian-systemd' "$LOG" || [ -n "$upgraded" ]; }; then
+            if in_release debian-systemd; then
+                image debian-systemd
+            elif grep -q 'rebuild debian-systemd' "$LOG"; then
+                warn "the debian-systemd image needs a rebuild for the new guest init: $SHARE/current/tools/build-image debian-systemd"
+            fi
+        fi
 
         as_root rm -f "$SHARE/.refresh-images"
     fi
@@ -523,6 +542,9 @@ main() {
         else
             printf '  %sdebian 13: %s/current/tools/build-image debian (needs mmdebstrap)%s\n' "$D" "$SHARE" "$R"
         fi
+    fi
+    if ! as_root /usr/local/bin/burner images 2>/dev/null | grep -qx debian-systemd && in_release debian-systemd; then
+        printf '  %sservices that need real systemd: sudo burner setup debian-systemd%s\n' "$D" "$R"
     fi
     [ -n "$rule" ] || printf '  %sother users: sudo %s/current/install.sh --allow USER%s\n' "$D" "$SHARE" "$R"
     printf '  %smore images: %s/current/tools/build-image NAME%s\n' "$D" "$SHARE" "$R"

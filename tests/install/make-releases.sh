@@ -12,6 +12,7 @@ for v in 0.3.1 0.3.2 0.3.3 0.4.0 0.4.1; do
     cp -R "$src/install.sh" "$src/dist" "$src/images" "$src/tools" "$d/$n/"
     tar -C "$d" -czf "$d/$n.tar.gz" "$n"; rm -rf "${d:?}/$n"
     echo img > "$d/alpine-x86_64.ext4.gz"; echo img > "$d/debian-x86_64.ext4.gz"
+    case $v in 0.4.*) echo img > "$d/debian-systemd-x86_64.ext4.gz" ;; esac
     (cd "$d" && sha256sum ./*.tar.gz ./*.ext4.gz | sed 's|  \./|  |' > SHA256SUMS)
 done
 cp "$src/guest/init" /src-init

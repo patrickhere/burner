@@ -272,6 +272,20 @@ check "  --uninstall takes it off" inst "$i041" --uninstall
 check "  all of it" sh -c "! test -e /usr/local/bin/burner && ! test -e $B && ! test -e /etc/systemd/system/burner-net.service"
 rm -f /tmp/fail-net-0.4.1
 
+# 6 debian-systemd: get.sh never fetches it new, says how to, and brings it
+# along on an upgrade once it's here
+check "get.sh v0.4.0 again" get v0.4.0
+fails "  no debian-systemd without asking" test -e $B/images/debian-systemd
+check "  says how to get it" grep -q 'services that need real systemd: sudo burner setup debian-systemd' /tmp/get.log
+check "burner setup debian-systemd" /usr/local/bin/burner setup debian-systemd
+: > /tmp/fake-burner.calls
+check "get.sh v0.4.1" get v0.4.1
+check "  brings debian-systemd along" grep -qx 'setup debian-systemd' /tmp/fake-burner.calls
+check "  and no longer says how to get it" sh -c "! grep -q 'services that need real systemd' /tmp/get.log"
+: > /tmp/fake-burner.calls
+check "get.sh v0.4.1 --debian" get v0.4.1 --debian
+check "  fetches debian, not debian-systemd again" sh -c "grep -qx 'setup debian' /tmp/fake-burner.calls && ! grep -qx 'setup debian-systemd' /tmp/fake-burner.calls"
+
 [ "$fail" = 0 ] || { echo "---- last get.sh log"; cat /tmp/uninstall.log 2>/dev/null; ls /tmp/burner-install-* 2>/dev/null | while read -r f; do tail -n 20 "$f"; done; }
 echo "---- $pass passed, $fail failed"
 [ "$fail" = 0 ]
