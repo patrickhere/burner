@@ -104,10 +104,12 @@ pub struct Net {
     pub subnet: String,
     /// the interface VMs reach the internet through. empty = the default route's
     pub uplink: String,
-    /// where VMs' dns goes. VMs ask burner at their gateway, and burner asks
-    /// the resolvers this host uses (host) or net.resolvers (resolvers). not
-    /// built yet: only the default loads, and dns goes to net.resolvers
-    pub dns: Dns,
+    /// where VMs' dns goes: VMs ask burner at their gateway, and burner asks
+    /// the resolvers this host uses (host, the default) or net.resolvers
+    /// (resolvers). not built yet: it's refused when set, left out of
+    /// burner config, and dns goes straight to net.resolvers as before
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns: Option<Dns>,
     pub resolvers: Vec<Ipv4Addr>,
     /// bytes per second, each direction, per VM
     pub rate: u64,
@@ -164,8 +166,10 @@ pub struct Log {
     /// and none older than this. 0 keeps none
     pub keep_days: u32,
     /// and no more than this many MiB of them, the newest one always kept. 0
-    /// keeps none. not built yet: only the default loads
-    pub keep_mib: u32,
+    /// keeps none, default KEEP_MIB. not built yet: refused when set, left
+    /// out of burner config
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_mib: Option<u32>,
 }
 
 impl Default for Log {
@@ -173,7 +177,7 @@ impl Default for Log {
         Log {
             keep_runs: 200,
             keep_days: 30,
-            keep_mib: 100,
+            keep_mib: None,
         }
     }
 }
@@ -182,6 +186,8 @@ impl Default for Log {
 pub const KEEP_RUNS_MAX: u32 = 100_000;
 pub const KEEP_DAYS_MAX: u32 = 36_500;
 pub const KEEP_MIB_MAX: u32 = 10_240;
+/// log.keep_mib when it isn't set
+pub const KEEP_MIB: u32 = 100;
 
 impl Default for Jail {
     fn default() -> Self {
@@ -218,7 +224,7 @@ impl Default for Net {
         Net {
             subnet: "172.29.217.0/24".into(),
             uplink: String::new(),
-            dns: Dns::Host,
+            dns: None,
             resolvers: vec![Ipv4Addr::new(9, 9, 9, 9), Ipv4Addr::new(1, 1, 1, 1)],
             rate: 2_500_000,
             block: Vec::new(),
@@ -311,14 +317,14 @@ impl Config {
                 "log.keep_runs goes up to {KEEP_RUNS_MAX} and log.keep_days up to {KEEP_DAYS_MAX}"
             );
         }
-        if self.log.keep_mib > KEEP_MIB_MAX {
+        if self.log.keep_mib.is_some_and(|m| m > KEEP_MIB_MAX) {
             bail!("log.keep_mib goes up to {KEEP_MIB_MAX}, 10 GiB");
         }
         // a setting that would quietly do nothing is refused instead
-        if self.net.dns != Dns::default() {
-            bail!("net.dns = \"resolvers\": not yet, leave it out for now");
+        if self.net.dns.is_some() {
+            bail!("net.dns: not yet, leave it out for now");
         }
-        if self.log.keep_mib != Log::default().keep_mib {
+        if self.log.keep_mib.is_some() {
             bail!("log.keep_mib: not yet, leave it out for now");
         }
         let base = self.jail.uid_base;
@@ -864,11 +870,9 @@ mod tests {
         assert!(c.check().is_err());
         let c: Config = toml::from_str("[log]\nkeep_days = 40000\n").unwrap();
         assert!(c.check().is_err());
-        assert_eq!(Config::default().log.keep_mib, 100);
-        let c: Config = toml::from_str("[log]\nkeep_mib = 100\n").unwrap();
-        c.check().unwrap();
-        // not built yet, so nothing but the default loads
-        for n in [0, 50, 10241] {
+        assert_eq!(Config::default().log.keep_mib, None);
+        // not built yet, so it doesn't load at all
+        for n in [0, 50, 100, 10241] {
             let c: Config = toml::from_str(&format!("[log]\nkeep_mib = {n}\n")).unwrap();
             assert!(c.check().is_err(), "{n}");
         }
@@ -876,12 +880,13 @@ mod tests {
 
     #[test]
     fn net_keys() {
-        assert_eq!(Config::default().net.dns, Dns::Host);
-        let c: Config = toml::from_str("[net]\ndns = \"resolvers\"\n").unwrap();
-        assert_eq!(c.net.dns, Dns::Resolvers);
-        assert!(c.check().is_err(), "not yet");
-        let c: Config = toml::from_str("[net]\ndns = \"host\"\n").unwrap();
-        c.check().unwrap();
+        assert_eq!(Config::default().net.dns, None);
+        assert_eq!(Dns::default(), Dns::Host);
+        for (v, want) in [("resolvers", Dns::Resolvers), ("host", Dns::Host)] {
+            let c: Config = toml::from_str(&format!("[net]\ndns = {v:?}\n")).unwrap();
+            assert_eq!(c.net.dns, Some(want));
+            assert!(c.check().is_err(), "not yet");
+        }
         for bad in ["direct", "Host", "", "1.1.1.1"] {
             assert!(
                 toml::from_str::<Config>(&format!("[net]\ndns = {bad:?}\n")).is_err(),
@@ -902,10 +907,15 @@ mod tests {
             let c: Config = toml::from_str(&format!("[limits]\nnet = {bad:?}\n")).unwrap();
             assert!(c.check().is_err(), "{bad}");
         }
-        // and burner config writes back what it reads
+        // burner config says nothing of either until they're built, and
+        // what it writes loads again
+        let t = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!t.contains("dns") && !t.contains("keep_mib"), "{t}");
+        let back: Config = toml::from_str(&t).unwrap();
+        back.check().unwrap();
         let mut c = Config::default();
-        c.net.dns = Dns::Resolvers;
+        c.net.dns = Some(Dns::Resolvers);
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
-        assert_eq!(back.net.dns, Dns::Resolvers);
+        assert_eq!(back.net.dns, Some(Dns::Resolvers));
     }
 }
