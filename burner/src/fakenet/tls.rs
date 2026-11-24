@@ -24,20 +24,51 @@ pub fn starts_tls(b: &[u8]) -> Option<bool> {
     }
 }
 
-/// what a whole record says, or None while more of it is coming. a record
-/// that isn't a ClientHello gives a TlsInfo with nothing in it
+/// what a whole hello says, or None while more of it is coming. a hello
+/// may come in pieces over several handshake records (a client can split
+/// one anywhere): they're put back together, up to RECORD_MAX bytes of the
+/// stream, which is read once that much is in, so where the reads were cut
+/// never changes what's read. a record that isn't a ClientHello gives a
+/// TlsInfo with nothing in it
 pub fn hello(b: &[u8]) -> Option<TlsInfo> {
-    if b.len() < 5 {
-        return None;
+    let full = b.len() >= RECORD_MAX;
+    let w = &b[..b.len().min(RECORD_MAX)];
+    let mut hs: Vec<u8> = Vec::new();
+    let mut at = 0;
+    loop {
+        // the handshake message is all here, or it isn't a hello at all
+        if hs.first().is_some_and(|&t| t != 1) {
+            break;
+        }
+        if hs.len() >= 4 {
+            let need =
+                4 + ((usize::from(hs[1]) << 16) | (usize::from(hs[2]) << 8) | usize::from(hs[3]));
+            if hs.len() >= need {
+                break;
+            }
+        }
+        if w.len() < at + 5 {
+            if full {
+                break;
+            }
+            return None;
+        }
+        // a record of another kind ends the hello where it is
+        if w[at] != 0x16 {
+            break;
+        }
+        let end = at + 5 + usize::from(u16::from_be_bytes([w[at + 3], w[at + 4]]));
+        if w.len() < end {
+            if full {
+                hs.extend_from_slice(&w[at + 5..]);
+                break;
+            }
+            return None;
+        }
+        hs.extend_from_slice(&w[at + 5..end]);
+        at = end;
     }
-    // a record longer than the most burner reads is read once that much
-    // is in, so where the reads were cut never changes what's read
-    let len = usize::from(u16::from_be_bytes([b[3], b[4]]));
-    if b.len() < (5 + len).min(RECORD_MAX) {
-        return None;
-    }
-    let rec = &b[5..(5 + len).min(b.len()).min(RECORD_MAX)];
-    Some(parse(rec).unwrap_or(TlsInfo {
+    Some(parse(&hs).unwrap_or(TlsInfo {
         sni: None,
         alpn: Vec::new(),
         decrypted: false,
@@ -192,6 +223,21 @@ pub(crate) mod tests {
         let odd = hello(&client_hello(Some("a\x1b[2J.b"), &[])).unwrap();
         assert_eq!(odd.sni.as_deref(), Some("a\\x1b[2J.b"));
         assert_eq!(hello(&[0x16, 3, 3, 0, 2, 2, 0]).unwrap().sni, None);
+        // one hello over three records, cut before its extensions: the
+        // same name and protocols, and nothing until the last is in
+        let hs = &h[5..];
+        let mut split = Vec::new();
+        for part in [&hs[..10], &hs[10..50], &hs[50..]] {
+            split.extend([0x16, 3, 3]);
+            split.extend((part.len() as u16).to_be_bytes());
+            split.extend(part);
+        }
+        let i = hello(&split).unwrap();
+        assert_eq!(i.sni.as_deref(), Some("get.example.com"));
+        assert_eq!(i.alpn, ["h2", "http/1.1"]);
+        for n in 0..split.len() {
+            assert!(hello(&split[..n]).is_none(), "{n}");
+        }
         assert_eq!(starts_tls(&[0x16]), None);
         assert_eq!(starts_tls(&[0x16, 3]), Some(true));
         assert_eq!(starts_tls(b"GET"), Some(false));

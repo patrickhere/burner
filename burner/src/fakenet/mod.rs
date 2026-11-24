@@ -286,10 +286,9 @@ impl Session {
                 failed = true;
                 break;
             }
-            if d.conn.process_new_packets().is_err() {
-                failed = true;
-                break;
-            }
+            // what rustls decrypted before an error still came from the
+            // guest: read out either way
+            let bad = d.conn.process_new_packets().is_err();
             let mut tmp = [0u8; 4096];
             loop {
                 match d.conn.reader().read(&mut tmp) {
@@ -301,6 +300,10 @@ impl Session {
                     Ok(n) => plain.extend_from_slice(&tmp[..n]),
                     Err(_) => break,
                 }
+            }
+            if bad {
+                failed = true;
+                break;
             }
             if rd.is_empty() {
                 break;
@@ -609,6 +612,74 @@ pub(crate) mod tests {
         }
         lines.extend(s.done(t0));
         (got, lines)
+    }
+
+    /// a client and a session with the run's CA, the handshake done
+    fn shaken() -> (rustls::ClientConnection, Session) {
+        let ca = ca::tests::ca();
+        let mut r = rustls::RootCertStore::empty();
+        r.add(ca.cert().clone()).unwrap();
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(r)
+        .with_no_client_auth();
+        let mut c =
+            rustls::ClientConnection::new(Arc::new(cfg), "h.example".try_into().unwrap()).unwrap();
+        let t0 = Instant::now();
+        let (mut s, _) = Session::with_ca(1, Ipv4Addr::new(203, 0, 113, 9), 443, t0, Some(ca));
+        while c.is_handshaking() {
+            let mut up = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut up).unwrap();
+            }
+            let st = s.input(&up, t0);
+            let mut rd = &st.out[..];
+            while !rd.is_empty() && c.read_tls(&mut rd).is_ok_and(|n| n > 0) {}
+            c.process_new_packets().unwrap();
+        }
+        (c, s)
+    }
+
+    #[test]
+    fn what_tls_decrypted_before_an_error_is_logged() {
+        // a whole request, then a record that won't decrypt, in one read
+        // and in two: the request is in the log both ways
+        let junk = [0x17, 3, 3, 0, 5, 1, 2, 3, 4, 5];
+        for (req, cut) in [
+            (
+                &b"GET /whole HTTP/1.1\r\nHost: h.example\r\n\r\n"[..],
+                false,
+            ),
+            (&b"GET /half HTTP/1.1\r\nHost: h.ex"[..], true),
+        ] {
+            for apart in [false, true] {
+                let (mut c, mut s) = shaken();
+                c.writer().write_all(req).unwrap();
+                let mut up = Vec::new();
+                while c.wants_write() {
+                    c.write_tls(&mut up).unwrap();
+                }
+                let t0 = Instant::now();
+                let mut lines = Vec::new();
+                if apart {
+                    lines.extend(s.input(&up, t0).lines);
+                    lines.extend(s.input(&junk, t0).lines);
+                } else {
+                    up.extend(junk);
+                    lines.extend(s.input(&up, t0).lines);
+                }
+                assert!(s.closed());
+                let r = lines.iter().find_map(|l| match l {
+                    Line::Http { req, .. } => Some(req.clone()),
+                    _ => None,
+                });
+                let r = r.unwrap_or_else(|| panic!("{apart} {lines:?}"));
+                assert_eq!(r.cut, cut, "{apart}");
+            }
+        }
     }
 
     #[test]
