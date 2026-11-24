@@ -126,6 +126,8 @@ VERSION=$("$B" --version | head -n 1)
 cat > "$T/fake-burner" <<EOF
 #!/bin/sh
 if [ "\$1" = --version ]; then echo "$VERSION"; exit 0; fi
+# a 0.4 far end names its remote protocol; this one does when a check asks
+if [ "\$1" = version ]; then [ -f "$T/fake-v2" ] && echo '{"result":{"remote_proto":2}}'; exit 0; fi
 T=$T
 EOF
 cat >> "$T/fake-burner" <<'EOF'
@@ -134,7 +136,7 @@ all=" $* "
 n=; scen=
 while [ $# -gt 0 ]; do
     case $1 in
-        --remote) n=${2#1:}; shift 2 ;;
+        --remote) n=${2#?:}; shift 2 ;;
         --) shift; scen=${1:-}; break ;;
         *) shift ;;
     esac
@@ -605,11 +607,12 @@ PY
 cat > "$T/fake2-burner" <<EOF
 #!/bin/sh
 if [ "\$1" = --version ]; then echo "$VERSION"; exit 0; fi
+if [ "\$1" = version ]; then [ -f "$T/fake-v2" ] && echo '{"result":{"remote_proto":2}}'; exit 0; fi
 T=$T
 EOF
 cat >> "$T/fake2-burner" <<'EOF'
 n=
-while [ $# -gt 0 ]; do case $1 in --remote) n=${2#1:}; shift 2 ;; --) break ;; *) shift ;; esac; done
+while [ $# -gt 0 ]; do case $1 in --remote) n=${2#?:}; shift 2 ;; --) break ;; *) shift ;; esac; done
 printf 'burner: net web: 2 connections out, 1 blocked, 0 dns lookups (burner log burner-feedfacecafe for all of it)\n' >&2
 printf 'burner-%s status %s\n' "$n" "$(cat "$T/fake2.json")" >&2
 exit 0

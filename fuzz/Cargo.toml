@@ -36,3 +36,17 @@ path = "fuzz_targets/guest_text.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "console_frames"
+path = "fuzz_targets/console_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "guest_report"
+path = "fuzz_targets/guest_report.rs"
+test = false
+doc = false
+bench = false

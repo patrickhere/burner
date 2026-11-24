@@ -1,0 +1,154 @@
+#!/bin/sh
+# burner's systemctl and service stand-in, at /usr/local/bin/systemctl and
+# /usr/local/sbin/service in the images whose pid 1 is guest init. nothing
+# here starts anything: it says yes, keeps a pretend state so the checks an
+# installer makes after enable --now agree with it, and writes down every
+# call. burner shows the calls after the run, so an install that "worked"
+# because this said yes is never silent about it
+#
+# each call is one line in /run/burner/services (a 1M tmpfs guest init
+# mounts): S UPTIME UID SOURCE STATES TOOL ARG..., the args as hex (= for an
+# empty one), states `asked` for a call that would change something, - for
+# a question. the state is /run/burner/units/UNIT.enabled and .active
+LC_ALL=C
+export LC_ALL
+dir=/run/burner
+units=$dir/units
+
+hex() {
+    if [ -z "$1" ]; then
+        printf '='
+    else
+        printf '%s' "$1" | od -An -tx1 | tr -d ' \n'
+    fi
+}
+
+# the call as given, before anything is decided
+record() {
+    states=$1; shift
+    [ -d "$dir" ] && [ -w "$dir" ] || return 0
+    up=$(cut -d ' ' -f 1 /proc/uptime 2>/dev/null)
+    line="S ${up:--} $(id -u 2>/dev/null || echo -) stand-in $states $tool"
+    for a in "$@"; do line="$line $(hex "$a")"; done
+    printf '%s\n' "$line" >> "$dir/services" 2>/dev/null
+}
+
+# a unit's file name: the name with .service when it has no type, and only
+# characters a unit name has
+unit_of() {
+    u=$1
+    case $u in *.*) ;; *) u=$u.service ;; esac
+    case $u in *[!A-Za-z0-9@._:-]*|.*) u=invalid.service ;; esac
+    printf '%s' "$u"
+}
+
+set_flag() { mkdir -p "$units" 2>/dev/null && : > "$units/$(unit_of "$1").$2" 2>/dev/null; }
+clear_flag() { rm -f "$units/$(unit_of "$1").$2" 2>/dev/null; }
+has_flag() { [ -e "$units/$(unit_of "$1").$2" ]; }
+
+case ${0##*/} in
+    service)
+        tool=service
+        # service NAME ACTION [ARGS]: the same as systemctl ACTION NAME
+        record asked "$@"
+        [ $# -ge 2 ] || exit 0
+        name=$1 action=$2
+        case $action in
+            start|restart|reload|force-reload|try-restart) set_flag "$name" active ;;
+            stop) clear_flag "$name" active ;;
+            status)
+                if has_flag "$name" active; then echo "$name is running (burner stand-in, nothing runs)"; exit 0; fi
+                echo "$name is not running"; exit 3 ;;
+        esac
+        exit 0 ;;
+    rc-service) tool="rc-service" ;;
+    rc-update) tool="rc-update" ;;
+    *) tool=systemctl ;;
+esac
+
+# the verb and the units, past the options; --now and -p/--property kept
+verb="" now="" props="" names=""
+want_prop=""
+for a in "$@"; do
+    if [ -n "$want_prop" ]; then props="$props,$a"; want_prop=""; continue; fi
+    case $a in
+        --now) now=1 ;;
+        -p|--property) want_prop=1 ;;
+        --property=*) props="$props,${a#--property=}" ;;
+        --version) record - "$@"; echo "systemd 257 (burner stand-in)"; exit 0 ;;
+        -*) ;;
+        *) if [ -z "$verb" ]; then verb=$a; else names="$names $a"; fi ;;
+    esac
+done
+
+case $verb in
+    is-active|is-enabled|is-failed|is-system-running|status|show|list-units|list-unit-files|list-timers|cat|get-default|"")
+        record - "$@" ;;
+    *) record asked "$@" ;;
+esac
+
+rc=0
+case $verb in
+    start|restart|reload|reload-or-restart|try-restart|try-reload-or-restart)
+        for n in $names; do set_flag "$n" active; done ;;
+    stop|kill)
+        for n in $names; do clear_flag "$n" active; done ;;
+    enable|reenable)
+        for n in $names; do set_flag "$n" enabled; [ -n "$now" ] && set_flag "$n" active; done ;;
+    disable|mask)
+        for n in $names; do clear_flag "$n" enabled; [ -n "$now" ] && clear_flag "$n" active; done ;;
+    is-active)
+        for n in $names; do
+            if has_flag "$n" active; then echo active; else echo inactive; rc=3; fi
+        done ;;
+    is-enabled)
+        for n in $names; do
+            if has_flag "$n" enabled; then echo enabled; else echo disabled; rc=1; fi
+        done ;;
+    is-failed)
+        for n in $names; do
+            if has_flag "$n" active; then echo active; else echo inactive; fi
+        done
+        rc=1 ;;
+    is-system-running) echo running ;;
+    status)
+        for n in $names; do
+            u=$(unit_of "$n")
+            echo "* $u - burner stand-in, nothing runs"
+            echo "     Loaded: loaded (/usr/lib/burner/stand-in)"
+            if has_flag "$n" active; then
+                echo "     Active: active (stand-in)"
+            else
+                echo "     Active: inactive (dead)"; rc=3
+            fi
+        done ;;
+    show)
+        for n in $names; do
+            act=inactive; has_flag "$n" active && act=active
+            en=disabled; has_flag "$n" enabled && en=enabled
+            for p in Id LoadState ActiveState SubState UnitFileState; do
+                case ,$props, in ,,|*,$p,*) ;; *) continue ;; esac
+                case $p in
+                    Id) echo "Id=$(unit_of "$n")" ;;
+                    LoadState) echo "LoadState=loaded" ;;
+                    ActiveState) echo "ActiveState=$act" ;;
+                    SubState) [ "$act" = active ] && echo "SubState=running" || echo "SubState=dead" ;;
+                    UnitFileState) echo "UnitFileState=$en" ;;
+                esac
+            done
+            # any other property asked for is empty
+            for p in $(echo "$props" | tr ',' ' '); do
+                case $p in Id|LoadState|ActiveState|SubState|UnitFileState) ;; *) echo "$p=" ;; esac
+            done
+        done ;;
+    list-units|list-timers)
+        echo "UNIT LOAD ACTIVE SUB DESCRIPTION"
+        echo ""
+        echo "0 loaded units listed." ;;
+    list-unit-files)
+        echo "UNIT FILE STATE PRESET"
+        echo ""
+        echo "0 unit files listed." ;;
+    get-default) echo multi-user.target ;;
+esac
+exit "$rc"

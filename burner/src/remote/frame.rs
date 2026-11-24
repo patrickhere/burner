@@ -35,6 +35,10 @@ pub enum Record {
     /// how it ended: the json document a --json-fd would get, as it came
     /// (an object, checked)
     Status(String),
+    /// wrap.sh: the remote protocol the far end gets, from its version
+    Remote(u32),
+    /// wrap.sh: the far end is older than what the run needs, its version
+    TooOld(String),
 }
 
 pub struct Frames {
@@ -210,6 +214,12 @@ impl Frames {
                 }
             }
             "nobin" => Record::NoBin(printable(rest, 1024)),
+            "remote" => match rest {
+                "1" => Record::Remote(1),
+                "2" => Record::Remote(2),
+                _ => return Err(bad("remote")),
+            },
+            "tooold" => Record::TooOld(printable(rest, 200)),
             "nosudo" if rest.is_empty() => Record::NoSudo,
             "sudo" => match rest.split_once(' ') {
                 Some((cmd, ok @ ("yes" | "no")))

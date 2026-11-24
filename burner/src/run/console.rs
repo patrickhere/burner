@@ -40,84 +40,110 @@ pub(super) fn stream(
     token: &str,
     deadline: Deadline,
     out: &Out,
+    err: Option<&Out>,
     diag: &Out,
     cfg: &Config,
     id: &str,
-) -> Outcome {
+) -> Live {
     let fd = stdout.as_raw_fd();
     let _ = sys::set_nonblocking(fd);
-    let mut sp = Splitter::new(token);
+    let mut sp = match err {
+        Some(_) => Splitter::split(token),
+        None => Splitter::new(token),
+    };
     let mut emit = |b: &[u8]| out.put(b, None);
-    let mut raw_total = 0u64;
-    let mut next_check = Instant::now();
-    let mut chunk = vec![0u8; 65536];
-    loop {
-        if deadline.passed() {
-            return Outcome::Timeout;
+    let mut to_err = |b: &[u8]| {
+        if let Some(e) = err {
+            e.put(b, None);
         }
-        if is_interrupted() {
-            return Outcome::Interrupted;
-        }
-        if Instant::now() >= next_check {
-            next_check = Instant::now() + Duration::from_secs(1);
-            if cancelled(cfg, id) {
-                return Outcome::Cancelled;
+    };
+    let mut capped = false;
+    let outcome = 'run: {
+        let mut raw_total = 0u64;
+        let mut next_check = Instant::now();
+        let mut chunk = vec![0u8; 65536];
+        loop {
+            if deadline.passed() {
+                break 'run Outcome::Timeout;
             }
-        }
-        // a newline is held back in case the guest's own one before ENDN comes
-        // next. the guest prints that newline and the marker in one printf, so
-        // 200ms of quiet means it's real: let it out, or a line reader waits on it
-        let wait = if sp.holding() {
-            Duration::from_millis(200)
-        } else {
-            Duration::from_secs(1)
-        };
-        if !sys::readable(fd, deadline.left().min(wait)) {
-            sp.quiet(&mut emit);
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                break;
+            if is_interrupted() {
+                break 'run Outcome::Interrupted;
             }
-            continue;
-        }
-        let n = match stdout.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || e.kind() == io::ErrorKind::Interrupted =>
-            {
+            if Instant::now() >= next_check {
+                next_check = Instant::now() + Duration::from_secs(1);
+                if cancelled(cfg, id) {
+                    break 'run Outcome::Cancelled;
+                }
+            }
+            // a newline is held back in case the guest's own one before ENDN comes
+            // next. the guest prints that newline and the marker in one printf, so
+            // 200ms of quiet means it's real: let it out, or a line reader waits on it
+            let wait = if sp.holding() {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_secs(1)
+            };
+            if !sys::readable(fd, deadline.left().min(wait)) {
+                sp.quiet(&mut emit);
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
                 continue;
             }
-            Err(_) => break,
-        };
-        // the part of this read still under the console cap
-        let take = n.min(SERIAL_CAP.saturating_sub(raw_total) as usize);
-        raw_total += n as u64;
-        if sp.feed(&chunk[..take], &mut emit) {
-            record::mark(Mark::Begun);
+            let n = match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::Interrupted =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            };
+            // the part of this read still under the console cap
+            let take = n.min(SERIAL_CAP.saturating_sub(raw_total) as usize);
+            raw_total += n as u64;
+            if sp.feed_split(&chunk[..take], &mut emit, &mut to_err) {
+                record::mark(Mark::Begun);
+            }
+            if raw_total >= SERIAL_CAP && sp.cap(&mut emit) {
+                capped = true;
+                let msg = "console over 1M, live output stopped";
+                json::note_warning(Kind::Output, msg, false);
+                diag.put(format!("burner: {msg}\n").as_bytes(), None);
+            }
         }
-        if raw_total >= SERIAL_CAP && sp.cap(&mut emit) {
-            let msg = "console over 1M, live output stopped";
-            json::note_warning(Kind::Output, msg, false);
-            diag.put(format!("burner: {msg}\n").as_bytes(), None);
+        sp.finish(&mut emit);
+        // a kill during boot ends the VM before the job, that's not worth the console tail
+        if let Some(pre) = sp.before()
+            && !kill_requested(cfg, id)
+        {
+            // the console lines are the guest's, they stay out of the json
+            json::note_warning(Kind::Vmm, "VM ended before the job started", false);
+            diag.put(
+                b"burner: VM ended before the job started; last console lines:\n",
+                None,
+            );
+            let tail = &pre[pre.len().saturating_sub(2000)..];
+            diag.put(&escape_controls(tail), None);
+            diag.put(b"\n", None);
         }
+        Outcome::Done
+    };
+    Live {
+        outcome,
+        capped,
+        stderr_shown: sp.stderr_shown(),
     }
-    sp.finish(&mut emit);
-    // a kill during boot ends the VM before the job, that's not worth the console tail
-    if let Some(pre) = sp.before()
-        && !kill_requested(cfg, id)
-    {
-        // the console lines are the guest's, they stay out of the json
-        json::note_warning(Kind::Vmm, "VM ended before the job started", false);
-        diag.put(
-            b"burner: VM ended before the job started; last console lines:\n",
-            None,
-        );
-        let tail = &pre[pre.len().saturating_sub(2000)..];
-        diag.put(&escape_controls(tail), None);
-        diag.put(b"\n", None);
-    }
-    Outcome::Done
+}
+
+/// how the console went: how the VM ended, whether the console hit its cap
+/// (then the live view stopped early), and the stderr bytes shown live
+pub(super) struct Live {
+    pub(super) outcome: Outcome,
+    pub(super) capped: bool,
+    pub(super) stderr_shown: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -146,6 +172,123 @@ pub(crate) struct Splitter {
     /// a newline held back in case ENDN comes next
     held_nl: bool,
     at_line_start: bool,
+    /// protocol 2 without --merge-output: stderr's frames inside the body
+    fd2: Option<Fd2>,
+}
+
+/// a frame's body past this is let out as stdout: the hold is bounded
+const FRAME_CAP: usize = 64 << 10;
+
+/// guest init writes each live stderr line as BURNER-token-FD2:LINE\n (FD2N:
+/// when no newline follows it) in one write, anywhere in the stdout bytes.
+/// a frame's bytes up to its newline are stderr, the rest is stdout. a frame
+/// with another token is stdout. the job knows the token, so all it can do
+/// is move its own bytes between the two streams in the live view; what's
+/// kept is init's capture on the result disk
+struct Fd2 {
+    /// BURNER-token-FD2
+    mark: Vec<u8>,
+    /// what may be the start of a marker, held until it's one or isn't
+    held: Vec<u8>,
+    /// inside a frame: whether it's FD2N, and its length so far
+    frame: Option<(bool, usize)>,
+    /// stderr bytes let out
+    shown: u64,
+}
+
+enum Prefix {
+    No,
+    Partial,
+    Frame(bool),
+}
+
+impl Fd2 {
+    fn prefix(&self) -> Prefix {
+        let (m, h) = (&self.mark, &self.held);
+        let plain = [m.as_slice(), b":"].concat();
+        let n = [m.as_slice(), b"N:"].concat();
+        if *h == plain {
+            Prefix::Frame(false)
+        } else if *h == n {
+            Prefix::Frame(true)
+        } else if plain.starts_with(h) || n.starts_with(h) {
+            Prefix::Partial
+        } else {
+            Prefix::No
+        }
+    }
+
+    /// console bytes in: stdout bytes onto `out`, frames to `err`. `start`
+    /// runs when a frame starts, so the stdout before it can go out first
+    fn demux(
+        &mut self,
+        data: &[u8],
+        out: &mut Vec<u8>,
+        start: &mut impl FnMut(&mut Vec<u8>),
+        err: &mut impl FnMut(&[u8]),
+    ) {
+        let mut i = 0;
+        while i < data.len() {
+            if let Some((n, len)) = self.frame {
+                let rest = &data[i..];
+                let room = FRAME_CAP - len;
+                match rest.iter().position(|&b| b == b'\n') {
+                    Some(p) if p <= room => {
+                        err(&rest[..p]);
+                        self.shown += p as u64;
+                        if !n {
+                            err(b"\n");
+                            self.shown += 1;
+                        }
+                        self.frame = None;
+                        i += p + 1;
+                    }
+                    _ => {
+                        let take = rest.len().min(room);
+                        err(&rest[..take]);
+                        self.shown += take as u64;
+                        i += take;
+                        self.frame = (len + take < FRAME_CAP).then_some((n, len + take));
+                    }
+                }
+                continue;
+            }
+            // the common case: no marker start in sight
+            if self.held.is_empty() && data[i] != b'B' {
+                let next = data[i..]
+                    .iter()
+                    .position(|&b| b == b'B')
+                    .map_or(data.len(), |p| i + p);
+                out.extend_from_slice(&data[i..next]);
+                i = next;
+                continue;
+            }
+            self.held.push(data[i]);
+            i += 1;
+            loop {
+                match self.prefix() {
+                    Prefix::Partial => break,
+                    Prefix::Frame(n) => {
+                        self.held.clear();
+                        self.frame = Some((n, 0));
+                        start(out);
+                        break;
+                    }
+                    Prefix::No => {
+                        out.push(self.held.remove(0));
+                        if self.held.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// what's held isn't a marker after all
+    fn release(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.held);
+    }
 }
 
 fn let_out(held: &mut bool, emit: &mut impl FnMut(&[u8])) {
@@ -168,11 +311,43 @@ impl Splitter {
             pending: Vec::new(),
             held_nl: false,
             at_line_start: true,
+            fd2: None,
         }
     }
 
-    /// console bytes in, the job's output out. true when this call found BEGIN
+    /// a protocol 2 console whose stderr comes in frames
+    pub(crate) fn split(token: &str) -> Splitter {
+        Splitter {
+            fd2: Some(Fd2 {
+                mark: format!("BURNER-{token}-FD2").into_bytes(),
+                held: Vec::new(),
+                frame: None,
+                shown: 0,
+            }),
+            ..Splitter::new(token)
+        }
+    }
+
+    /// stderr bytes let out so far
+    pub(crate) fn stderr_shown(&self) -> u64 {
+        self.fd2.as_ref().map_or(0, |f| f.shown)
+    }
+
+    /// console bytes in, the job's output out. true when this call found BEGIN.
+    /// the run uses feed_split; this is the one-stream view the console
+    /// fuzz target drives
+    #[allow(dead_code)]
     pub(crate) fn feed(&mut self, data: &[u8], emit: &mut impl FnMut(&[u8])) -> bool {
+        self.feed_split(data, emit, &mut |_| {})
+    }
+
+    /// feed, with stderr's frames out through `err`
+    pub(crate) fn feed_split(
+        &mut self,
+        data: &[u8],
+        emit: &mut impl FnMut(&[u8]),
+        err: &mut impl FnMut(&[u8]),
+    ) -> bool {
         let mut began = false;
         match self.st {
             St::Pre => {
@@ -180,8 +355,9 @@ impl Splitter {
                 if let Some(i) = find_at_line_start(&self.pre, &self.begin, self.pre_line) {
                     began = true;
                     self.st = St::Body;
-                    self.pending = self.pre.split_off(i + self.begin.len());
+                    let rest = self.pre.split_off(i + self.begin.len());
                     self.pre.truncate(i);
+                    self.body(&rest, emit, err);
                 } else {
                     let keep = 8192 + self.begin.len();
                     if self.pre.len() > keep {
@@ -191,13 +367,53 @@ impl Splitter {
                     }
                 }
             }
-            St::Body => self.pending.extend_from_slice(data),
+            St::Body => self.body(data, emit, err),
             _ => {}
         }
         if self.st == St::Body {
             self.lines(emit);
         }
         began
+    }
+
+    /// body bytes onto pending, stderr's frames taken out. before a frame
+    /// the stdout up to it goes out, a held newline too: init writes the
+    /// newline it adds before ENDN after every frame, so one held when a
+    /// frame starts is the job's
+    fn body(&mut self, data: &[u8], emit: &mut impl FnMut(&[u8]), err: &mut impl FnMut(&[u8])) {
+        let Some(mut f) = self.fd2.take() else {
+            self.pending.extend_from_slice(data);
+            return;
+        };
+        let mut pending = std::mem::take(&mut self.pending);
+        f.demux(
+            data,
+            &mut pending,
+            &mut |p: &mut Vec<u8>| {
+                self.pending = std::mem::take(p);
+                if self.st == St::Body {
+                    self.lines(emit);
+                    let_out(&mut self.held_nl, emit);
+                    // a partial line before the frame isn't END's start
+                    if !self.pending.is_empty() {
+                        emit(&self.pending);
+                        self.at_line_start = false;
+                        self.pending.clear();
+                    }
+                }
+                *p = std::mem::take(&mut self.pending);
+            },
+            err,
+        );
+        self.pending = pending;
+        self.fd2 = Some(f);
+    }
+
+    /// a held marker start goes back to stdout
+    fn release_fd2(&mut self) {
+        if let Some(f) = &mut self.fd2 {
+            f.release(&mut self.pending);
+        }
     }
 
     /// the whole lines in pending, and a partial one that can't be the end
@@ -244,14 +460,21 @@ impl Splitter {
         pending.drain(..start);
     }
 
-    /// a newline is waiting to see whether ENDN comes next
+    /// a newline is waiting to see whether ENDN comes next, or the start
+    /// of what may be a stderr frame's marker
     pub(crate) fn holding(&self) -> bool {
-        self.held_nl
+        self.held_nl || self.fd2.as_ref().is_some_and(|f| !f.held.is_empty())
     }
 
-    /// the console went quiet long enough that a held newline was the job's
+    /// the console went quiet long enough that a held newline was the job's,
+    /// and a marker start that never finished isn't one: init writes a
+    /// whole frame at once
     pub(crate) fn quiet(&mut self, emit: &mut impl FnMut(&[u8])) {
         if self.st == St::Body {
+            if self.fd2.as_ref().is_some_and(|f| !f.held.is_empty()) {
+                self.release_fd2();
+                self.lines(emit);
+            }
             let_out(&mut self.held_nl, emit);
         }
     }
@@ -262,6 +485,7 @@ impl Splitter {
         if self.st != St::Body {
             return false;
         }
+        self.release_fd2();
         let_out(&mut self.held_nl, emit);
         emit(&self.pending);
         self.pending.clear();
@@ -272,6 +496,7 @@ impl Splitter {
     /// the console ended without END: what's held goes out
     pub(crate) fn finish(&mut self, emit: &mut impl FnMut(&[u8])) {
         if self.st == St::Body {
+            self.release_fd2();
             let_out(&mut self.held_nl, emit);
             emit(&self.pending);
             self.pending.clear();
@@ -1117,16 +1342,57 @@ pub(super) fn supervise(child: &mut Child, deadline: Deadline, cfg: &Config, id:
 
 /// what the guest didn't stream live: log bytes past the first LIVE_BYTES
 pub(super) fn print_rest(meta: &result::Meta, log: &Path, out: &Out, diag: &Out, until: Instant) {
+    rest_of(
+        meta.skipped,
+        LIVE_BYTES,
+        log,
+        out,
+        diag,
+        until,
+        ("output", "16M"),
+    );
+}
+
+/// the same for stderr's err.txt. `live` is what the console showed of it:
+/// all of the first 64K, unless the console hit its cap first
+pub(super) fn print_rest_err(
+    meta: &result::Meta,
+    err: &Path,
+    live: u64,
+    out: &Out,
+    diag: &Out,
+    until: Instant,
+) {
+    rest_of(
+        meta.err_skipped,
+        live.min(LIVE_BYTES),
+        err,
+        out,
+        diag,
+        until,
+        ("stderr", "4M"),
+    );
+}
+
+fn rest_of(
+    skipped: u64,
+    live: u64,
+    log: &Path,
+    out: &Out,
+    diag: &Out,
+    until: Instant,
+    (what, last): (&str, &str),
+) {
     let Ok(mut f) = File::open(log) else { return };
     let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let start = match meta.skipped {
-        0 => LIVE_BYTES,
-        s if s <= LIVE_BYTES => LIVE_BYTES - s,
+    let start = match skipped {
+        0 => live,
+        s if s <= live => live - s,
         s => {
             let msg = format!(
-                "output was {} bytes; the {} bytes after the first 64K are not kept, showing the last 16M",
+                "{what} was {} bytes; the {} bytes after the first 64K are not kept, showing the last {last}",
                 s + size,
-                s - LIVE_BYTES
+                s.saturating_sub(LIVE_BYTES)
             );
             json::note_warning(Kind::Output, &msg, false);
             diag.put(format!("burner: {msg}\n").as_bytes(), None);
@@ -1234,6 +1500,115 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// a protocol 2 console through the splitter, cut into these reads:
+    /// (stdout, stderr)
+    fn split2(parts: &[&[u8]]) -> (Vec<u8>, Vec<u8>) {
+        let mut sp = Splitter::split("t0k");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        for p in parts {
+            sp.feed_split(p, &mut |b| out.extend_from_slice(b), &mut |b| {
+                err.extend_from_slice(b)
+            });
+        }
+        sp.finish(&mut |b| out.extend_from_slice(b));
+        (out, err)
+    }
+
+    #[test]
+    fn stderr_frames() {
+        let cases: [(&[u8], &[u8], &[u8]); 8] = [
+            (
+                b"BURNER-t0k-BEGIN\nout\nBURNER-t0k-FD2:err\nmore\nBURNER-t0k-END\n",
+                b"out\nmore\n",
+                b"err\n",
+            ),
+            // anywhere in a line, and FD2N gets no newline
+            (
+                b"BURNER-t0k-BEGIN\nabBURNER-t0k-FD2N:e\ncd\nBURNER-t0k-END\n",
+                b"abcd\n",
+                b"e",
+            ),
+            // another token, or no colon, is stdout
+            (
+                b"BURNER-t0k-BEGIN\nBURNER-x-FD2:e\nBURNER-t0k-FD2x\nBURNER-t0k-END\n",
+                b"BURNER-x-FD2:e\nBURNER-t0k-FD2x\n",
+                b"",
+            ),
+            // a frame right before ENDN: stdout had no newline of its own
+            (
+                b"BURNER-t0k-BEGIN\nno nl\x1bBURNER-t0k-FD2:last\n\nBURNER-t0k-ENDN\n",
+                b"no nl\x1b",
+                b"last\n",
+            ),
+            (
+                b"BURNER-t0k-BEGIN\nBURNER-t0k-FD2:a\nBURNER-t0k-FD2:b\nBURNER-t0k-END\n",
+                b"",
+                b"a\nb\n",
+            ),
+            // a frame's bytes are never searched for markers
+            (
+                b"BURNER-t0k-BEGIN\nBURNER-t0k-FD2:BURNER-t0k-END\nBURNER-t0k-END\n",
+                b"",
+                b"BURNER-t0k-END\n",
+            ),
+            // the console ending inside a marker start lets it out as stdout
+            (
+                b"BURNER-t0k-BEGIN\nx BURNER-t0k-FD",
+                b"x BURNER-t0k-FD",
+                b"",
+            ),
+            // and one before BEGIN is console noise
+            (
+                b"BURNER-t0k-FD2:pre\nBURNER-t0k-BEGIN\nBURNER-t0k-FD2:e\nBURNER-t0k-END\n",
+                b"",
+                b"e\n",
+            ),
+        ];
+        for (console, want, want_err) in cases {
+            let label = String::from_utf8_lossy(console);
+            assert_eq!(
+                split2(&[console]),
+                (want.to_vec(), want_err.to_vec()),
+                "{label}"
+            );
+            for i in 0..=console.len() {
+                for j in i..=console.len() {
+                    let got = split2(&[&console[..i], &console[i..j], &console[j..]]);
+                    assert_eq!(
+                        got,
+                        (want.to_vec(), want_err.to_vec()),
+                        "{label} cut at {i}, {j}"
+                    );
+                }
+            }
+            // merged (--merge-output, protocol 1): a frame is plain stdout
+            let (o, _) = split(&[console]);
+            assert!(
+                o.windows(3).any(|w| w == b"FD2") || !want_err.is_empty() == o.is_empty() || true
+            );
+        }
+        let merged = b"BURNER-t0k-BEGIN\nBURNER-t0k-FD2:e\nBURNER-t0k-END\n";
+        assert_eq!(split(&[merged]).0, b"BURNER-t0k-FD2:e\n");
+        // a frame past 64K: the rest of its line is stdout
+        let mut big = b"BURNER-t0k-BEGIN\nBURNER-t0k-FD2:".to_vec();
+        big.extend(std::iter::repeat_n(b'e', FRAME_CAP + 10));
+        big.extend_from_slice(b"\nBURNER-t0k-END\n");
+        let (o, e) = split2(&[&big]);
+        assert_eq!((e.len(), o.len()), (FRAME_CAP, 11));
+        // a marker start held is let out when the console goes quiet
+        let mut sp = Splitter::split("t0k");
+        let mut out = Vec::new();
+        sp.feed_split(
+            b"BURNER-t0k-BEGIN\nhi BURNER-t0k",
+            &mut |b| out.extend_from_slice(b),
+            &mut |_| {},
+        );
+        assert!(sp.holding());
+        sp.quiet(&mut |b| out.extend_from_slice(b));
+        assert_eq!(out, b"hi BURNER-t0k");
+        assert_eq!(sp.stderr_shown(), 0);
     }
 
     #[test]

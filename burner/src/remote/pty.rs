@@ -157,7 +157,10 @@ pub fn shell(host: &Host, a: &RunArgs, config: &[String]) -> ExitCode {
             skipped.join(", ")
         );
     }
-    let args = client::with_config(a.remote_argv(&c.nonce, false), config);
+    let args = client::wrap_words(
+        a,
+        client::with_config(a.remote_argv(&c.nonce, false), config),
+    );
     let (mut child, master) = match start(&c, &args) {
         Ok(x) => x,
         Err(f) if f.kind == Kind::Usage => return crate::run::refuse(a, Kind::Usage, f.msg),

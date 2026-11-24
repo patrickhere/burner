@@ -21,6 +21,8 @@ pub const RESULT_SIZE: u64 = 256 << 20;
 /// the most a clean tar can be: what the parser writes, headers included
 pub const CLEAN_SIZE: u64 = RESULT_SIZE + (4 << 20);
 pub const LOG_CAP: u64 = 16 << 20;
+/// protocol 2's err.txt: the 64K head and the newest 4 1M chunks
+pub const ERR_CAP: u64 = (4 << 20) + (64 << 10);
 const MEMBERS: u32 = 20_000;
 const PARSE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const PARSE_ARG: &str = "__parse-result";
@@ -56,6 +58,9 @@ pub struct Meta {
     /// job's reach (protocol 2 without a mount namespace), from result/ctl
     #[serde(default)]
     pub ctl: Option<String>,
+    /// stderr's bytes past err.txt's cap, not kept (protocol 2, split)
+    #[serde(default)]
+    pub err_skipped: u64,
 }
 
 /// reads exactly `left` bytes or fails: a member whose body runs past the end
@@ -95,18 +100,33 @@ pub enum Layout {
     Guest,
     /// what the parser makes of one: out/..., log.txt and rc, nothing else
     Clean,
+    /// a clean tar from a far end that speaks remote protocol 2: err.txt too
+    Clean2,
+}
+
+/// where a parse writes what it read: the stdout log, the stderr log, and
+/// the clean tar (with err.txt in it when `tar_err`)
+pub struct Sinks<'a> {
+    pub log: &'a Path,
+    pub err: &'a Path,
+    pub tar: Option<&'a Path>,
+    pub tar_err: bool,
+    /// the guest's records for the report (run/report.rs), one json line
+    pub report: &'a Path,
 }
 
 /// parent side: parse the already-open result disk in a limited child, write the
-/// log and (optionally) a clean tar
-pub fn parse(raw: File, log: &Path, tar_out: Option<&Path>, state: &Path) -> Meta {
-    unreadable(parse_inner(raw, log, tar_out, state, Layout::Guest))
+/// logs and (optionally) a clean tar
+pub fn parse(raw: File, out: &Sinks, state: &Path) -> Meta {
+    unreadable(parse_inner(raw, out, state, Layout::Guest))
 }
 
 /// burner -H: a result tar from the far end, parsed again here before it
-/// reaches your tar -x, as you, under the same limits. `dir` is private to you
-pub fn recheck(tar: File, log: &Path, tar_out: &Path, dir: &Path) -> Meta {
-    unreadable(parse_inner(tar, log, Some(tar_out), dir, Layout::Clean))
+/// reaches your tar -x, as you, under the same limits. `dir` is private to
+/// you. `v2`: the far end speaks remote protocol 2, and may send err.txt
+pub fn recheck(tar: File, out: &Sinks, dir: &Path, v2: bool) -> Meta {
+    let layout = if v2 { Layout::Clean2 } else { Layout::Clean };
+    unreadable(parse_inner(tar, out, dir, layout))
 }
 
 fn unreadable(r: io::Result<Meta>) -> Meta {
@@ -120,13 +140,8 @@ fn unreadable(r: io::Result<Meta>) -> Meta {
     }
 }
 
-fn parse_inner(
-    raw: File,
-    log: &Path,
-    tar_out: Option<&Path>,
-    state: &Path,
-    layout: Layout,
-) -> io::Result<Meta> {
+fn parse_inner(raw: File, sinks: &Sinks, state: &Path, layout: Layout) -> io::Result<Meta> {
+    let (log, tar_out) = (sinks.log, sinks.tar);
     // as root the parser gets an account of its own. burner -H's client is
     // never root, and runs it as you
     #[cfg(target_os = "linux")]
@@ -139,7 +154,7 @@ fn parse_inner(
         };
     let cap = match layout {
         Layout::Guest => RESULT_SIZE,
-        Layout::Clean => CLEAN_SIZE,
+        Layout::Clean | Layout::Clean2 => CLEAN_SIZE,
     };
     if raw.metadata()?.len() > cap {
         return Err(io::Error::other("result disk larger than expected"));
@@ -156,22 +171,29 @@ fn parse_inner(
             .clone()
     };
     let logf = new().open(log)?;
+    let errf = new().open(sinks.err)?;
+    let repf = new().open(sinks.report)?;
     let tarf = match tar_out {
         Some(p) => new().open(p)?,
         None => OpenOptions::new().write(true).open("/dev/null")?,
     };
-    // staged above 10 so moving them to 3 and 4 in the child can't clobber each other
+    // staged above 10 so moving them to 3, 4 and 5 in the child can't clobber each other
     let log_fd = sys::dup_above(logf.as_raw_fd(), 10)?;
     let tar_fd = sys::dup_above(tarf.as_raw_fd(), 10)?;
-    let (l, t) = (log_fd.as_raw_fd(), tar_fd.as_raw_fd());
+    let err_fd = sys::dup_above(errf.as_raw_fd(), 10)?;
+    let rep_fd = sys::dup_above(repf.as_raw_fd(), 10)?;
+    let (l, t, e) = (log_fd.as_raw_fd(), tar_fd.as_raw_fd(), err_fd.as_raw_fd());
+    let r = rep_fd.as_raw_fd();
     // the running binary itself, not its path: an upgrade while VMs run replaces
     // the file, and the old path would then point at nothing
     let mut cmd = Command::new(sys::self_exe());
     cmd.arg(PARSE_ARG)
-        .arg(match (tar_out.is_some(), layout) {
-            (false, _) => "0",
-            (true, Layout::Guest) => "1",
-            (true, Layout::Clean) => "2",
+        .arg(match (tar_out.is_some(), layout, sinks.tar_err) {
+            (false, Layout::Guest, _) => "0",
+            (true, Layout::Guest, false) => "1",
+            (true, Layout::Guest, true) => "1e",
+            (_, Layout::Clean, _) => "2",
+            (_, Layout::Clean2, _) => "2e",
         })
         .stdin(Stdio::from(raw))
         .stdout(Stdio::piped())
@@ -192,8 +214,10 @@ fn parse_inner(
         cmd.pre_exec(move || {
             sys::dup_to(l, 3)?;
             sys::dup_to(t, 4)?;
+            sys::dup_to(e, 5)?;
+            sys::dup_to(r, 6)?;
             #[cfg(target_os = "macos")]
-            sys::close_strays(&fds, &[3, 4]);
+            sys::close_strays(&fds, &[3, 4, 5, 6]);
             sys::limit_child(MEM_LIMIT)?;
             sys::limit_child(&[
                 (libc::RLIMIT_CPU, 30),
@@ -205,7 +229,7 @@ fn parse_inner(
         });
     }
     let mut child = cmd.spawn()?;
-    drop((logf, tarf, log_fd, tar_fd));
+    drop((logf, tarf, errf, repf, log_fd, tar_fd, err_fd, rep_fd));
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
@@ -259,14 +283,18 @@ pub fn accept_meta(out: &str) -> io::Result<Meta> {
     Ok(meta)
 }
 
-/// child side: fd 0 the raw tar, fd 3 the log, fd 4 the clean tar. refuses to
-/// run as root or with anything else wired to those fds. `mode` is 0 (no
-/// tar out), 1 (a guest's disk) or 2 (a clean tar from burner -H's far end)
+/// child side: fd 0 the raw tar, fd 3 the log, fd 4 the clean tar, fd 5
+/// stderr's log, fd 6 the report's records. refuses to run as root or with anything else wired to those
+/// fds. `mode` is 0 (no tar out), 1 (a guest's disk), 1e (and err.txt in the
+/// tar), 2 (a clean tar from burner -H's far end) or 2e (one that may have
+/// err.txt)
 pub fn child_main(mode: &str) -> ExitCode {
-    let (emit, layout) = match mode {
-        "0" => (false, Layout::Guest),
-        "1" => (true, Layout::Guest),
-        "2" => (true, Layout::Clean),
+    let (emit, layout, tar_err) = match mode {
+        "0" => (false, Layout::Guest, false),
+        "1" => (true, Layout::Guest, false),
+        "1e" => (true, Layout::Guest, true),
+        "2" => (true, Layout::Clean, false),
+        "2e" => (true, Layout::Clean2, true),
         _ => return ExitCode::from(2),
     };
     // SAFETY: geteuid has no preconditions
@@ -285,8 +313,14 @@ pub fn child_main(mode: &str) -> ExitCode {
         (k == libc::S_IFREG || k == libc::S_IFCHR).then_some((k, st.st_size as u64))
     };
     let (src_kind, tar_kind) = (kind(0), kind(4));
-    let src_len = match (src_kind, kind(3), tar_kind) {
-        (Some((libc::S_IFREG, len)), Some((libc::S_IFREG, _)), Some(_)) => len,
+    let src_len = match (src_kind, kind(3), tar_kind, kind(5), kind(6)) {
+        (
+            Some((libc::S_IFREG, len)),
+            Some((libc::S_IFREG, _)),
+            Some(_),
+            Some((libc::S_IFREG, _)),
+            Some((libc::S_IFREG, _)),
+        ) => len,
         _ => {
             eprintln!("burner: {PARSE_ARG} is internal, run by burner run");
             return ExitCode::from(2);
@@ -304,11 +338,13 @@ pub fn child_main(mode: &str) -> ExitCode {
         return ExitCode::from(2);
     }
     // SAFETY: checked above that these are open files we were handed
-    let (src, logf, tarf) = unsafe {
+    let (src, logf, tarf, errf, repf) = unsafe {
         (
             File::from_raw_fd(0),
             File::from_raw_fd(3),
             OwnedFd::from_raw_fd(4),
+            File::from_raw_fd(5),
+            File::from_raw_fd(6),
         )
     };
     let tarf = File::from(tarf);
@@ -321,11 +357,22 @@ pub fn child_main(mode: &str) -> ExitCode {
         })
     });
     let mut src = src;
+    let logs = Logs {
+        log: logf,
+        err: errf,
+        tar_err,
+    };
+    let mut guest = Guest::default();
     if let Err(e) = prescan(&mut src, src_len)
-        .and_then(|()| walk_layout(src, logf, out.as_mut(), &mut meta, layout))
+        .and_then(|()| walk_guest(src, logs, out.as_mut(), &mut meta, layout, &mut guest))
     {
         meta.problem = Some(e.to_string());
         meta.fatal = true;
+    }
+    let report = guest.report();
+    if !report.is_empty() {
+        let mut repf = repf;
+        let _ = serde_json::to_writer(&mut repf, &report);
     }
     if let Some(b) = out
         && b.into_inner().is_err()
@@ -422,34 +469,86 @@ fn octal(f: &[u8]) -> Option<u64> {
     u64::from_str_radix(s, 8).ok()
 }
 
+/// the parse's logs: stdout's, stderr's, and whether err.txt goes in the
+/// clean tar too
+pub struct Logs<L, E> {
+    pub log: L,
+    pub err: E,
+    pub tar_err: bool,
+}
+
 pub fn walk<W: Write>(
     src: impl Read,
     logf: impl Write,
     out: Option<&mut tar::Builder<W>>,
     meta: &mut Meta,
 ) -> io::Result<()> {
-    walk_layout(src, logf, out, meta, Layout::Guest)
+    let logs = Logs {
+        log: logf,
+        err: io::sink(),
+        tar_err: false,
+    };
+    walk_layout(src, logs, out, meta, Layout::Guest)
 }
 
 /// a clean tar's names as the guest's: rc and log.txt are what result/rc
-/// and result/log.txt became, out/... stays. anything else isn't one
-fn from_clean(name: &str, dir: bool) -> Option<String> {
+/// and result/log.txt became, out/... stays, and err.txt from a far end that
+/// speaks remote protocol 2. anything else isn't one
+fn from_clean(name: &str, dir: bool, v2: bool) -> Option<String> {
     match name {
         "rc" | "log.txt" if !dir => Some(format!("result/{name}")),
+        "err.txt" if !dir && v2 => Some("result/err.txt".into()),
         n if n == "out" || n.starts_with("out/") => Some(n.to_string()),
         _ => None,
     }
 }
 
+/// what the walk keeps of guest init's records for the report
+#[derive(Default)]
+struct Guest {
+    services: Option<Vec<u8>>,
+    services_cut: bool,
+    t0: Option<f64>,
+}
+
+impl Guest {
+    fn report(&self) -> crate::run::report::GuestReport {
+        use crate::run::report;
+        match &self.services {
+            Some(s) => report::services(s, self.t0, self.services_cut),
+            None => report::GuestReport {
+                services_cut: self.services_cut,
+                ..Default::default()
+            },
+        }
+    }
+}
+
 pub fn walk_layout<W: Write>(
     src: impl Read,
-    mut logf: impl Write,
-    mut out: Option<&mut tar::Builder<W>>,
+    logs: Logs<impl Write, impl Write>,
+    out: Option<&mut tar::Builder<W>>,
     meta: &mut Meta,
     layout: Layout,
 ) -> io::Result<()> {
+    walk_guest(src, logs, out, meta, layout, &mut Guest::default())
+}
+
+fn walk_guest<W: Write>(
+    src: impl Read,
+    logs: Logs<impl Write, impl Write>,
+    mut out: Option<&mut tar::Builder<W>>,
+    meta: &mut Meta,
+    layout: Layout,
+    guest: &mut Guest,
+) -> io::Result<()> {
+    let Logs {
+        log: mut logf,
+        err: mut errf,
+        tar_err,
+    } = logs;
     let mut ar = tar::Archive::new(BufReader::with_capacity(1 << 16, src));
-    let (mut count, mut total, mut logged) = (0u32, 0u64, 0u64);
+    let (mut count, mut total, mut logged, mut erred) = (0u32, 0u64, 0u64, 0u64);
     let (mut seen, mut files, mut dirs) = (HashSet::new(), HashSet::new(), HashSet::new());
     for e in ar
         .entries()
@@ -468,8 +567,8 @@ pub fn walk_layout<W: Write>(
             meta.problem = Some("result had unsafe entries, dropped".into());
             continue;
         };
-        if layout == Layout::Clean {
-            name = from_clean(&name, kind.is_dir())
+        if layout != Layout::Guest {
+            name = from_clean(&name, kind.is_dir(), layout == Layout::Clean2)
                 .ok_or_else(|| fatal("result has an entry burner doesn't write"))?;
         }
         // twice the same path, or a file where another entry needs a directory,
@@ -518,6 +617,43 @@ pub fn walk_layout<W: Write>(
             "result/ctl" if size <= 16 => meta.ctl = Some(read_small(&mut e)?.trim().to_string()),
             "result/log_skipped" if size <= 20 => {
                 meta.skipped = read_small(&mut e)?.trim().parse().unwrap_or(0)
+            }
+            "result/err_skipped" if size <= 20 => {
+                meta.err_skipped = read_small(&mut e)?.trim().parse().unwrap_or(0)
+            }
+            // the report's records: only a guest's disk has them
+            "result/t0" if size <= 32 && layout == Layout::Guest => {
+                guest.t0 = crate::run::report::t0_of(&read_small(&mut e)?)
+            }
+            "result/services_cut" if layout == Layout::Guest => guest.services_cut = true,
+            "result/services" if layout == Layout::Guest => {
+                let cap = crate::run::report::SERVICES_CAP;
+                let mut buf = Vec::new();
+                Exact {
+                    inner: &mut e,
+                    left: size,
+                }
+                .take(cap)
+                .read_to_end(&mut buf)?;
+                guest.services_cut |= size > cap;
+                guest.services = Some(buf);
+            }
+            "result/err.txt" => {
+                erred = erred
+                    .checked_add(size)
+                    .filter(|l| *l <= ERR_CAP)
+                    .ok_or_else(|| fatal("stderr over the cap"))?;
+                let mut buf = Vec::with_capacity(size as usize);
+                Exact {
+                    inner: &mut e,
+                    left: size,
+                }
+                .read_to_end(&mut buf)?;
+                errf.write_all(&buf)?;
+                if let Some(b) = out.as_deref_mut().filter(|_| tar_err) {
+                    let mut h = header(tar::EntryType::Regular, 0o644, size, mtime);
+                    b.append_data(&mut h, "err.txt", buf.as_slice())?;
+                }
             }
             "result/error" if size <= 1000 => {
                 meta.problem = Some(read_small(&mut e)?.trim().to_string());
@@ -568,6 +704,7 @@ pub fn walk_layout<W: Write>(
             b.append_data(&mut h, "rc", body.as_bytes())?;
         }
     }
+    errf.flush()?;
     logf.flush()
 }
 
@@ -766,7 +903,12 @@ mod tests {
         let mut src = io::Cursor::new(bytes);
         prescan(&mut src, bytes.len() as u64)?;
         let mut b = tar::Builder::new(Vec::new());
-        walk_layout(src, io::sink(), Some(&mut b), &mut meta, Layout::Clean)?;
+        let logs = Logs {
+            log: io::sink(),
+            err: io::sink(),
+            tar_err: false,
+        };
+        walk_layout(src, logs, Some(&mut b), &mut meta, Layout::Clean)?;
         Ok((meta, b.into_inner()?))
     }
 
@@ -839,6 +981,62 @@ mod tests {
         h.set_size(1);
         pax.append_data(&mut h, "out/x", &b"z"[..]).unwrap();
         assert!(walk_clean(&pax.into_inner().unwrap()).is_err());
+    }
+
+    fn walk_logs(
+        bytes: &[u8],
+        layout: Layout,
+        tar_err: bool,
+    ) -> io::Result<(Meta, Vec<u8>, Vec<u8>)> {
+        let mut meta = Meta::default();
+        let mut src = io::Cursor::new(bytes);
+        prescan(&mut src, bytes.len() as u64)?;
+        let (mut err, mut b) = (Vec::new(), tar::Builder::new(Vec::new()));
+        let logs = Logs {
+            log: io::sink(),
+            err: &mut err,
+            tar_err,
+        };
+        walk_layout(src, logs, Some(&mut b), &mut meta, layout)?;
+        Ok((meta, err, b.into_inner()?))
+    }
+
+    #[test]
+    fn stderr_log() {
+        let guest = tar_of(&[
+            ("result/rc", b"0\n"),
+            ("result/log.txt", b"out"),
+            ("result/err.txt", b"err"),
+            ("result/err_skipped", b"7\n"),
+        ]);
+        let (m, err, t) = walk_logs(&guest, Layout::Guest, true).unwrap();
+        assert_eq!((err.as_slice(), m.err_skipped), (&b"err"[..], 7));
+        assert_eq!(names_in(&t), ["rc", "log.txt", "err.txt"]);
+        // not in the tar unless asked (a -H client on remote protocol 1)
+        let (_, err, t) = walk_logs(&guest, Layout::Guest, false).unwrap();
+        assert_eq!(err, b"err");
+        assert_eq!(names_in(&t), ["rc", "log.txt"]);
+        // a clean tar with err.txt is only remote protocol 2's
+        let clean = tar_of(&[("log.txt", b"out"), ("err.txt", b"e"), ("rc", b"0\n")]);
+        assert!(walk_logs(&clean, Layout::Clean, false).is_err());
+        let (m, err, t) = walk_logs(&clean, Layout::Clean2, true).unwrap();
+        assert_eq!((m.rc, err.as_slice()), (Some(0), &b"e"[..]));
+        assert_eq!(names_in(&t), ["log.txt", "err.txt", "rc"]);
+        // one byte over the cap fails the result
+        let big = vec![b'e'; ERR_CAP as usize + 1];
+        let over = tar_of(&[("result/rc", b"0\n"), ("result/err.txt", &big)]);
+        assert!(walk_logs(&over, Layout::Guest, false).is_err());
+        let at = vec![b'e'; ERR_CAP as usize];
+        let fits = tar_of(&[("result/rc", b"0\n"), ("result/err.txt", &at)]);
+        assert!(walk_logs(&fits, Layout::Guest, false).is_ok());
+        let long = tar_of(&[("result/rc", b"0\n"), ("result/err_skipped", &[b'1'; 21])]);
+        assert_eq!(
+            walk_logs(&long, Layout::Guest, false)
+                .unwrap()
+                .0
+                .err_skipped,
+            0
+        );
     }
 
     #[test]
