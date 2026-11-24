@@ -516,6 +516,15 @@ fi
 
 # ---- 0.4: guest protocol 2, --user, the stand-in and --report (31 and up)
 
+# 31 protocol 2: the control state is init's alone. the job's /result is an
+# empty dir of its own, and nothing it writes there changes how the run ended
+out=$(sudo burner run --img "$IMG" -- 'ls -A /result; [ -e /result/rc ] && echo seen; echo 0 > /result/rc; echo 9 > /result/jobrc; exit 3' </dev/null 2>/dev/null); rc=$?
+sudo burner run --img "$IMG" --json-fd 2 -- 'echo input > /result/fail; echo poweroff > /result/ended; exit 4' </dev/null >/dev/null 2>"$T/ctl.err"; rc4=$?
+oc=$(tail -n 1 "$T/ctl.err" | python3 -I -c 'import json, sys; d = json.load(sys.stdin); print(d["result"]["outcome"], len([w for w in d["warnings"] if "control state" in w["message"]]))' 2>/dev/null)
+[ -z "$out" ] && [ "$rc" = 3 ] && [ "$rc4" = 4 ] && [ "$oc" = "exited 0" ] \
+  && ok "protocol 2: the job sees no control state and can't write it by path (rc $rc, $rc4)" \
+  || bad "protocol 2 control state" "out=$out rc=$rc rc4=$rc4 oc=$oc"
+
 # ---- 0.4: debian-systemd and the install gate (50 and up)
 
 if clean_state; then ok "no leftover jails, state files or cgroups"; else bad "leftovers" "$(sudo ls /var/lib/burner/jail/firecracker/ /run/burner/vms/)"; fi

@@ -52,6 +52,10 @@ pub struct Meta {
     /// result/ended
     #[serde(default)]
     pub ended: Option<String>,
+    /// `shared` when guest init couldn't keep its control state out of the
+    /// job's reach (protocol 2 without a mount namespace), from result/ctl
+    #[serde(default)]
+    pub ctl: Option<String>,
 }
 
 /// reads exactly `left` bytes or fails: a member whose body runs past the end
@@ -243,6 +247,7 @@ pub fn accept_meta(out: &str) -> io::Result<Meta> {
     };
     meta.fail = meta.fail.map(word);
     meta.ended = meta.ended.map(word);
+    meta.ctl = meta.ctl.map(word);
     if meta.rc.is_none() && !meta.fatal {
         meta.fatal = true;
         meta.problem
@@ -510,6 +515,7 @@ pub fn walk_layout<W: Write>(
             "result/ended" if size <= 16 => {
                 meta.ended = Some(read_small(&mut e)?.trim().to_string())
             }
+            "result/ctl" if size <= 16 => meta.ctl = Some(read_small(&mut e)?.trim().to_string()),
             "result/log_skipped" if size <= 20 => {
                 meta.skipped = read_small(&mut e)?.trim().parse().unwrap_or(0)
             }
@@ -696,6 +702,19 @@ mod tests {
         );
         let big = walk_bytes(&tar_of(&[("result/ended", &[b'a'; 17])])).unwrap();
         assert_eq!(big.ended, None);
+        let ctl = walk_bytes(&tar_of(&[
+            ("result/rc", b"0\n"),
+            ("result/ctl", b"shared\n"),
+        ]))
+        .unwrap();
+        assert_eq!(ctl.ctl.as_deref(), Some("shared"));
+        let big = walk_bytes(&tar_of(&[("result/ctl", &[b'a'; 17])])).unwrap();
+        assert_eq!(big.ctl, None);
+        let m = accept_meta(
+            r#"{"rc":0,"problem":null,"skipped":0,"fatal":false,"ctl":"sha red\u001b"}"#,
+        )
+        .unwrap();
+        assert_eq!(m.ctl.as_deref(), Some("shared"));
     }
 
     fn with_type(t: tar::EntryType, size: u64) -> Vec<u8> {

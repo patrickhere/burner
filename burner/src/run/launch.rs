@@ -719,6 +719,14 @@ fn run_vm(
             if let Some(w) = r.warning {
                 json::note_warning(Kind::Result, w, false);
             }
+            // protocol 2 keeps the control state out of the job's mount
+            // namespace. an image where it couldn't says so, and the job's
+            // word on how it ended counts for less there
+            if p.proto >= 2 && meta.ctl.as_deref() == Some("shared") {
+                let msg = "this image's guest init couldn't keep its control state out of the job's reach (no mount namespace)";
+                json::note_warning(Kind::Result, msg, false);
+                diag.put(format!("burner: {msg}\n").as_bytes(), None);
+            }
             record::set_outcome(r.outcome, r.rc, r.why.map(|(k, m)| (k, m.to_string())));
             // the guest failed before the command ran. its rc of 125 is for
             // burners that don't read result/fail. from an older guest init
