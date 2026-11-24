@@ -141,6 +141,137 @@ check "  says why" grep -q "wasn't installed by this script" /tmp/get.log
 
 # ---- 0.4: the rollback
 
+# 5 an upgrade that fails after the swap is taken back: 0.4.0 installed,
+# 0.4.1 over it fails, and every path the swap touches is as it was
+B=/var/lib/burner
+manifest() {
+    for p in /usr/local/bin/burner /usr/local/bin/burner-tui $B/SHA256SUMS $B/bin $B/kernel/vmlinux \
+        /usr/local/share/bash-completion/completions/burner /usr/local/share/zsh/site-functions/_burner \
+        /usr/local/share/fish/vendor_completions.d/burner.fish /etc/burner/config.toml \
+        /etc/systemd/system/burner-net.service /etc/systemd/system/burner-reap.service \
+        /etc/systemd/system/burner-reap.timer $R $R.old $R.new; do
+        if [ -L "$p" ]; then echo "l $p $(readlink "$p")"
+        elif [ -f "$p" ]; then echo "f $p $(stat -c '%a %u %g' "$p") $(sha256sum < "$p" | cut -c1-64)"
+        elif [ -e "$p" ]; then echo "x $p"
+        else echo "a $p"; fi
+    done
+    for d in $B/fc $B/kernel /usr/local/share/man/man1; do
+        (cd "$d" 2>/dev/null && find . -name 'burner*' -o -path './v*' -o -name 'vmlinux*' | sort | while read -r f; do
+            if [ -f "$f" ]; then echo "$d/$f $(stat -c %a "$f") $(sha256sum < "$f" | cut -c1-64)"; else echo "$d/$f $(stat -c %F "$f")"; fi
+        done)
+    done
+    ls /tmp/units
+}
+rel() { # version: the release unpacked, as someone runs its install.sh by hand
+    rm -rf "/tmp/rel-$1" && mkdir "/tmp/rel-$1" && tar -xzf "/rel/v$1/burner-v$1-x86_64-linux.tar.gz" -C "/tmp/rel-$1"
+    echo "/tmp/rel-$1/burner-v$1-x86_64-linux/install.sh"
+}
+i041=$(rel 0.4.1)
+gate_free() { flock -n /run/burner/install.lock true; }
+inst() { sh "$@" > /tmp/inst.log 2>&1; }
+back() { grep -q "install: 0.4.1 didn't go in, putting 0.4.0 back" /tmp/inst.log && grep -q 'install: so burner 0.4.0 is back as it was' /tmp/inst.log; }
+
+check "get.sh v0.4.0" get v0.4.0 --allow alice
+manifest > /tmp/m-before
+check "  burner-net and the reaper's timer enabled and running" test -e /tmp/units/burner-net.service.active -a -e /tmp/units/burner-reap.timer.enabled
+
+# 5.1 its burner-net reload fails
+touch /tmp/fail-net-0.4.1
+: > /tmp/fake-systemctl.calls
+fails "0.4.1 whose burner-net fails to start" inst "$i041"
+check "  says it put 0.4.0 back" back
+check "  everything as it was" diff /tmp/m-before <(manifest)
+check "  burner-net reloaded again with 0.4.0" sh -c "grep -n 'reload-or-restart burner-net.service @' /tmp/fake-systemctl.calls | tail -n 1 | grep -q '@0.4.0\$'"
+check "  after 0.4.1's own reload" grep -q 'reload-or-restart burner-net.service @0.4.1' /tmp/fake-systemctl.calls
+check "  install.lock let go" gate_free
+check "  0.4.1's new man page gone" test ! -e /usr/local/share/man/man1/burner-new.1
+
+# 5.8 the same through get.sh: current stays the old release
+fails "get.sh v0.4.1 whose burner-net fails" get v0.4.1
+check "  current still v0.4.0" test "$(readlink $S/current)" = burner-v0.4.0-x86_64-linux
+check "  and the log's tail shows the rollback" grep -q "putting 0.4.0 back" /tmp/get.log
+check "  everything as it was" diff /tmp/m-before <(manifest)
+rm -f /tmp/fail-net-0.4.1
+
+# 5.2 its reap fails, with a firecracker dir this upgrade makes
+mv $B/fc/v1.18.0 /tmp/fc-save
+manifest > /tmp/m-nofc
+touch /tmp/fail-reap-0.4.1
+: > /tmp/fake-burner.vcalls
+fails "0.4.1 whose reap fails" inst "$i041"
+check "  says it put 0.4.0 back" back
+check "  everything as it was, the new firecracker dir gone" diff /tmp/m-nofc <(manifest)
+check "  0.4.0's reap ran last, after 0.4.1's" sh -c "grep -A100 '^0.4.1 reap' /tmp/fake-burner.vcalls | tail -n 1 | grep -qx '0.4.0 reap'"
+rm -f /tmp/fail-reap-0.4.1
+mv /tmp/fc-save $B/fc/v1.18.0
+check "  and the manifest is the first one again" diff /tmp/m-before <(manifest)
+
+# 5.3 a failure halfway through the swap: the units can't be written after
+# the binary went in
+mount --bind /etc/systemd/system /etc/systemd/system && mount -o remount,ro,bind /etc/systemd/system
+fails "0.4.1 with /etc/systemd/system read-only" inst "$i041"
+umount /etc/systemd/system
+check "  failed at the units" grep -q 'burner-net.service.new' /tmp/inst.log
+check "  says it put 0.4.0 back" back
+check "  everything as it was" diff /tmp/m-before <(manifest)
+
+# 5.4 TERM while it sits in a slow reap, to the whole group as ctrl-c would
+touch /tmp/slow-reap-0.4.1
+rm -f /tmp/in-reap
+setsid sh "$i041" > /tmp/inst.log 2>&1 & ipid=$!
+for _ in $(seq 100); do [ -e /tmp/in-reap ] && break; sleep 0.1; done
+kill -TERM -- "-$ipid"
+wait "$ipid"; rc=$?
+rm -f /tmp/slow-reap-0.4.1
+check "TERM in 0.4.1's reap exits 143" test "$rc" = 143
+check "  says it put 0.4.0 back" back
+check "  everything as it was" diff /tmp/m-before <(manifest)
+check "  install.lock let go" gate_free
+
+# 5.9 the sudo rule: one this release rewrote, and a hand-written one it
+# moved to burner.old, both back as they were
+touch /tmp/fail-net-0.4.1
+fails "0.4.1 --allow bob whose burner-net fails" inst "$i041" --allow bob
+check "  the rule is alice's alone again" grep -qx '# users: alice' $R
+check "  everything as it was" diff /tmp/m-before <(manifest)
+echo 'alice ALL=(root) NOPASSWD: /usr/local/bin/burner *' > $R; chmod 440 $R
+manifest > /tmp/m-hand
+fails "0.4.1 --allow bob over a hand-written rule" inst "$i041" --allow bob
+check "  moved it to burner.old on the way" grep -q 'is in /etc/sudoers.d/burner.old now' /tmp/inst.log
+check "  and back: the hand-written rule in place, no burner.old" diff /tmp/m-hand <(manifest)
+check "  alice still may run" sudo -l -U alice /usr/local/bin/burner ls
+fails "  bob still may not" sudo -l -U bob /usr/local/bin/burner ls
+
+# 5.6 a rollback that can't finish: 0.4.0's net up fails too
+touch /tmp/fail-net-0.4.0
+fails "0.4.1 fails and 0.4.0's burner-net fails too" inst "$i041"
+check "  says what didn't go back" grep -q "install: going back to burner 0.4.0 didn't work for: burner-net.service" /tmp/inst.log
+check "  and how to put it back whole" grep -q "its own install.sh puts it back whole" /tmp/inst.log
+check "  not that it's back" sh -c "! grep -q 'is back as it was' /tmp/inst.log"
+rm -f /tmp/fail-net-0.4.0 /tmp/fail-net-0.4.1
+check "0.4.0's install.sh puts it back" inst "$S/current/install.sh"
+
+# 5.7 doctor FAIL after a good upgrade: no rollback
+touch /tmp/fail-doctor-0.4.1
+fails "0.4.1 whose doctor finds a FAIL" inst "$i041"
+check "  says so" grep -q 'burner doctor found problems' /tmp/inst.log
+check "  doesn't take it back" sh -c "! grep -q 'putting 0.4.0 back' /tmp/inst.log"
+check "  0.4.1 is installed" sh -c "/usr/local/bin/burner --version | grep -qx 'burnervm 0.4.1'"
+check "  with its new man page" test -e /usr/local/share/man/man1/burner-new.1
+rm -f /tmp/fail-doctor-0.4.1
+
+# 5.5 a fresh install that fails after the swap stays, and says how to take
+# it off
+check "uninstall for a fresh start" inst "$i041" --uninstall
+touch /tmp/fail-net-0.4.1
+fails "a fresh 0.4.1 whose burner-net fails" inst "$i041"
+check "  says --uninstall takes it off" grep -q 'run this again, or sudo ./install.sh --uninstall takes it off' /tmp/inst.log
+check "  no rollback" sh -c "! grep -q 'putting' /tmp/inst.log"
+check "  0.4.1 stays" sh -c "/usr/local/bin/burner --version | grep -qx 'burnervm 0.4.1'"
+check "  --uninstall takes it off" inst "$i041" --uninstall
+check "  all of it" sh -c "! test -e /usr/local/bin/burner && ! test -e $B && ! test -e /etc/systemd/system/burner-net.service"
+rm -f /tmp/fail-net-0.4.1
+
 [ "$fail" = 0 ] || { echo "---- last get.sh log"; cat /tmp/uninstall.log 2>/dev/null; ls /tmp/burner-install-* 2>/dev/null | while read -r f; do tail -n 20 "$f"; done; }
 echo "---- $pass passed, $fail failed"
 [ "$fail" = 0 ]

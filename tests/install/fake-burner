@@ -6,6 +6,7 @@
 V=@VERSION@
 R=/var/lib/burner
 echo "$*" >> /tmp/fake-burner.calls
+echo "$V $*" >> /tmp/fake-burner.vcalls
 case "$1" in
     --version) echo "burnervm $V" ;;
     config)

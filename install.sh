@@ -111,6 +111,7 @@ lock_vms() { # [what to run first when it finds VMs]
     (umask 077 && : >> "$state/ledger.lock")
     exec 9<> "$state/ledger.lock"
     flock -w 60 9 || die "couldn't lock the VM ledger, a burner command seems stuck"
+    locked=1
     if [ -z "$force" ] && [ -n "$(ls -A "$state/vms" 2>/dev/null)" ]; then
         unlock_vms
         if [ -n "${1:-}" ]; then "$1"; fi
@@ -119,6 +120,18 @@ lock_vms() { # [what to run first when it finds VMs]
 }
 unlock_vms() {
     exec 9>&-
+    locked=""
+}
+# held from the swap until this script exits: burner run and shell don't
+# start a VM while it is, so none starts on a release that's about to be
+# taken back. taken with the ledger locked, which is when burner checks it.
+# a killed install.sh lets it go with its last fd
+gate() {
+    if [ -L "$state/install.lock" ] || { [ -e "$state/install.lock" ] && [ ! -f "$state/install.lock" ]; }; then
+        die "$state/install.lock isn't a plain file"
+    fi
+    exec 8<> "$state/install.lock"
+    flock -n 8 || die "another install.sh is running"
 }
 services_back() {
     systemctl enable --now burner-net.service burner-reap.timer >/dev/null 2>&1 || true
@@ -144,6 +157,7 @@ uninstall() {
     # VM that started since gets its services back and stops the uninstall.
     # burner goes first, so nothing can start a VM once the lock file goes
     lock_vms services_back
+    gate
     rm -f /etc/systemd/system/burner-net.service /etc/systemd/system/burner-reap.service \
         /etc/systemd/system/burner-reap.timer
     systemctl daemon-reload
@@ -223,7 +237,107 @@ fetch() { # url sha256 dest
 }
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+
+# an upgrade can be taken back: keep() copies what the swap is about to
+# replace into $undo, root's own temp dir, and a failure from the swap up to
+# the reaper's first pass (a failed step, die, ctrl-c, TERM) puts all of it
+# back. a fresh install has nothing to go back to, so it stays as it is
+undo="" swapping="" finished="" locked="" kept=0 old=""
+keep() { # path
+    kept=$((kept + 1))
+    if [ -L "$1" ]; then
+        readlink "$1" > "$undo/$kept"
+        k=l
+    elif [ -f "$1" ]; then
+        cp -p "$1" "$undo/$kept"
+        k=f
+    elif [ -e "$1" ]; then
+        die "$1 isn't a file or a link, so this upgrade couldn't be taken back. nothing was changed"
+    else
+        k=a
+    fi
+    # the path last, so read takes it whole
+    printf '%s %s %s\n' "$k" "$kept" "$1" >> "$undo/list"
+}
+keep_dir() { # dir, removed again on the way back when this run makes it
+    [ -e "$1" ] || printf 'd 0 %s\n' "$1" >> "$undo/list"
+}
+# newest first, every step tried, and only what changed: what didn't go
+# back is said, never a success that wasn't
+take_back() {
+    left=""
+    if [ -z "$locked" ]; then
+        exec 9<> "$state/ledger.lock"
+        flock -w 60 9 || left=" the VM ledger lock"
+    fi
+    sed -n '1!G;h;$p' "$undo/list" > "$undo/back"
+    while read -r k i p; do
+        case $k in
+            f)
+                if [ -f "$p" ] && [ ! -L "$p" ] && cmp -s "$undo/$i" "$p" \
+                    && [ "$(stat -c '%a %u %g' "$undo/$i")" = "$(stat -c '%a %u %g' "$p")" ]; then
+                    :
+                else
+                    cp -p "$undo/$i" "$p.new" && mv -f "$p.new" "$p"
+                fi ;;
+            l)
+                if [ -L "$p" ] && [ "$(readlink "$p")" = "$(cat "$undo/$i")" ]; then
+                    :
+                else
+                    ln -sfn "$(cat "$undo/$i")" "$p.new" && mv -fT "$p.new" "$p"
+                fi ;;
+            a) if [ -e "$p" ] || [ -L "$p" ]; then rm -f "$p"; fi ;;
+            d) if [ -d "$p" ]; then rmdir "$p"; fi ;;
+        esac || left="$left $p"
+        # what a put() cut off halfway left
+        if [ -e "$p.new" ] || [ -L "$p.new" ]; then rm -f "$p.new" || left="$left $p.new"; fi
+    done < "$undo/back"
+    exec 9>&-
+    locked=""
+    systemctl daemon-reload || left="$left daemon-reload"
+    while read -r u en act; do
+        if [ "$en" = enabled ]; then
+            systemctl enable "$u" >/dev/null 2>&1 || left="$left $u"
+        elif [ -e "/etc/systemd/system/$u" ]; then
+            systemctl disable "$u" >/dev/null 2>&1 || left="$left $u"
+        fi
+        # the old burner's net up puts its own table back
+        if [ "$act" = active ]; then
+            systemctl reload-or-restart "$u" || left="$left $u"
+        elif [ -e "/etc/systemd/system/$u" ]; then
+            systemctl stop "$u" || left="$left $u"
+        fi
+    done < "$undo/units"
+    "$BIN" reap 8>&- || left="$left reap"
+    if [ -z "$left" ]; then
+        echo "install: so burner $old is back as it was: its binary, firecracker, kernel, units, completions and sudo rule" >&2
+    else
+        echo "install: going back to burner $old didn't work for:$left" >&2
+        echo "install: its own install.sh puts it back whole (get.sh keeps it in /usr/local/share/burner/current)" >&2
+    fi
+}
+finish() {
+    status=$?
+    trap - EXIT
+    # a rollback that's started is finished
+    trap '' INT TERM HUP
+    set +e
+    if [ -n "$swapping" ] && [ -z "$finished" ]; then
+        if [ -n "$undo" ]; then
+            echo "install: $ver didn't go in, putting $old back" >&2
+            take_back
+        else
+            echo "install: burner is half installed. run this again, or sudo ./install.sh --uninstall takes it off" >&2
+        fi
+        [ "$status" != 0 ] || status=1
+    fi
+    rm -rf "$work"
+    exit "$status"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # 1. stage: download and check everything first
 echo "firecracker $FC_VERSION"
@@ -330,6 +444,41 @@ fi
 # 2. install: each file goes in under a temp name and is renamed into place,
 # with no VM able to start until the units are in
 lock_vms
+gate
+# what an upgrade replaces, kept from a burner that runs. an install from
+# before versioned firecracker dirs (a real dir at $ROOT/bin) isn't
+if [ -x "$BIN" ]; then old=$("$BIN" --version 2>/dev/null | awk '{print $2}') || old=""; fi
+if [ -n "$old" ] && { [ -L "$ROOT/bin" ] || [ ! -e "$ROOT/bin" ]; }; then
+    undo="$work/undo"
+    mkdir "$undo"
+    : > "$undo/list"
+    keep "$BIN"
+    keep "$TUI"
+    keep "$ROOT/SHA256SUMS"
+    keep_dir "$ROOT/fc/$FC_VERSION"
+    keep "$ROOT/fc/$FC_VERSION/firecracker"
+    keep "$ROOT/fc/$FC_VERSION/jailer"
+    keep "$ROOT/bin"
+    keep "$ROOT/kernel/vmlinux-$KERNEL_VERSION"
+    keep "$ROOT/kernel/vmlinux"
+    for f in "$COMP_BASH" "$COMP_ZSH" "$COMP_FISH" "$MAN1"/burner.1 "$MAN1"/burner-*.1; do
+        case "$f" in *'*'*) continue ;; esac
+        keep "$f"
+    done
+    if [ -n "$extras" ]; then
+        for f in "$work/man"/burner*.1; do
+            [ -e "$MAN1/${f##*/}" ] || keep "$MAN1/${f##*/}"
+        done
+    fi
+    keep /etc/burner/config.toml
+    for f in burner-net.service burner-reap.service burner-reap.timer; do keep "/etc/systemd/system/$f"; done
+    keep "$RULE"
+    keep "$RULE.old"
+    for u in burner-net.service burner-reap.timer; do
+        printf '%s %s %s\n' "$u" "$(systemctl is-enabled "$u" 2>/dev/null)" "$(systemctl is-active "$u" 2>/dev/null)"
+    done > "$undo/units"
+fi
+swapping=1
 install -d -m 0755 "$ROOT" "$ROOT/fc" "$ROOT/kernel" "$ROOT/images"
 for d in "$ROOT" "$ROOT/fc" "$ROOT/kernel" "$ROOT/images" /etc/burner "$(dirname "$BIN")"; do
     root_only "$d"
@@ -415,11 +564,14 @@ systemctl enable burner-net.service burner-reap.timer >/dev/null
 # reload, not restart: a restart runs net down first, which stops networked VMs
 systemctl reload-or-restart burner-net.service || die "burner-net failed to start, see: journalctl -u burner-net"
 systemctl start burner-reap.timer
-# one pass now, so networked runs don't wait for the timer's first tick
-"$BIN" reap || die "burner reap failed, see journalctl -t burner"
+# one pass now, so networked runs don't wait for the timer's first tick.
+# burner gets no copy of the gate, nothing it leaves running could hold it
+"$BIN" reap 8>&- || die "burner reap failed, see journalctl -t burner"
+# in use from here. doctor only says what to fix, it never takes this back
+finished=1
 
 echo
-"$BIN" doctor || die "burner doctor found problems, see the FAIL lines above"
+"$BIN" doctor 8>&- || die "burner doctor found problems, see the FAIL lines above"
 echo
 # how to get an image: from this release when it has it, else built here
 fix() { # image

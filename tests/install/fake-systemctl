@@ -3,7 +3,7 @@
 # /tmp/fake-systemctl.calls with the burner version installed at the time,
 # units are enabled and active by a file each in /tmp/units, and a reload of
 # burner-net runs burner net up as the real unit does
-burner_v() { /usr/local/bin/burner --version 2>/dev/null | awk '{print $2}'; }
+burner_v() { sed -n 's/^V=//p' /usr/local/bin/burner 2>/dev/null; }
 echo "$* @$(burner_v)" >> /tmp/fake-systemctl.calls
 U=/tmp/units
 mkdir -p "$U"
