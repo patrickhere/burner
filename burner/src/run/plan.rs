@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "linux")]
 use super::admin::reaper_alive;
-use super::launch::{main, refuse};
+use super::launch::{GUEST_PROTO, GUEST_PROTO_MIN, main, refuse};
 use super::{EXIT_SANDBOX, EXIT_USAGE, exit, usage};
 use crate::config::Config;
 use crate::json::{self, Kind};
@@ -492,6 +493,38 @@ pub fn images_result(cfg: &Config) -> ImagesResult {
     ImagesResult { images }
 }
 
+/// past this an image's init copy isn't one
+const INIT_CAP: u64 = 256 << 10;
+
+/// the guest protocol an image's init speaks, read off the copy build-image
+/// and setup keep next to its rootfs. that copy is the host's own file, never
+/// anything the guest wrote. a copy that's missing, too big or says nothing
+/// is the oldest protocol, and a number past this burner's is this burner's
+pub(super) fn image_proto(cfg: &Config, img: &str) -> u32 {
+    let path = cfg.paths.root.join("images").join(img).join("init");
+    #[cfg(target_os = "macos")]
+    if crate::config::trusted_file(&path).is_err() {
+        return GUEST_PROTO_MIN;
+    }
+    let mut b = Vec::new();
+    match fs::File::open(&path).map(|f| f.take(INIT_CAP + 1).read_to_end(&mut b)) {
+        Ok(Ok(n)) if n as u64 <= INIT_CAP => proto_of(&b),
+        _ => GUEST_PROTO_MIN,
+    }
+}
+
+/// the first `PROTO=N` line, N one to three digits
+fn proto_of(init: &[u8]) -> u32 {
+    String::from_utf8_lossy(init)
+        .lines()
+        .find_map(|l| {
+            let n = l.strip_prefix("PROTO=")?;
+            let digits = (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
+            digits.then(|| n.parse::<u32>().ok())?
+        })
+        .map_or(GUEST_PROTO_MIN, |n| n.clamp(GUEST_PROTO_MIN, GUEST_PROTO))
+}
+
 /// an image without a defaults.toml uses the config's. one that doesn't parse
 /// is an error, like the config: a typo shouldn't quietly mean other limits
 fn image_defaults(cfg: &Config, img: &str) -> Result<ImageDefaults> {
@@ -609,6 +642,8 @@ pub fn sh_quote(s: &str) -> String {
 
 pub(super) struct Plan {
     pub(super) img: String,
+    /// the guest protocol the run speaks, from the image's init copy
+    pub(super) proto: u32,
     pub(super) vcpus: u32,
     pub(super) mem_mib: u32,
     pub(super) disk_gib: u32,
@@ -780,6 +815,7 @@ pub(super) fn plan(cfg: &Config, a: &RunArgs) -> Result<Plan> {
         ));
     }
     Ok(Plan {
+        proto: image_proto(cfg, &a.img),
         img: a.img.clone(),
         vcpus,
         mem_mib,
@@ -926,6 +962,39 @@ mod tests {
             shell_run_args(&s.a).remote_argv(n, false)[3..],
             ["--wait", "1m", "debian"]
         );
+    }
+
+    #[test]
+    fn protocols() {
+        let init = include_bytes!("../../../guest/init");
+        assert_eq!(proto_of(init), GUEST_PROTO, "guest/init says it");
+        for (text, want) in [
+            ("", GUEST_PROTO_MIN),
+            ("#!/bin/sh\necho hi\n", GUEST_PROTO_MIN),
+            ("x\nPROTO=1\nPROTO=9\n", 1),
+            ("PROTO=999\n", GUEST_PROTO),
+            ("PROTO=0\n", GUEST_PROTO_MIN),
+            ("PROTO=1000\nPROTO=1\n", 1),
+            (" PROTO=1\n", GUEST_PROTO_MIN),
+            ("PROTO=1 \n", GUEST_PROTO_MIN),
+            ("PROTO=-1\n", GUEST_PROTO_MIN),
+            ("PROTO=\n", GUEST_PROTO_MIN),
+        ] {
+            assert_eq!(proto_of(text.as_bytes()), want, "{text:?}");
+        }
+        let d = std::env::temp_dir().join(format!("burner-proto-{}", std::process::id()));
+        let img = d.join("images/x");
+        fs::create_dir_all(&img).unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.root = d.clone();
+        assert_eq!(image_proto(&cfg, "x"), GUEST_PROTO_MIN, "no copy");
+        fs::write(img.join("init"), init).unwrap();
+        assert_eq!(image_proto(&cfg, "x"), GUEST_PROTO);
+        let mut big = init.to_vec();
+        big.resize(INIT_CAP as usize + 1, b'\n');
+        fs::write(img.join("init"), big).unwrap();
+        assert_eq!(image_proto(&cfg, "x"), GUEST_PROTO_MIN, "too big");
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

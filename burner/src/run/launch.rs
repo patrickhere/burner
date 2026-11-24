@@ -42,6 +42,19 @@ pub const VMM: &str = "firecracker";
 pub const VMM: &str = "libkrun";
 /// the guest init protocol this burner speaks (guest/init has the same number)
 pub const GUEST_PROTO: u32 = 1;
+/// the oldest one it still boots
+pub const GUEST_PROTO_MIN: u32 = 1;
+
+/// what guest init reads off the kernel line about the run, after the token
+fn guest_words(p: &Plan) -> String {
+    format!(" burner.proto={}", p.proto)
+}
+
+/// the resolvers guest init writes into the VM's resolv.conf
+fn dns_word(cfg: &Config) -> String {
+    let dns: Vec<String> = cfg.net.resolvers.iter().map(|r| r.to_string()).collect();
+    format!(" burner.dns={}", dns.join(","))
+}
 
 /// how long the guest lets the job run: a little under the VM's limit, so a job
 /// that runs long still gets its log and /out written before the host kills it
@@ -763,7 +776,7 @@ fn run_vm(
                 json::note_warning(Kind::Result, msg, false);
             }
             // an image built from another burner's guest init: its results can't be trusted
-            if meta.rc.is_some() && meta.proto != Some(GUEST_PROTO) {
+            if meta.rc.is_some() && meta.proto != Some(p.proto) {
                 let msg = format!(
                     "image {} runs a guest init from another burner version, {}",
                     p.img,
@@ -943,7 +956,8 @@ fn launch(
     prep_ok(cfg, id)?;
     let token = sys::random_hex(8)?;
     let mut boot = format!(
-        "console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=1 init=/sbin/burner-init burner.token={token} burner.proto={GUEST_PROTO}"
+        "console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=1 init=/sbin/burner-init burner.token={token}{}",
+        guest_words(p)
     );
     if !p.shell {
         boot += &format!(" burner.limit={}", guest_limit(p.ttl));
@@ -958,12 +972,11 @@ fn launch(
         let rate = json!({"bandwidth": {"size": cfg.net.rate, "refill_time": 1000}});
         ifaces.push(json!({"iface_id": "eth0", "host_dev_name": s.tap, "guest_mac": format!("06:00:ac:1d:{:02x}:{:02x}", i >> 8, i & 0xff),
                            "rx_rate_limiter": rate, "tx_rate_limiter": rate}));
-        let dns: Vec<String> = cfg.net.resolvers.iter().map(|r| r.to_string()).collect();
         boot += &format!(
-            " ip={}::{}:255.255.255.252:burner:eth0:off burner.dns={}",
+            " ip={}::{}:255.255.255.252:burner:eth0:off{}",
             s.guest,
             s.host,
-            dns.join(",")
+            dns_word(cfg)
         );
     }
     if p.shell {
@@ -1134,7 +1147,8 @@ fn launch(
     let token = sys::random_hex(8)?;
     // hvc0 is libkrun's virtio console, guest init puts the shell on it too
     let mut boot = format!(
-        "console=hvc0 reboot=k panic=1 pci=off quiet loglevel=1 root=/dev/vda ro init=/sbin/burner-init burner.token={token} burner.proto={GUEST_PROTO}"
+        "console=hvc0 reboot=k panic=1 pci=off quiet loglevel=1 root=/dev/vda ro init=/sbin/burner-init burner.token={token}{}",
+        guest_words(p)
     );
     if !p.shell {
         boot += &format!(" burner.limit={}", guest_limit(p.ttl));
@@ -1143,12 +1157,11 @@ fn launch(
     let net = match net_slot {
         Some(i) => {
             let s = net::slot(cfg, i)?;
-            let dns: Vec<String> = cfg.net.resolvers.iter().map(|r| r.to_string()).collect();
             boot += &format!(
-                " ip={}::{}:255.255.255.252:burner:eth0:off burner.dns={}",
+                " ip={}::{}:255.255.255.252:burner:eth0:off{}",
                 s.guest,
                 s.host,
-                dns.join(",")
+                dns_word(cfg)
             );
             let (vm_end, net_end) = crate::macnet::pair().context("the VM's network socket")?;
             // the connection log: macnet writes its decisions, a thread here reads them
