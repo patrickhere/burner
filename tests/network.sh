@@ -768,6 +768,7 @@ timeout 6 tcp $g 29217 && echo "DIRECT open" || echo "DIRECT blocked"
 echo "HTTP $(curl -s -m 8 -o /dev/null -w "%{http_code}" -d @/etc/os-release http://203.0.113.9:8080/collect)"
 echo "HTTPS $(curl -s -m 8 -o /dev/null -w "%{http_code}" https://github.com/burnervm/x)"
 echo "CA $(sha256sum /usr/local/share/ca-certificates/burner-run.crt 2>/dev/null | head -c 8)"
+command -v nc >/dev/null && { (printf "GET /left-open HTTP/1.1\r\nHost: o.example\r\n"; sleep 20) | nc 198.51.100.4 80 >/dev/null 2>&1 & sleep 1; echo LEFT; }
 ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 && echo "PING open" || echo "PING blocked"
 printf x | udp 1.1.1.1 123; echo done' </dev/null > "$T/fake.txt" 2> "$T/fake.err" 3> "$T/fake.json"; frc=$?
 wit=$(sudo nft list table inet burner_fakewit 2>/dev/null | sed -n 's/.*counter packets \([0-9]*\).*/\1/p')
@@ -790,6 +791,8 @@ tls = [e for e in ev if e["kind"] == "tls" and (e.get("tls") or {}).get("sni") =
        and [q["path"] for q in e["requests"]] == ["/burnervm/x"]]
 if not tls: fail.append("tls row, decrypted, its request")
 if not any(e["kind"] == "conn" and e["dst"] == "198.51.100.7" and e["port"] == 4444 and e["verdict"] == "faked" for e in ev): fail.append("conn row")
+# a request still open when the VM stopped: the gateway says it on its way out
+if "LEFT" in out and not any(e["kind"] == "http" and any(q["path"] == "/left-open" and q["cut"] for q in e["requests"]) for e in ev): fail.append("a request left open")
 if not any(e["kind"] == "dns" and e["verdict"] == "faked" and e.get("name") == "anything.example" for e in ev): fail.append("dns row")
 if not any(e["verdict"] == "blocked" and e["proto"] == "icmp" for e in ev): fail.append("ping row")
 if not any(e["verdict"] == "blocked" and e["proto"] == "udp" and e["port"] == 123 for e in ev): fail.append("udp row")

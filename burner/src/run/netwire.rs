@@ -1176,6 +1176,31 @@ pub(super) fn stop() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    // the gateway says what its caught connections were in the middle of
+    // and ends on its own; one that doesn't in time is killed below, and
+    // what it didn't say leaves the log incomplete (the collector counts
+    // connections whose end never came)
+    let gw = live(|l| {
+        l.as_ref().and_then(|l| {
+            let pid = l.gw.as_ref()?.id();
+            Some((pid, l.gw_thread.as_ref().map(|t| t.is_finished())))
+        })
+    });
+    if let Some((pid, Some(false))) = gw {
+        // SAFETY: plain kill(2) of our own child, not yet waited for
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        let until = Instant::now() + Duration::from_secs(1);
+        let done = || {
+            live(|l| {
+                l.as_ref()
+                    .and_then(|l| l.gw_thread.as_ref())
+                    .is_none_or(|t| t.is_finished())
+            })
+        };
+        while !done() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     live(|l| {
         let Some(l) = l.as_mut() else { return };
         for c in [l.child.as_mut(), l.gw.as_mut()].into_iter().flatten() {

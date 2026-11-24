@@ -36,6 +36,14 @@ const CAUGHT: usize = 32;
 /// linux's getsockopt for a redirected connection's destination
 const SO_ORIGINAL_DST: libc::c_int = 80;
 
+/// burner run's SIGTERM at the end of the run: say what every caught
+/// connection was in the middle of, then go
+static TERM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_term(_: libc::c_int) {
+    TERM.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// one connection fake mode caught
 struct Caught {
     fd: i32,
@@ -368,6 +376,8 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
     let mut streams: Vec<Stream> = Vec::with_capacity(STREAMS);
     let mut caught: Vec<Caught> = Vec::with_capacity(CAUGHT);
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(8 + STREAMS);
+    // SAFETY: a handler that only stores to an atomic, set before the filter
+    unsafe { libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t) };
     let mut prog = allow_list(std::process::id());
     if crate::seccomp::install(&mut prog).is_err() {
         return ExitCode::from(2);
@@ -410,6 +420,16 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
             return ExitCode::from(1);
         }
         let now = Instant::now();
+        if TERM.load(std::sync::atomic::Ordering::SeqCst) {
+            // the run is ending: every caught connection's last words and
+            // its bytes, so the log can say it's whole
+            for c in &mut caught {
+                if !log(&c.s.done(now)) {
+                    break;
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
         let ready = |i: usize| fds[i].revents != 0;
         // streams accepted below have no poll entry until the next round
         let polled = streams.len();

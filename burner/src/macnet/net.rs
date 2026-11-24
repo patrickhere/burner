@@ -603,6 +603,7 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
         }
         if fds[0].revents != 0 && !gw.read_vm(&mut buf)? {
             gw.log(format_args!("the VM's end of the socket closed, exiting"));
+            gw.fakes_done();
             gw.events.finish();
             return Ok(());
         }
@@ -618,11 +619,13 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
         gw.events.flush();
         if !gw.flush()? {
             gw.log(format_args!("the VM's end of the socket closed, exiting"));
+            gw.fakes_done();
             gw.events.finish();
             return Ok(());
         }
         if stop {
             gw.log(format_args!("told the VM is gone, exiting"));
+            gw.fakes_done();
             gw.events.finish();
             return Ok(());
         }
@@ -635,6 +638,21 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
 }
 
 impl Gw<'_> {
+    /// macnet is going: every caught connection still open says what it
+    /// was in the middle of and what it carried, so the log can be whole
+    fn fakes_done(&mut self) {
+        let now = StdInstant::now();
+        let Gw { locals, events, .. } = self;
+        for l in locals.values_mut() {
+            if let LocalKind::Fake(sess) = &mut l.kind {
+                for line in sess.done(now) {
+                    events.send(&line);
+                }
+            }
+        }
+        locals.retain(|_, l| !matches!(l.kind, LocalKind::Fake(_)));
+    }
+
     fn log(&self, msg: std::fmt::Arguments) {
         if self.args.verbose {
             eprintln!("burner net: {msg}");

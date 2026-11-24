@@ -1220,7 +1220,13 @@ impl Collector {
                 self.rows[*i].outcome = Some(Outcome::NoAnswer);
             }
         }
-        // caught connections still open or never closed: a row each, empty
+        // a caught connection's last line is its bytes, which the gateway
+        // and macnet send for every one still open when they stop. one
+        // without them is one whose end went unsaid, and what it was in the
+        // middle of with it: the log isn't whole. each still gets a row
+        self.allowed_not_itemized = self
+            .allowed_not_itemized
+            .saturating_add(self.caught.len() as u64);
         let open: Vec<(u16, Ipv4Addr, u16)> = self
             .caught
             .iter()
@@ -1983,10 +1989,43 @@ mod tests {
                 &format!(r#"{{"k":"http","sport":{n},"dst":"172.29.217.1","port":80,"host":"h","req":{{"method":"GET","path":"/{n}","headers":[],"body_bytes":0,"body_start":"","cut":false}}}}"#),
                 t0,
             );
+            c.take_gateway(
+                &format!(
+                    r#"{{"k":"bytes","sport":{n},"dst":"172.29.217.1","port":80,"up":1,"down":1}}"#
+                ),
+                t0,
+            );
         }
         let log = finish(c, t0);
         assert_eq!(log.events[0].requests.len(), REQUESTS);
         assert!(!log.complete);
+    }
+
+    #[test]
+    fn a_caught_connection_whose_end_went_unsaid() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        let run = |close: bool| {
+            let mut c = Collector::new(model(Mode::Fake).with_gateway(gw), GUEST, t0);
+            c.take_gateway(r#"{"k":"caught","sport":7,"dst":"1.2.3.4","port":80}"#, t0);
+            c.take_gateway(
+                r#"{"k":"http","sport":7,"dst":"1.2.3.4","port":80,"host":"h","req":{"method":"GET","path":"/","headers":[],"body_bytes":0,"body_start":"","cut":false}}"#,
+                t0,
+            );
+            if close {
+                c.take_gateway(
+                    r#"{"k":"bytes","sport":7,"dst":"1.2.3.4","port":80,"up":1,"down":1}"#,
+                    t0,
+                );
+            }
+            finish(c, t0)
+        };
+        // its bytes came: whole. they never did (the gateway or macnet
+        // stopped without saying what it was in the middle of): not whole
+        assert!(run(true).complete);
+        let log = run(false);
+        assert!(!log.complete);
+        assert_eq!(log.events[0].requests.len(), 1);
     }
 
     #[test]
