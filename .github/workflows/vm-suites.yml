@@ -41,8 +41,18 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq nftables conntrack jq
-          # debian images are built with mmdebstrap
-          if [ "$IMG" = debian ]; then sudo apt-get install -y -qq mmdebstrap; fi
+      # debian images are built with the mmdebstrap tools/pins names, as the
+      # release builds them
+      - name: mmdebstrap
+        if: matrix.img != 'alpine'
+        run: |
+          . tools/pins
+          curl -fsSL --proto =https --retry 3 -o "$RUNNER_TEMP/mmdebstrap.deb" "$MMDEBSTRAP_URL"
+          echo "$MMDEBSTRAP_SHA256  $RUNNER_TEMP/mmdebstrap.deb" | sha256sum -c -
+          sudo apt-get install -y -qq "$RUNNER_TEMP/mmdebstrap.deb"
+          have=$(dpkg-query -W -f '${Version}' mmdebstrap)
+          [ "$have" = "$MMDEBSTRAP_VERSION" ] || { echo "mmdebstrap $have, tools/pins says $MMDEBSTRAP_VERSION" >&2; exit 1; }
+          mmdebstrap --version
       - run: cargo build --locked --release
       - name: install
         run: |

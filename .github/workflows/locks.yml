@@ -1,8 +1,8 @@
 # the debian locks against the snapshot they name, for both arches, without
 # building anything: every package, version and .deb sha256 in lock-ARCH has
 # to be in that snapshot's Packages, whose hash is in a Release file signed
-# by a key in keys.asc. the image build checks the .debs themselves
-# (release.yml, vm-suites.yml)
+# by a key in keys.asc. the pinned mmdebstrap is checked the same way. the
+# image build checks the .debs themselves (release.yml, vm-suites.yml)
 name: locks
 
 on:
@@ -32,3 +32,5 @@ jobs:
             [ -f "$d/base" ] || continue
             tools/check-lock "$(basename "$d")"
           done
+      - name: the pinned mmdebstrap is debian's
+        run: tools/check-lock --pin debian

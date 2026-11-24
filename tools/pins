@@ -1,0 +1,10 @@
+# shellcheck shell=sh disable=SC2034
+# the build tools a release is made with, sourced by the workflows.
+# tools/check-lock --pin checks mmdebstrap against debian's signed index
+MMDEBSTRAP_VERSION=1.5.7-1+deb13u1
+MMDEBSTRAP_URL=https://snapshot.debian.org/archive/debian/20261121T000000Z/pool/main/m/mmdebstrap/mmdebstrap_1.5.7-1%2Bdeb13u1_all.deb
+MMDEBSTRAP_SHA256=df731ee92b0ad40f9618b8b1c98c2e90635224f6b21c0905dab65ca099c8fe14
+# the libkrun the mac kit last ran burner on. homebrew only serves its
+# newest, so this is checked, not installed: a homebrew bump fails ci's mac
+# job until this moves after a kit run
+LIBKRUN_VERSION=1.19.8

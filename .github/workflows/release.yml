@@ -114,11 +114,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # debian images are built with the mmdebstrap tools/pins names, the
+      # same build on every runner and the ci box
       - name: mmdebstrap
         run: |
           [ "$(uname -m)" = "$ARCH" ]
+          . tools/pins
+          curl -fsSL --proto =https --retry 3 -o "$RUNNER_TEMP/mmdebstrap.deb" "$MMDEBSTRAP_URL"
+          echo "$MMDEBSTRAP_SHA256  $RUNNER_TEMP/mmdebstrap.deb" | sha256sum -c -
           sudo apt-get update -qq
-          sudo apt-get install -y -qq mmdebstrap
+          sudo apt-get install -y -qq "$RUNNER_TEMP/mmdebstrap.deb"
+          have=$(dpkg-query -W -f '${Version}' mmdebstrap)
+          [ "$have" = "$MMDEBSTRAP_VERSION" ] || { echo "mmdebstrap $have, tools/pins says $MMDEBSTRAP_VERSION" >&2; exit 1; }
+          mmdebstrap --version
           mkdir -p out
           # the runner context isn't allowed in a job's env, so it's set here
           echo "BURNER_ROOT=$RUNNER_TEMP/burner" >> "$GITHUB_ENV"
@@ -177,6 +185,11 @@ jobs:
           # runners ship with brew's auto update off and an older formula list
           brew update --quiet
           brew install libkrun
+          # built against the libkrun the mac kit ran on, or not at all
+          . tools/pins
+          have=$(brew list --versions libkrun)
+          [ "$have" = "libkrun $LIBKRUN_VERSION" ] || { echo "homebrew has $have, tools/pins says $LIBKRUN_VERSION" >&2; exit 1; }
+          shasum -a 256 "$(brew --prefix)/opt/libkrun/lib/libkrun.dylib"
       - run: cargo build --locked --release
       - name: package
         env:
