@@ -84,6 +84,23 @@ jobs:
           cat "$RUNNER_TEMP/nokeys.log"
           grep -q 'apt-get update' "$RUNNER_TEMP/nokeys.log"
           rm -rf images/debian-nokeys
+      # a .deb that isn't the one the lock names stops the build: one line of
+      # the lock with another sha256
+      - name: debian with a changed lock doesn't build
+        if: matrix.img == 'debian'
+        run: |
+          cp -R images/debian images/debian-badlock
+          lock="images/debian-badlock/lock-$(uname -m)"
+          awk 'NR == 1 { $4 = "0000000000000000000000000000000000000000000000000000000000000000" } { print }' "$lock" > "$lock.new"
+          mv "$lock.new" "$lock"
+          if BURNER_ROOT="$RUNNER_TEMP/badlock" tools/build-image debian-badlock > "$RUNNER_TEMP/badlock.log" 2>&1; then
+            echo "a debian build against a lock with a wrong sha256 went through" >&2
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/badlock.log"
+          grep -q 'differ from images/debian-badlock/lock-' "$RUNNER_TEMP/badlock.log"
+          grep -q '^-apt .* 0000000000000000000000000000000000000000000000000000000000000000$' "$RUNNER_TEMP/badlock.log"
+          rm -rf images/debian-badlock
       - run: sudo env BURNER_TEST_IMG="$IMG" bash tests/isolation.sh
       # worth running even when isolation failed, as long as there's an image
       - if: always() && steps.image.outcome == 'success'
