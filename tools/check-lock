@@ -1,0 +1,76 @@
+#!/bin/bash
+# checks images/NAME/lock-x86_64 and lock-aarch64 against the snapshot
+# images/NAME/base names, without building anything: every line of a lock
+# (package, version, arch, the .deb's sha256) has to be in that snapshot's
+# Packages for the arch, whose sha256 is in a Release file signed by a key
+# in images/NAME/keys.asc. build-image checks the .debs themselves.
+#   tools/check-lock debian
+#   tools/check-lock --pin debian   the mmdebstrap tools/pins names, too
+set -euo pipefail
+pin=""
+[ "${1:-}" = --pin ] && { pin=1; shift; }
+name="${1:?usage: check-lock [--pin] NAME}"
+[[ "$name" =~ ^[a-z0-9-]{1,32}$ ]] || { echo "bad image name" >&2; exit 2; }
+src="$(cd "$(dirname "$0")/.." && pwd)"
+img="$src/images/$name"
+die() { echo "check-lock: $name: $*" >&2; exit 1; }
+
+for t in curl gpg gpgv xz sha256sum; do
+    command -v "$t" >/dev/null || die "needs $t"
+done
+if [ ! -f "$img/base" ] || [ ! -f "$img/keys.asc" ]; then die "no images/$name/base and keys.asc"; fi
+read -r base suite stamp _ <<< "$(grep -v '^#' "$img/base")"
+[ "$base" = debian ] || die "base isn't debian"
+[[ "$suite" =~ ^[a-z]+$ && "$stamp" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || die "bad base line"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export GNUPGHOME="$work/gnupg"
+mkdir -m 0700 "$GNUPGHOME"
+gpg --quiet --dearmor < "$img/keys.asc" > "$work/keyring.gpg"
+get() { curl -fsSL --proto =https --retry 3 -o "$2" "$1" || die "download failed: $1"; }
+
+# the index of every .deb in the three suites, for both arches:
+# package version arch sha256, as the lock has them
+: > "$work/index"
+for dist in "$suite debian" "$suite-updates debian" "$suite-security debian-security"; do
+    read -r d archive <<< "$dist"
+    url="https://snapshot.debian.org/archive/$archive/$stamp/dists/$d"
+    get "$url/InRelease" "$work/InRelease"
+    gpgv --quiet --keyring "$work/keyring.gpg" --output "$work/Release" "$work/InRelease" 2>/dev/null \
+        || die "$d's InRelease isn't signed by a key in keys.asc"
+    for darch in amd64 arm64; do
+        p="main/binary-$darch/Packages.xz"
+        want=$(awk -v p="$p" '/^SHA256:/ { s = 1; next } /^[^ ]/ { s = 0 } s && $3 == p { print $1 }' "$work/Release")
+        [[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "$d's Release has no sha256 for $p"
+        get "$url/$p" "$work/Packages.xz"
+        echo "$want  $work/Packages.xz" | sha256sum -c --quiet - || die "$d $p doesn't match its Release"
+        xz -dc "$work/Packages.xz" | awk '
+            /^Package: / { p = $2 } /^Version: / { v = $2 } /^Architecture: / { a = $2 } /^SHA256: / { h = $2 }
+            /^$/ { if (p != "") print p, v, a, h; p = v = a = h = "" }
+            END { if (p != "") print p, v, a, h }' >> "$work/index"
+    done
+done
+LC_ALL=C sort -u -o "$work/index" "$work/index"
+
+for arch in x86_64 aarch64; do
+    lock="$img/lock-$arch"
+    [ -f "$lock" ] || die "no lock-$arch"
+    case $arch in x86_64) darch=amd64 ;; aarch64) darch=arm64 ;; esac
+    awk -v a="$darch" 'NF != 4 || $4 !~ /^[0-9a-f]{64}$/ || ($3 != a && $3 != "all") { bad = 1; print "bad line " NR ": " $0 } END { exit bad }' "$lock" >&2 \
+        || die "lock-$arch has lines that aren't: package version $darch|all sha256"
+    LC_ALL=C sort -c -u -k1,1 "$lock" || die "lock-$arch isn't sorted by package, one line each"
+    missing=$(LC_ALL=C comm -23 "$lock" "$work/index")
+    [ -z "$missing" ] || die "lock-$arch has .debs that aren't in the snapshot: $missing"
+    cut -d' ' -f1 "$lock" > "$work/names-$arch"
+    echo "$name: lock-$arch, $(wc -l < "$lock") .debs, all in $suite at $stamp"
+done
+cmp -s "$work/names-x86_64" "$work/names-aarch64" \
+    || die "lock-x86_64 and lock-aarch64 don't have the same packages: $(diff "$work/names-x86_64" "$work/names-aarch64" | grep '^[<>]' | tr '\n' ' ')"
+
+if [ -n "$pin" ]; then
+    # shellcheck source=tools/pins
+    . "$src/tools/pins"
+    grep -qxF "mmdebstrap $MMDEBSTRAP_VERSION all $MMDEBSTRAP_SHA256" "$work/index" \
+        || die "the mmdebstrap tools/pins names ($MMDEBSTRAP_VERSION) isn't in $suite at $stamp with that sha256"
+    echo "$name: mmdebstrap $MMDEBSTRAP_VERSION, as tools/pins has it"
+fi

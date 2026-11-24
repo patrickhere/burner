@@ -1,0 +1,34 @@
+# the debian locks against the snapshot they name, for both arches, without
+# building anything: every package, version and .deb sha256 in lock-ARCH has
+# to be in that snapshot's Packages, whose hash is in a Release file signed
+# by a key in keys.asc. the image build checks the .debs themselves
+# (release.yml, vm-suites.yml)
+name: locks
+
+on:
+  push:
+    branches: [main]
+    paths: ['images/**', 'tools/build-image', 'tools/check-lock', 'tools/pins']
+  pull_request:
+    paths: ['images/**', 'tools/build-image', 'tools/check-lock', 'tools/pins']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  locks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tools
+        run: sudo apt-get install -y -qq gpgv xz-utils
+      - name: every lock against its snapshot
+        run: |
+          for d in images/*/; do
+            [ -f "$d/base" ] || continue
+            tools/check-lock "$(basename "$d")"
+          done

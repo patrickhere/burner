@@ -117,7 +117,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck install.sh get.sh guest/init tools/build-image tools/formula-shas burner/src/remote/wrap.sh
+      - run: shellcheck install.sh get.sh guest/init tools/build-image tools/check-lock tools/formula-shas burner/src/remote/wrap.sh
       # keys.asc is all apt trusts when the debian image is built, so it has to
       # hold exactly the keys images/debian/keys.fingerprints pins
       - name: debian keys match the pinned fingerprints
