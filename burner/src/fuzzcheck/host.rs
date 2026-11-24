@@ -475,6 +475,27 @@ pub fn dns(data: &[u8]) {
             }
         }
     }
+    // burner's own resolver: what it rebuilds is the same question, nothing
+    // more, and the answers it makes or passes on parse back as answers to it
+    if let Ok(q) = crate::dns::parse_question(data) {
+        assert!(crate::dns::shown_name_ok(&q.name), "{:?}", q.name);
+        assert!((512..=crate::dns::UDP_MAX).contains(&q.udp_max));
+        let up = crate::dns::build_query(0x5151, &q.labels, q.qtype);
+        let back = crate::dns::parse_question(&up).expect("burner's own query parses");
+        assert_eq!(
+            (&back.labels, &back.name, back.qtype, back.qclass),
+            (&q.labels, &q.name, q.qtype, 1)
+        );
+        let mine = crate::dns::build_answer(&q, true, 3, &[Ipv4Addr::new(172, 29, 217, 1)], 5);
+        let r = crate::dns::parse_response(&mine).expect("burner's own answer parses");
+        assert_eq!((r.id, r.qtype, &r.name), (q.id, q.qtype, &q.name));
+        for max in [512, q.udp_max, 65535] {
+            if let Some(a) = crate::dns::answer_for_guest(data, q.id, &q, max) {
+                assert!(a.len() <= max, "{} over {max}", a.len());
+                assert_eq!(&a[..2], &q.id.to_be_bytes());
+            }
+        }
+    }
     for d in [DnsInfo::query(data, 7), DnsInfo::response(data)] {
         assert!(d.malformed == d.name.is_none());
         let line = netlog::Line::Answer {
