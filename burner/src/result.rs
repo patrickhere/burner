@@ -336,11 +336,34 @@ pub fn child_main(mode: &str) -> ExitCode {
 /// what the parser child gives up before it reads a byte the guest wrote.
 /// no user of its own to run as on macOS, so a sandbox with no rights past
 /// the fds it was handed keeps a parser bug away from your files and the
-/// net. on linux it's already a user of its own (parse_inner)
+/// net. on linux it's a user of its own as root (parse_inner) and under a
+/// syscall allowlist either way, the -H client's recheck included
 fn confine() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     crate::macnet::sandbox::apply(crate::macnet::sandbox::NOTHING).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    crate::seccomp::install(&mut parser_filter(std::process::id()))
+        .map_err(|e| format!("the parser's syscall filter: {e}"))?;
     Ok(())
+}
+
+/// linux: the parser's syscalls, all of them. it reads and seeks the tar on
+/// fd 0, writes its answer to 1, the log to 3 and the clean tar to 4, and
+/// closes what it was handed. anything else kills it, and the run reads a
+/// parser that failed: the result is invalid
+#[cfg(target_os = "linux")]
+pub fn parser_filter(pid: u32) -> Vec<libc::sock_filter> {
+    use crate::seccomp::{BASE, Filter};
+    Filter::new()
+        .plain(BASE)
+        .arg_in(libc::SYS_read, 0, &[0])
+        .arg_in(libc::SYS_lseek, 0, &[0])
+        .arg_in(libc::SYS_write, 0, &[1, 2, 3, 4])
+        .arg_in(libc::SYS_writev, 0, &[1])
+        .arg_in(libc::SYS_close, 0, &[0, 1, 3, 4])
+        .arg_in(libc::SYS_tgkill, 0, &[pid])
+        .no_exec_memory()
+        .build()
 }
 
 fn fatal(msg: &str) -> io::Error {

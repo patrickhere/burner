@@ -457,4 +457,97 @@ pub(crate) mod tests {
         );
         refuses_the_basics(&prog);
     }
+
+    /// the parser's filter stops what every helper's does, and lets it
+    /// write only where it was told
+    #[test]
+    fn the_parsers_filter() {
+        refuses_the_basics(&crate::result::parser_filter);
+        let w = |fd: i32| {
+            move || unsafe {
+                libc::write(fd, b"".as_ptr().cast(), 0);
+            }
+        };
+        for fd in [1, 2, 3, 4] {
+            assert_eq!(attempt(&crate::result::parser_filter, &w(fd)), 0, "{fd}");
+        }
+        for fd in [5, 7] {
+            assert_eq!(
+                attempt(&crate::result::parser_filter, &w(fd)),
+                -libc::SIGSYS,
+                "{fd}"
+            );
+        }
+    }
+
+    /// the env var that makes parser_child the parser, on that tar
+    const PARSE_ENV: &str = "BURNER_TEST_PARSE_UNDER_FILTER";
+
+    /// the parser child, whole, under its filter: run by the test below in
+    /// a fresh copy of this test binary, so its fds are its own
+    #[test]
+    fn parser_child() {
+        use std::os::fd::AsRawFd;
+        let Ok(tar) = std::env::var(PARSE_ENV) else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(format!("{tar}.out"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = std::fs::File::open(&tar).unwrap();
+        let log = std::fs::File::create(dir.join("log")).unwrap();
+        let out = std::fs::File::create(dir.join("tar")).unwrap();
+        // SAFETY: dup2 onto the fds the parser reads, then the parser, then
+        // out: libtest never runs again under the filter
+        unsafe {
+            libc::dup2(src.as_raw_fd(), 0);
+            libc::dup2(log.as_raw_fd(), 3);
+            libc::dup2(out.as_raw_fd(), 4);
+            let rc = crate::result::child_main("1");
+            libc::_exit(if rc == std::process::ExitCode::SUCCESS {
+                0
+            } else {
+                2
+            });
+        }
+    }
+
+    /// every saved result tar, parsed by the real parser child under its
+    /// filter: it never needs a syscall the filter doesn't have
+    #[test]
+    fn the_parser_runs_under_its_filter() {
+        if std::env::var(PARSE_ENV).is_ok() || unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let seeds =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fuzz/seeds/result_tar");
+        let Ok(rd) = std::fs::read_dir(&seeds) else {
+            return;
+        };
+        let tmp = std::env::temp_dir().join(format!("burner-seccomp-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        for e in rd {
+            let p = e.unwrap().path();
+            let t = tmp.join(p.file_name().unwrap());
+            std::fs::copy(&p, &t).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "seccomp::tests::parser_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(PARSE_ENV, &t)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let so = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && so.lines().any(|l| l.starts_with("{\"rc\"")),
+                "{}: {:?} {so}",
+                p.display(),
+                out.status
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
