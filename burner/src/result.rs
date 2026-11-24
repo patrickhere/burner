@@ -65,6 +65,9 @@ pub struct Meta {
     /// inspector VM can list its files (--report)
     #[serde(default)]
     pub helper: bool,
+    /// stderr's live view didn't get out whole (result/err_partial)
+    #[serde(default)]
+    pub err_partial: bool,
 }
 
 /// reads exactly `left` bytes or fails: a member whose body runs past the end
@@ -700,6 +703,7 @@ fn walk_guest<W: Write>(
                 guest.t0 = crate::run::report::t0_of(&read_small(&mut e)?)
             }
             "result/services_cut" if layout == Layout::Guest => guest.services_cut = true,
+            "result/err_partial" if layout == Layout::Guest => meta.err_partial = true,
             "result/helper" if size <= 8 && layout == Layout::Guest => {
                 meta.helper = read_small(&mut e)?.trim() == "yes"
             }

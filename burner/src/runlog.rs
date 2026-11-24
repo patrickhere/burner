@@ -953,8 +953,13 @@ fn read(path: &Path, s: &Source) -> Option<Kept> {
     }
     let mut result: Value = serde_json::from_slice(&b[nl + 1..]).ok()?;
     if copy {
-        // a far end's result, or none when the client decided how it ended
+        // a far end's result, or none when the client decided how it ended.
+        // its report is checked again as it's read: the file is yours to edit
         clean(&mut result);
+        if result.is_object() {
+            result["files"] = checked_files(result.get("files"));
+            result["processes"] = checked_processes(result.get("processes"));
+        }
         let same = result.get("id").and_then(Value::as_str) == Some(id);
         if !(result.is_null() || result.is_object() && same) {
             return None;
@@ -1375,6 +1380,20 @@ mod tests {
         assert!(k.network().is_none());
         // the newest without an id
         assert_eq!(s.find(None).unwrap().head.id, id(2));
+        // a copy's report edited by hand: dropped as it's read, never shown
+        let forged = serde_json::json!({"id": id(4), "outcome": "exited", "rc": 0,
+            "files": {"seen": true, "entries": [{"sha256": "\u{e9}".repeat(20)}]}, "processes": {"seen": 1}});
+        store(
+            &d,
+            &format!("{}@mini", id(4)),
+            &head(&id(4), Some("mini")),
+            &forged,
+            &keep,
+            false,
+        )
+        .unwrap();
+        let k = Store::at(&[(&d, true)]).find(Some(&id(4))).unwrap();
+        assert!(k.result["files"].is_null() && k.result["processes"].is_null());
         fs::remove_dir_all(&d).unwrap();
     }
 

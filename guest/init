@@ -462,8 +462,11 @@ capture_err() {
     # shellcheck disable=SC3040
     set -o pipefail
     E=/result/errchunks; mkdir -p "$E"
+    # err_partial: the live view didn't get its 64K out, so burner prints
+    # all of err.txt after
     if ! dd bs=1 count=65536 2>/dev/null | tee /result/errhead | frame; then
         echo "stderr capture failed" > /result/error
+        : > /result/err_partial
     fi
     etotal=$(wc -c < /result/errhead 2>/dev/null || echo 0)
     en=0

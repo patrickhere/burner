@@ -884,8 +884,9 @@ fn run_vm(
             let until = Instant::now() + DELIVER_TIMEOUT;
             print_rest(&meta, &log, &live, &diag, until);
             if let Some(e) = &err_live {
-                // no helper: nothing of stderr was shown live
-                let from = if !meta.helper {
+                // no helper, or a live view that failed: what was shown
+                // can't be trusted to be the first 64K
+                let from = if !meta.helper || meta.err_partial {
                     0
                 } else if shown.capped {
                     shown.stderr_shown

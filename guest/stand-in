@@ -49,7 +49,12 @@ unit_of() {
 # next question gets is never older than what was said
 set_flag() {
     f="$units/$(unit_of "$1").$2"
-    { : > "$f" && chmod 0666 "$f"; } 2>/dev/null || state_failed
+    # whoever makes a flag makes it 0666; the next caller only rewrites it
+    if [ -e "$f" ]; then
+        { : > "$f"; } 2>/dev/null || state_failed
+    else
+        { : > "$f" && chmod 0666 "$f"; } 2>/dev/null || state_failed
+    fi
 }
 clear_flag() {
     f="$units/$(unit_of "$1").$2"

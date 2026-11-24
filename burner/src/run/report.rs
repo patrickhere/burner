@@ -459,7 +459,10 @@ fn files_lines(f: &serde_json::Value, out: &mut Vec<String>, limits: &mut Vec<St
         let exec =
             st(e, "mode").is_some_and(|m| u32::from_str_radix(m, 8).is_ok_and(|n| n & 0o111 != 0));
         if let Some(h) = st(e, "sha256").filter(|_| exec || !note.is_empty()) {
-            cols.push(format!("sha256 {}...", &h[..h.len().min(12)]));
+            cols.push(format!(
+                "sha256 {}...",
+                h.chars().take(12).collect::<String>()
+            ));
         }
         if !note.is_empty() {
             cols.push(note.into());
