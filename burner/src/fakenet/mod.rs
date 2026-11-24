@@ -31,7 +31,7 @@ const IDLE: Duration = Duration::from_secs(10);
 enum St {
     /// nothing yet that says what it is
     Sniff,
-    Http(http::Http),
+    Http(Box<http::Http>),
     /// a tls hello coming in
     Tls,
     /// tls ended with the run's CA
@@ -178,7 +178,7 @@ impl Session {
                 (_, Some(true)) => {
                     let mut h = http::Http::default();
                     let r = h.feed(&std::mem::take(&mut self.buf));
-                    self.st = St::Http(h);
+                    self.st = St::Http(Box::new(h));
                     self.answer(r, &mut st);
                     return st;
                 }
@@ -680,6 +680,44 @@ pub(crate) mod tests {
                 assert_eq!(r.cut, cut, "{apart}");
             }
         }
+    }
+
+    #[test]
+    fn requests_past_the_sixteenth_are_said() {
+        let seventeen = (1..=17)
+            .map(|i| format!("GET /{i} HTTP/1.1\r\nHost: h\r\n\r\n"))
+            .collect::<String>();
+        let check = |lines: &[Line]| {
+            let n = lines
+                .iter()
+                .filter(|l| matches!(l, Line::Http { .. }))
+                .count();
+            let first = lines.iter().find_map(|l| match l {
+                Line::First { bytes, .. } => Some(bytes.clone()),
+                _ => None,
+            });
+            assert_eq!(n, 16);
+            assert!(
+                first.is_some_and(|b| b.starts_with("GET /17 ")),
+                "{lines:?}"
+            );
+        };
+        // plain, in one read and in two
+        let (_, lines, _) = run(&[seventeen.as_bytes()]);
+        check(&lines);
+        let (a, b) = seventeen.as_bytes().split_at(seventeen.len() - 10);
+        let (_, lines, _) = run(&[a, b]);
+        check(&lines);
+        // inside tls
+        let ca = ca::tests::ca();
+        let (_, lines) = tls_run(
+            ca.clone(),
+            &[ca.cert()],
+            "h.example",
+            &[],
+            seventeen.as_bytes(),
+        );
+        check(&lines);
     }
 
     #[test]

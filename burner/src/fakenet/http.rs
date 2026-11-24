@@ -52,6 +52,9 @@ enum St {
     ChunkEnd,
     /// chunked: trailers to the empty line
     Trailer,
+    /// past the last request burner reads (the 16th, or one that asked to
+    /// close): what else comes is kept, its start, for the log at the end
+    Over,
     Done,
 }
 
@@ -65,6 +68,8 @@ pub struct Http {
     close: bool,
     /// requests finished on this connection
     pub count: usize,
+    /// the start of what came after the last request
+    after: Vec<u8>,
 }
 
 /// a whole request: what it was, its Host, and whether it's the last on
@@ -127,6 +132,7 @@ impl Default for Http {
             body_kept: Vec::new(),
             close: false,
             count: 0,
+            after: Vec::new(),
         }
     }
 }
@@ -150,12 +156,20 @@ impl Http {
         self.count += 1;
         let last = self.close || self.count >= crate::netlog::REQUESTS;
         out.done.push((r, host, last));
-        self.st = if last {
-            out.close = true;
-            St::Done
+        if last {
+            // the answer says close; whatever the guest sends after is
+            // kept until it does, so nothing it sent goes unsaid
+            self.st = St::Over;
+            let b = std::mem::take(&mut self.buf);
+            self.keep_after(&b);
         } else {
-            St::Head
-        };
+            self.st = St::Head;
+        }
+    }
+
+    fn keep_after(&mut self, b: &[u8]) {
+        let room = BODY_KEPT.saturating_sub(self.after.len());
+        self.after.extend_from_slice(&b[..room.min(b.len())]);
     }
 
     /// bytes from the guest
@@ -165,10 +179,14 @@ impl Http {
             out.close = true;
             return out;
         }
+        if matches!(self.st, St::Over) {
+            self.keep_after(b);
+            return out;
+        }
         self.buf.extend_from_slice(b);
         loop {
             match self.st {
-                St::Done => break,
+                St::Done | St::Over => break,
                 St::Head => {
                     // the request line and headers end with an empty line
                     let end = self
@@ -273,6 +291,10 @@ impl Http {
                 }
                 self.close = true;
                 self.finish(&mut out);
+                // the rest of that body isn't anything to keep: close
+                self.after.clear();
+                self.st = St::Done;
+                out.close = true;
                 break;
             }
         }
@@ -305,6 +327,7 @@ impl Http {
         let mut out = Read::default();
         match self.st {
             St::Done => {}
+            St::Over => out.raw = std::mem::take(&mut self.after),
             St::Head => {
                 let b = std::mem::take(&mut self.buf);
                 if !b.is_empty() {
@@ -499,9 +522,10 @@ mod tests {
             (done[0].0.body_bytes, done[0].0.body_start.as_str()),
             (11, "hello world")
         );
-        assert!(close);
-        // http/1.0 closes after one
-        assert!(all(b"GET / HTTP/1.0\r\n\r\n").1);
+        // the answer to the last says close; burner waits for the guest to
+        assert!(done[1].2 && !close);
+        // http/1.0 is one request
+        assert!(all(b"GET / HTTP/1.0\r\n\r\n").0[0].2);
         // not http
         let (done, close) = all(b"GET\x00 / SSH\r\n\r\n");
         assert!(done.is_empty() && close);
@@ -509,11 +533,21 @@ mod tests {
 
     #[test]
     fn caps() {
-        // keep-alive up to 16 requests, then it closes
+        // keep-alive up to 16 requests, the 16th answered with close. what
+        // the guest sent past it is kept, its start, and said at the end,
+        // however the reads came
         let one = b"GET / HTTP/1.1\r\n\r\n";
-        let (done, close) = all(&one.repeat(20));
+        let b = one.repeat(20);
+        let (done, close) = all(&b);
         assert_eq!(done.len(), 16);
-        assert!(close);
+        assert!(done[15].2 && !close);
+        for at in [0, one.len() * 16 - 3, one.len() * 17, b.len()] {
+            let mut h = Http::default();
+            h.feed(&b[..at]);
+            h.feed(&b[at..]);
+            let r = h.end();
+            assert_eq!(r.raw, one.repeat(4), "{at}");
+        }
         // headers: names lowercase, at most 32 kept, the rest cut
         let mut b = b"GET / HTTP/1.1\r\n".to_vec();
         for i in 0..40 {
