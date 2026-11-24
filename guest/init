@@ -60,9 +60,8 @@ GUEST=/usr/libexec/burner/guest
 
 # the systemctl stand-in (protocol 2): its state and its log of every call
 # in 1M of ram that's not on the scratch disk, and the stand-in on PATH
-# from there, first, as systemctl and service. on debian it's bound over
-# the empty /usr/bin/systemctl image-setup left, which apt's package
-# scripts find. /run/systemd/system says systemd runs, so debian's
+# from there, first, as systemctl and service, for the job, sudo and
+# apt's package scripts. /run/systemd/system says systemd runs, so debian's
 # package scripts call it instead of skipping the start. false when any
 # of it didn't take: the log would sit on the scratch disk out of its cap
 stand_in_setup() {
@@ -76,11 +75,12 @@ stand_in_setup() {
         && ln -s /usr/lib/burner/stand-in /run/burner/bin/systemctl \
         && ln -s /usr/lib/burner/stand-in /run/burner/bin/service \
         && mkdir -p /run/systemd/system; } 2>/dev/null || return 1
-    if [ -f /usr/bin/systemctl ] && [ ! -s /usr/bin/systemctl ]; then
-        mount --bind /usr/lib/burner/stand-in /usr/bin/systemctl 2>/dev/null || return 1
-    fi
+    # apt runs package scripts with PATH /usr/sbin:/usr/bin:/sbin:/bin: its
+    # config, from here, puts the stand-in first there too (debian)
+    printf 'DPkg::Path "/run/burner/bin:/usr/sbin:/usr/bin:/sbin:/bin";\n' > /run/burner/apt.conf || return 1
+    APT_CONFIG=/run/burner/apt.conf
     PATH=/run/burner/bin:$PATH
-    export PATH
+    export PATH APT_CONFIG
 }
 
 # $1 as lowercase hex, = when empty: how guest text goes to burner

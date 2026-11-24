@@ -40,7 +40,14 @@ install -d -m 0755 -o 1000 -g 1000 "$r/home/burner"
 # passwordless sudo: --user is for installers that won't run as root, not a
 # sandbox inside the sandbox
 install -d -m 0750 "$r/etc/sudoers.d"
-printf 'burner ALL=(ALL) NOPASSWD: ALL\n' > "$r/etc/sudoers.d/burner"
+# sudo resets PATH and the environment: in protocol 2 the stand-in's dir
+# stays first, and apt keeps the config that puts it in package scripts'
+# PATH. in protocol 1 the dir isn't there and this changes nothing
+{
+    printf 'Defaults secure_path="/run/burner/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
+    printf 'Defaults env_keep += "APT_CONFIG"\n'
+    printf 'burner ALL=(ALL) NOPASSWD: ALL\n'
+} > "$r/etc/sudoers.d/burner"
 chmod 0440 "$r/etc/sudoers.d/burner"
 if [ ! -f "$r/etc/sudoers" ]; then
     echo "image-setup: $img has no sudo, so --user runs can't sudo" >&2
@@ -68,16 +75,4 @@ fi
 if [ -f "$here/stand-in" ] && [ "${PID1:-}" != systemd ]; then
     install -d -m 0755 "$r/usr/lib/burner"
     install -m 0755 "$here/stand-in" "$r/usr/lib/burner/stand-in"
-    # apt runs package scripts with PATH /usr/sbin:/usr/bin:/sbin:/bin, so on
-    # debian protocol 2 binds the stand-in over /usr/bin/systemctl: an empty
-    # file here, not something that runs, under a dpkg diversion, so a
-    # package that ships the real one (systemd, pulled in by cron and
-    # others) puts it at systemctl.real and leaves this
-    if [ -x "$r/usr/bin/dpkg-divert" ]; then
-        chroot "$r" dpkg-divert --quiet --local --rename \
-            --divert /usr/bin/systemctl.real --add /usr/bin/systemctl \
-            || die "dpkg-divert /usr/bin/systemctl failed"
-        rm -f "$r/usr/bin/systemctl"
-        install -m 0644 /dev/null "$r/usr/bin/systemctl"
-    fi
 fi
