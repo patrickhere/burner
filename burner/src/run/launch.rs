@@ -155,7 +155,10 @@ pub fn check_fds(a: &RunArgs, t0: Instant) -> Option<ExitCode> {
         _ if a.json_mark.is_some() && a.remote.is_none() && json_target(a).is_none() => {
             "--json-mark marks the json, give --json-fd too (2 through sudo)".into()
         }
-        _ => return None,
+        _ => {
+            let cmd = if a.shell { "shell" } else { "run" };
+            format!("burner {cmd} {}: not yet", a.unbuilt()?)
+        }
     };
     // with nowhere to put the json, stderr is all that's left
     if !quiet() || !json_ok {

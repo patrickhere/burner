@@ -43,10 +43,25 @@ pub struct RunArgs {
     /// a label for burner ls
     #[arg(long)]
     tag: Option<String>,
-    /// network: none (the default), web (http/https, dns, ping) or open (any
-    /// port but mail). never the LAN
+    /// network: none (the default), web (http/https, dns, ping), open (any
+    /// port but mail) or fake (burner answers every name and port itself and
+    /// nothing leaves; fake=sni keeps burner's CA out of the VM). never the LAN
     #[arg(long)]
     net: Option<String>,
+    /// after the run, what it did: the files it created, changed and deleted,
+    /// the programs it ran, the services it asked for and where it connected.
+    /// burner log ID --report shows it again
+    #[arg(long)]
+    report: bool,
+    /// the command's stdout and stderr come back as one stream on stdout, as
+    /// before 0.4
+    #[arg(long)]
+    merge_output: bool,
+    /// run the command as the VM's burner user instead of root. sudo works
+    /// there without a password, so this is for installers that won't run as
+    /// root, not a sandbox inside the sandbox
+    #[arg(long)]
+    user: bool,
     /// the older one-line form of --json-fd: outcome, rc, exit, id and secs
     #[arg(long, value_name = "FD")]
     pub(super) status_fd: Option<i32>,
@@ -101,9 +116,14 @@ pub struct ShellArgs {
     /// at the limit
     #[arg(long)]
     ttl: Option<String>,
-    /// network: none, web or open (default web, or less if the config says so)
+    /// network: none, web, open or fake (default web, or less if the config
+    /// says so)
     #[arg(long)]
     net: Option<String>,
+    /// log in as the VM's burner user instead of root, with sudo that needs no
+    /// password
+    #[arg(long)]
+    user: bool,
     /// a label for burner ls
     #[arg(long)]
     tag: Option<String>,
@@ -209,6 +229,29 @@ impl RunArgs {
             return String::new();
         }
         command_string(&self.cmd)
+    }
+
+    /// a flag that parses but isn't built yet
+    pub(super) fn unbuilt(&self) -> Option<&'static str> {
+        self.unbuilt_guest().or_else(|| self.unbuilt_net())
+    }
+
+    /// what guest protocol 2 and the report bring
+    fn unbuilt_guest(&self) -> Option<&'static str> {
+        if self.report {
+            Some("--report")
+        } else if self.merge_output {
+            Some("--merge-output")
+        } else if self.user {
+            Some("--user")
+        } else {
+            None
+        }
+    }
+
+    /// what burner answers itself, instead of the internet
+    fn unbuilt_net(&self) -> Option<&'static str> {
+        matches!(self.net(), "fake" | "fake=sni").then_some("--net fake")
     }
 
     /// what burner -H checks here before it connects: everything that needs
@@ -335,6 +378,9 @@ pub fn shell_run_args(a: &ShellArgs) -> RunArgs {
         wait: a.wait.clone(),
         remote: a.remote.clone(),
         net: a.net.clone(),
+        report: false,
+        merge_output: false,
+        user: a.user,
         cmd: vec!["true".into()],
         shell: true,
     }
@@ -879,6 +925,43 @@ mod tests {
         assert_eq!(
             shell_run_args(&s.a).remote_argv(n, false)[3..],
             ["--wait", "1m", "debian"]
+        );
+    }
+
+    #[test]
+    fn not_yet() {
+        assert_eq!(parse(&["--", "x"]).unbuilt(), None);
+        for (args, flag) in [
+            (&["--report", "--", "x"][..], "--report"),
+            (&["--merge-output", "--", "x"], "--merge-output"),
+            (&["--user", "--", "x"], "--user"),
+            (&["--net", "fake", "--", "x"], "--net fake"),
+            (&["--net", "fake=sni", "--", "x"], "--net fake"),
+        ] {
+            assert_eq!(parse(args).unbuilt(), Some(flag), "{args:?}");
+        }
+        // anything else after fake= is a bad --net, as before
+        let bad = parse(&["--net", "fake=all", "--", "x"]);
+        assert_eq!(bad.unbuilt(), None);
+        assert!(bad.check_local().is_err());
+        #[derive(clap::Parser)]
+        struct S {
+            #[command(flatten)]
+            a: ShellArgs,
+        }
+        let sh = |args: &[&str]| {
+            let s = <S as clap::Parser>::try_parse_from(
+                std::iter::once("shell").chain(args.iter().copied()),
+            )
+            .unwrap();
+            shell_run_args(&s.a).unbuilt()
+        };
+        assert_eq!(sh(&["debian"]), None);
+        assert_eq!(sh(&["--user", "debian"]), Some("--user"));
+        assert_eq!(sh(&["--net", "fake"]), Some("--net fake"));
+        assert!(
+            <S as clap::Parser>::try_parse_from(["shell", "--report"]).is_err(),
+            "a shell's report is 0.4.1's"
         );
     }
 

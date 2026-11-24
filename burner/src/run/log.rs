@@ -27,6 +27,9 @@ pub struct LogArgs {
     /// at most this many [default: 50]
     #[arg(long, value_name = "N", requires = "list")]
     limit: Option<usize>,
+    /// the run's report again: what it changed, ran and reached
+    #[arg(long, conflicts_with = "list")]
+    report: bool,
 }
 
 const LOG_USAGE: &str = "usage: burner log [burner-xxxxxxxxxxxx] or burner log --list";
@@ -36,9 +39,17 @@ const LIST_DEFAULT: usize = 50;
 const LIST_COMMAND: usize = 60;
 
 impl LogArgs {
+    /// a flag that parses but isn't built yet
+    fn unbuilt(&self) -> Option<&'static str> {
+        self.report.then_some("burner log --report: not yet")
+    }
+
     /// burner's argv on the far end of -H. checked here: an id like
     /// -Hother would be a flag there
     pub fn remote_argv(&self) -> std::result::Result<Vec<String>, String> {
+        if let Some(why) = self.unbuilt() {
+            return Err(why.into());
+        }
         let mut v = vec!["log".to_string()];
         if self.list {
             v.push("--list".into());
@@ -61,6 +72,9 @@ impl LogArgs {
 /// burner log: a run's record and connection log, the newest of yours
 /// without an id, or with --list the runs kept
 pub fn log(cfg: &Config, a: &LogArgs) -> Result<ExitCode> {
+    if let Some(why) = a.unbuilt() {
+        return Ok(json::fail("log", EXIT_USAGE, Kind::Usage, why));
+    }
     if let Some(id) = a.id.as_deref()
         && !valid_id(id)
     {
@@ -357,6 +371,7 @@ mod tests {
             list,
             from: from.map(String::from),
             limit,
+            report: false,
         };
         assert_eq!(
             a(true, Some("-x"), Some(5), None).remote_argv().unwrap(),
@@ -369,5 +384,11 @@ mod tests {
             ["log", "burner-0123456789ab"]
         );
         assert!(a(false, None, None, Some("-Hx")).remote_argv().is_err());
+        // not built yet: refused here, never sent
+        let r = LogArgs {
+            report: true,
+            ..a(false, None, None, Some("burner-0123456789ab"))
+        };
+        assert_eq!(r.remote_argv().unwrap_err(), "burner log --report: not yet");
     }
 }
