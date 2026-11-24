@@ -1034,41 +1034,53 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    #[derive(clap::Parser)]
+    struct Sh {
+        #[command(flatten)]
+        a: ShellArgs,
+    }
+
+    fn shell_unbuilt(args: &[&str]) -> Option<&'static str> {
+        let s = <Sh as clap::Parser>::try_parse_from(
+            std::iter::once("shell").chain(args.iter().copied()),
+        )
+        .unwrap();
+        shell_run_args(&s.a).unbuilt()
+    }
+
+    // one test per side's stubs, each its owner's to change when they're built
+
     #[test]
-    fn not_yet() {
+    fn not_yet_guest() {
         assert_eq!(parse(&["--", "x"]).unbuilt(), None);
         for (args, flag) in [
             (&["--report", "--", "x"][..], "--report"),
             (&["--merge-output", "--", "x"], "--merge-output"),
             (&["--user", "--", "x"], "--user"),
-            (&["--net", "fake", "--", "x"], "--net fake"),
-            (&["--net", "fake=sni", "--", "x"], "--net fake"),
         ] {
             assert_eq!(parse(args).unbuilt(), Some(flag), "{args:?}");
+        }
+        assert_eq!(shell_unbuilt(&["debian"]), None);
+        assert_eq!(shell_unbuilt(&["--user", "debian"]), Some("--user"));
+        assert!(
+            <Sh as clap::Parser>::try_parse_from(["shell", "--report"]).is_err(),
+            "a shell's report is 0.4.1's"
+        );
+    }
+
+    #[test]
+    fn not_yet_net() {
+        for args in [
+            &["--net", "fake", "--", "x"][..],
+            &["--net", "fake=sni", "--", "x"],
+        ] {
+            assert_eq!(parse(args).unbuilt(), Some("--net fake"), "{args:?}");
         }
         // anything else after fake= is a bad --net, as before
         let bad = parse(&["--net", "fake=all", "--", "x"]);
         assert_eq!(bad.unbuilt(), None);
         assert!(bad.check_local().is_err());
-        #[derive(clap::Parser)]
-        struct S {
-            #[command(flatten)]
-            a: ShellArgs,
-        }
-        let sh = |args: &[&str]| {
-            let s = <S as clap::Parser>::try_parse_from(
-                std::iter::once("shell").chain(args.iter().copied()),
-            )
-            .unwrap();
-            shell_run_args(&s.a).unbuilt()
-        };
-        assert_eq!(sh(&["debian"]), None);
-        assert_eq!(sh(&["--user", "debian"]), Some("--user"));
-        assert_eq!(sh(&["--net", "fake"]), Some("--net fake"));
-        assert!(
-            <S as clap::Parser>::try_parse_from(["shell", "--report"]).is_err(),
-            "a shell's report is 0.4.1's"
-        );
+        assert_eq!(shell_unbuilt(&["--net", "fake"]), Some("--net fake"));
     }
 
     #[test]

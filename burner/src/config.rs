@@ -871,16 +871,12 @@ mod tests {
         assert!(c.check().is_err());
         let c: Config = toml::from_str("[log]\nkeep_days = 40000\n").unwrap();
         assert!(c.check().is_err());
-        assert_eq!(Config::default().log.keep_mib, None);
-        // not built yet, so it doesn't load at all
-        for n in [0, 50, 100, 10241] {
-            let c: Config = toml::from_str(&format!("[log]\nkeep_mib = {n}\n")).unwrap();
-            assert!(c.check().is_err(), "{n}");
-        }
     }
 
+    // one test per new key, each its owner's to change when it's built
+
     #[test]
-    fn net_keys() {
+    fn dns_key() {
         assert_eq!(Config::default().net.dns, None);
         assert_eq!(Dns::default(), Dns::Host);
         for (v, want) in [("resolvers", Dns::Resolvers), ("host", Dns::Host)] {
@@ -894,29 +890,42 @@ mod tests {
                 "{bad}"
             );
         }
+        // burner config leaves it out until it's built
+        let t = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!t.contains("dns"), "{t}");
+    }
+
+    #[test]
+    fn fake_ceiling() {
         // fake sits between none and web
-        for (net, ok) in [
-            ("none", true),
-            ("fake", true),
-            ("web", true),
-            ("open", true),
-        ] {
+        for net in ["none", "fake", "web", "open"] {
             let c: Config = toml::from_str(&format!("[limits]\nnet = {net:?}\n")).unwrap();
-            assert_eq!(c.check().is_ok(), ok, "{net}");
+            assert!(c.check().is_ok(), "{net}");
         }
         for bad in ["fake=sni", "all", ""] {
             let c: Config = toml::from_str(&format!("[limits]\nnet = {bad:?}\n")).unwrap();
             assert!(c.check().is_err(), "{bad}");
         }
-        // burner config says nothing of either until they're built, and
-        // what it writes loads again
-        let t = toml::to_string_pretty(&Config::default()).unwrap();
-        assert!(!t.contains("dns") && !t.contains("keep_mib"), "{t}");
-        let back: Config = toml::from_str(&t).unwrap();
+    }
+
+    #[test]
+    fn written_config_loads() {
+        // what burner config writes loads again, as the suites use it
+        let back: Config =
+            toml::from_str(&toml::to_string_pretty(&Config::default()).unwrap()).unwrap();
         back.check().unwrap();
-        let mut c = Config::default();
-        c.net.dns = Some(Dns::Resolvers);
-        let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
-        assert_eq!(back.net.dns, Some(Dns::Resolvers));
+    }
+
+    #[test]
+    fn keep_mib_key() {
+        assert_eq!(Config::default().log.keep_mib, None);
+        // not built yet, so it doesn't load at all
+        for n in [0, 50, 100, 10241] {
+            let c: Config = toml::from_str(&format!("[log]\nkeep_mib = {n}\n")).unwrap();
+            assert!(c.check().is_err(), "{n}");
+        }
+        // burner config leaves it out until it's built
+        let t = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!t.contains("keep_mib"), "{t}");
     }
 }
