@@ -54,7 +54,7 @@ LC_ALL=C sort -u -o "$work/index" "$work/index"
 
 for arch in x86_64 aarch64; do
     lock="$img/lock-$arch"
-    [ -f "$lock" ] || die "no lock-$arch"
+    [ -s "$lock" ] || die "no lock-$arch, or it's empty"
     case $arch in x86_64) darch=amd64 ;; aarch64) darch=arm64 ;; esac
     awk -v a="$darch" 'NF != 4 || $4 !~ /^[0-9a-f]{64}$/ || ($3 != a && $3 != "all") { bad = 1; print "bad line " NR ": " $0 } END { exit bad }' "$lock" >&2 \
         || die "lock-$arch has lines that aren't: package version $darch|all sha256"
@@ -68,7 +68,8 @@ cmp -s "$work/names-x86_64" "$work/names-aarch64" \
     || die "lock-x86_64 and lock-aarch64 don't have the same packages: $(diff "$work/names-x86_64" "$work/names-aarch64" | grep '^[<>]' | tr '\n' ' ')"
 
 if [ -n "$pin" ]; then
-    # shellcheck source=tools/pins
+    # tools/pins is checked on its own
+    # shellcheck source=/dev/null
     . "$src/tools/pins"
     grep -qxF "mmdebstrap $MMDEBSTRAP_VERSION all $MMDEBSTRAP_SHA256" "$work/index" \
         || die "the mmdebstrap tools/pins names ($MMDEBSTRAP_VERSION) isn't in $suite at $stamp with that sha256"
