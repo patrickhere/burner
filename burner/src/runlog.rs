@@ -1112,6 +1112,8 @@ mod tests {
                 ttl_secs: 600,
                 net: "web",
                 tag: None,
+                guest_proto: Some(2),
+                user: Some("root"),
             }),
             output: None,
             result_tar: None,

@@ -47,7 +47,12 @@ pub const GUEST_PROTO_MIN: u32 = 1;
 
 /// what guest init reads off the kernel line about the run, after the token
 fn guest_words(p: &Plan) -> String {
-    format!(" burner.proto={}", p.proto)
+    let mut w = format!(" burner.proto={}", p.proto);
+    // plan refused --user on an image that can't
+    if p.user && p.proto >= 2 {
+        w += " burner.user=1";
+    }
+    w
 }
 
 /// the resolvers guest init writes into the VM's resolv.conf
@@ -333,6 +338,8 @@ fn run(cfg: &Config, a: &RunArgs) -> Result<u8> {
         ttl_secs: p.ttl,
         net: p.net.name(),
         tag: Some(p.tag.clone()).filter(|t| t != "-"),
+        guest_proto: Some(p.proto),
+        user: Some(if p.user { "burner" } else { "root" }),
     });
     // the parser reads what a VM wrote, so it must never share an id with one
     #[cfg(target_os = "linux")]

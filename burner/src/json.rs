@@ -36,6 +36,8 @@ pub enum Kind {
     ResultLost,
     NotFound,
     NotOwner,
+    /// the image is from before what was asked for (--user on protocol 1)
+    OldImage,
     StillStopping,
     DoctorFailed,
     Net,

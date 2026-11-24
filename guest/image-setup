@@ -15,7 +15,8 @@ if [ ! -f "$r/etc/passwd" ] || [ ! -f "$r/etc/group" ]; then
 fi
 
 # the burner user for --user, uid and gid 1000, home /home/burner, bash when
-# there is one. its password is locked: sudo needs none (below)
+# there is one. no password works for it (*, not the locked !, which pam's
+# account check refuses sudo for): sudo needs none (below)
 has() { grep -q "^burner:" "$1"; }
 taken() { awk -F: -v id=1000 '$1 != "burner" && $3 == id { found = 1 } END { exit !found }' "$1"; }
 taken "$r/etc/passwd" && die "uid 1000 is someone else's"
@@ -24,8 +25,16 @@ sh=/bin/sh
 [ -x "$r/bin/bash" ] && sh=/bin/bash
 has "$r/etc/passwd" || echo "burner:x:1000:1000:burner:/home/burner:$sh" >> "$r/etc/passwd"
 has "$r/etc/group" || echo "burner:x:1000:" >> "$r/etc/group"
-if [ -f "$r/etc/shadow" ] && ! has "$r/etc/shadow"; then
-    echo "burner:!:20000:0:99999:7:::" >> "$r/etc/shadow"
+if [ ! -f "$r/etc/shadow" ]; then
+    # debian's minimal base has none, and pam's account check (sudo's) fails
+    # for anyone but root without an entry: one for every account, and no
+    # password works for any of them, as none did before
+    awk -F: '{ print $1 ":*:20000:0:99999:7:::" }' "$r/etc/passwd" > "$r/etc/shadow"
+    sg=$(awk -F: '$1 == "shadow" { print $3 }' "$r/etc/group")
+    chown "0:${sg:-0}" "$r/etc/shadow"
+    if [ -n "$sg" ]; then chmod 0640 "$r/etc/shadow"; else chmod 0600 "$r/etc/shadow"; fi
+elif ! has "$r/etc/shadow"; then
+    echo "burner:*:20000:0:99999:7:::" >> "$r/etc/shadow"
 fi
 install -d -m 0755 -o 1000 -g 1000 "$r/home/burner"
 # passwordless sudo: --user is for installers that won't run as root, not a

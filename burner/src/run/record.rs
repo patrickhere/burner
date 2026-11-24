@@ -94,6 +94,10 @@ pub struct VmInfo {
     pub ttl_secs: u32,
     pub net: &'static str,
     pub tag: Option<String>,
+    /// the guest protocol the run spoke, null in a record from before 0.4
+    pub guest_proto: Option<u32>,
+    /// who the job or shell ran as: root, or burner with --user
+    pub user: Option<&'static str>,
 }
 
 /// VmInfo as it's read back: its words are one of those burner writes
@@ -108,6 +112,10 @@ struct VmRead {
     ttl_secs: u32,
     net: String,
     tag: Option<String>,
+    #[serde(default)]
+    guest_proto: Option<u32>,
+    #[serde(default)]
+    user: Option<String>,
 }
 
 // by hand: a derive would want 'de: 'static for the &'static str fields
@@ -136,6 +144,12 @@ impl TryFrom<VmRead> for VmInfo {
             disk_gib: v.disk_gib,
             ttl_secs: v.ttl_secs,
             tag: v.tag,
+            guest_proto: v.guest_proto,
+            user: v
+                .user
+                .as_deref()
+                .map(|u| word(u, &["root", "burner"]))
+                .transpose()?,
         })
     }
 }
@@ -730,6 +744,8 @@ mod tests {
             ttl_secs: 600,
             net: "web",
             tag: None,
+            guest_proto: Some(2),
+            user: Some("burner"),
         });
         r.marks = [
             Some(ms(100)),
@@ -749,7 +765,7 @@ mod tests {
         assert!(f.ok() && f.reason.is_none());
         assert_eq!(
             serde_json::to_string(&f.result).unwrap(),
-            r#"{"id":"burner-3f9a1c2b7d10","outcome":"exited","rc":3,"shell_end":null,"guest_error":null,"guest_result":null,"secs":3.0,"timing_secs":{"queue":0.0,"prepare":0.5,"boot":1.6,"command":0.5,"collect":0.1,"teardown":0.3},"vm":{"img":"alpine","backend":"firecracker","vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600,"net":"web","tag":null},"output":{"bytes":1834,"live_bytes":1834,"skipped_bytes":0,"dropped":false},"result_tar":null,"network":null,"files":null,"processes":null}"#
+            r#"{"id":"burner-3f9a1c2b7d10","outcome":"exited","rc":3,"shell_end":null,"guest_error":null,"guest_result":null,"secs":3.0,"timing_secs":{"queue":0.0,"prepare":0.5,"boot":1.6,"command":0.5,"collect":0.1,"teardown":0.3},"vm":{"img":"alpine","backend":"firecracker","vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600,"net":"web","tag":null,"guest_proto":2,"user":"burner"},"output":{"bytes":1834,"live_bytes":1834,"skipped_bytes":0,"dropped":false},"result_tar":null,"network":null,"files":null,"processes":null}"#
         );
     }
 

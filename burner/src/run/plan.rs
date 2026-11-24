@@ -248,8 +248,6 @@ impl RunArgs {
             Some("--report")
         } else if self.merge_output {
             Some("--merge-output")
-        } else if self.user {
-            Some("--user")
         } else {
             None
         }
@@ -330,6 +328,9 @@ impl RunArgs {
         // only when given: a 0.3.0 far end doesn't take it
         opt("wait", self.wait.clone());
         if self.shell {
+            if self.user {
+                v.push("--user".into());
+            }
             v.push(self.img.clone());
             return v;
         }
@@ -343,6 +344,9 @@ impl RunArgs {
             },
         );
         opt("result", self.result.map(|_| "tar".into()));
+        if self.user {
+            v.push("--user".into());
+        }
         if self.no_wait {
             v.push("--no-wait".into());
         }
@@ -698,6 +702,8 @@ pub(super) struct Plan {
     /// that copy isn't this burner's init: the image may say less than this
     /// burner reads (shell ready, result/fail, result/ended)
     pub(super) legacy: bool,
+    /// --user: the job or the shell runs as the image's burner user
+    pub(super) user: bool,
     pub(super) vcpus: u32,
     pub(super) mem_mib: u32,
     pub(super) disk_gib: u32,
@@ -903,7 +909,19 @@ pub(super) fn plan(cfg: &Config, a: &RunArgs) -> Result<Plan> {
         ));
     }
     let init = image_proto(cfg, &a.img);
+    if a.user && init.proto < 2 {
+        return Err(exit(
+            EXIT_USAGE,
+            Kind::OldImage,
+            format!(
+                "image {} is from before 0.4 and has no burner user ({})",
+                a.img,
+                image_fix(&a.img)
+            ),
+        ));
+    }
     Ok(Plan {
+        user: a.user,
         proto: init.proto,
         legacy: !init.ours,
         img: a.img.clone(),
@@ -1143,12 +1161,12 @@ mod tests {
         for (args, flag) in [
             (&["--report", "--", "x"][..], "--report"),
             (&["--merge-output", "--", "x"], "--merge-output"),
-            (&["--user", "--", "x"], "--user"),
         ] {
             assert_eq!(parse(args).unbuilt(), Some(flag), "{args:?}");
         }
         assert_eq!(shell_unbuilt(&["debian"]), None);
-        assert_eq!(shell_unbuilt(&["--user", "debian"]), Some("--user"));
+        assert_eq!(shell_unbuilt(&["--user", "debian"]), None);
+        assert_eq!(parse(&["--user", "--", "x"]).unbuilt(), None);
         assert!(
             <Sh as clap::Parser>::try_parse_from(["shell", "--report"]).is_err(),
             "a shell's report is 0.4.1's"
