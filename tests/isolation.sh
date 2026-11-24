@@ -532,9 +532,12 @@ while :; do
     sleep 0.01
 done
 SH
+# sudo closes every fd past 2, so --json-fd 3 gets its fd from a root shell
+# that opens it and runs the command: json3 FILE CMD...
+json3() { local j=$1; shift; sudo sh -c 'j=$1; shift; exec "$@" 3>"$j"' sh "$j" "$@"; }
 sudo bash "$T/parser-watch.sh" > "$T/parser-seen" 2>/dev/null &
 pw=$!
-sudo burner run --img "$IMG" --result tar --json-fd 3 -- 'mkdir -p /out/d/e; for i in $(seq 200); do echo "$i" > /out/d/e/f$i; done; head -c 40000000 /dev/urandom > /out/big; echo done' </dev/null > "$T/parser.tar" 2>/dev/null 3>"$T/parser.json"; prc=$?
+json3 "$T/parser.json" burner run --img "$IMG" --result tar --json-fd 3 -- 'mkdir -p /out/d/e; for i in $(seq 200); do echo "$i" > /out/d/e/f$i; done; head -c 40000000 /dev/urandom > /out/big; echo done' </dev/null > "$T/parser.tar" 2>/dev/null; prc=$?
 sudo kill "$pw" 2>/dev/null; wait "$pw" 2>/dev/null
 base=$(sudo burner config | awk '$1 == "uid_base" {print $3}')
 pu=$(awk '{print $1}' "$T/parser-seen" | sort -u | tr '\n' ' ')

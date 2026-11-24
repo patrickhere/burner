@@ -750,6 +750,9 @@ check $? "burner's dns asks upstream in its own words: one clean question, burne
 # requests whole, https through the run's own CA. nothing leaves: a
 # witness counter after burner's forward chain sees no packet from the VM
 # subnet. ping and udp stay blocked, with rows
+# sudo closes every fd past 2, so --json-fd 3 gets its fd from a root shell
+# that opens it and runs the command: json3 FILE CMD...
+json3() { local j=$1; shift; sudo sh -c 'j=$1; shift; exec "$@" 3>"$j"' sh "$j" "$@"; }
 nft_wit() { sudo nft -f - <<'NFT'
 table inet burner_fakewit {
     chain fwd {
@@ -762,7 +765,7 @@ NFT
 sudo nft delete table inet burner_fakewit 2>/dev/null
 nft_wit
 lan=${gw:-192.168.1.1}
-sudo burner run --img "$IMG" --net fake --json-fd 3 -- "$PRE"'for t in "198.51.100.7 4444" "'"$lan"' 22" "1.1.1.1 443"; do set -- $t; timeout 6 tcp $1 $2 && echo "OPEN $1:$2" || echo "BLOCKED $1:$2"; done
+json3 "$T/fake.json" burner run --img "$IMG" --net fake --json-fd 3 -- "$PRE"'for t in "198.51.100.7 4444" "'"$lan"' 22" "1.1.1.1 443"; do set -- $t; timeout 6 tcp $1 $2 && echo "OPEN $1:$2" || echo "BLOCKED $1:$2"; done
 a=$(nslookup anything.example 2>/dev/null | sed -n "s/^Address[ 0-9]*: //p" | tail -n 1); echo "DNS $a"
 g=$(sed -n s/^nameserver.//p /etc/resolv.conf | head -n 1); echo "GW $g"
 timeout 6 tcp $g 29217 && echo "DIRECT open" || echo "DIRECT blocked"
@@ -771,7 +774,7 @@ echo "HTTPS $(curl -s -m 8 -o /dev/null -w "%{http_code}" https://github.com/bur
 echo "CA $(sha256sum /usr/local/share/ca-certificates/burner-run.crt 2>/dev/null | head -c 8)"
 command -v nc >/dev/null && { (printf "GET /left-open HTTP/1.1\r\nHost: o.example\r\n"; sleep 20) | nc 198.51.100.4 80 >/dev/null 2>&1 & sleep 1; echo LEFT; }
 ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 && echo "PING open" || echo "PING blocked"
-printf x | udp 1.1.1.1 123; echo done' </dev/null > "$T/fake.txt" 2> "$T/fake.err" 3> "$T/fake.json"; frc=$?
+printf x | udp 1.1.1.1 123; echo done' </dev/null > "$T/fake.txt" 2> "$T/fake.err"; frc=$?
 wit=$(sudo nft list table inet burner_fakewit 2>/dev/null | sed -n 's/.*counter packets \([0-9]*\).*/\1/p')
 sudo nft delete table inet burner_fakewit 2>/dev/null
 python3 -I - "$T/fake.json" "$T/fake.txt" <<'PY'
@@ -810,7 +813,7 @@ r=$?
   && grep -q '^burner:   caught: ' "$T/fake.err"
 check $? "fake: every name and tcp connection answered by burner, http and https through the run's CA logged, ping, udp and the gateway's own fake port blocked, nothing left (witness ${wit:-unread})" "rc=$frc witness=$wit $(tr '\n' ' ' < "$T/fake.txt" | head -c 300) $(grep '^burner: ' "$T/fake.err" | tr '\n' ' ' | head -c 300)"
 # fake=sni says so in the log
-sudo burner run --img "$IMG" --net fake=sni --json-fd 3 -- 'curl -s -m 8 -o /dev/null https://example.com; echo "HTTPS $?"; [ -e /job/ca.pem ] && echo "CA there"' </dev/null > "$T/sni.txt" 2>/dev/null 3> "$T/sni.json"
+json3 "$T/sni.json" burner run --img "$IMG" --net fake=sni --json-fd 3 -- 'curl -s -m 8 -o /dev/null https://example.com; echo "HTTPS $?"; [ -e /job/ca.pem ] && echo "CA there"' </dev/null > "$T/sni.txt" 2>/dev/null
 python3 -I - "$T/sni.json" "$T/sni.txt" <<'PY'
 import json, sys
 r = json.load(open(sys.argv[1]))["result"]
