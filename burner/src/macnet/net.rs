@@ -638,18 +638,55 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
 }
 
 impl Gw<'_> {
-    /// macnet is going: frames still queued or already read are taken
-    /// through smoltcp to the sessions first (the VM is gone, so that's all
-    /// there will be),
-    /// then every caught connection still open says what it was in the
-    /// middle of and what it carried, so the log can be whole
+    /// macnet is going and the VM is gone, so what's queued on its socket
+    /// or read but not yet through smoltcp is all there will be: it's taken
+    /// through to the dns and the caught connections first (what goes back
+    /// to the VM is dropped, nobody's there to take it). then every caught
+    /// connection still open says what it was in the middle of and what it
+    /// carried, so the log can be whole. past LAST_FRAMES, or with frames
+    /// smoltcp wouldn't take, the log says a record was lost
     fn fakes_done(&mut self) {
+        const LAST_FRAMES: usize = 1 << 16;
         let mut buf = vec![0u8; 65536];
-        for _ in 0..4 {
-            // frames still queued from a VM that's gone, if any
-            let _ = self.read_vm(&mut buf);
+        let (mut frames, mut more) = (0usize, true);
+        while more && frames < LAST_FRAMES {
+            more = false;
+            for _ in 0..RX_BATCH {
+                // SAFETY: recv into a buffer we own, never waiting
+                let n = unsafe {
+                    libc::recv(
+                        self.vm,
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if n > 0 {
+                    frames += 1;
+                    more = true;
+                    self.ingress(&buf[..n as usize]);
+                } else if !(n < 0 && io::Error::last_os_error().kind() == ErrorKind::Interrupted) {
+                    break;
+                }
+            }
+            self.dev.tx.clear();
             self.poll();
+            self.dns_out();
             self.locals();
+            self.dev.tx.clear();
+        }
+        // what smoltcp still holds, a few more turns
+        for _ in 0..8 {
+            if self.dev.rx.is_empty() {
+                break;
+            }
+            self.dev.tx.clear();
+            self.poll();
+            self.dns_out();
+            self.locals();
+        }
+        if more || !self.dev.rx.is_empty() {
+            self.events.lost += 1;
         }
         let now = StdInstant::now();
         let Gw { locals, events, .. } = self;
