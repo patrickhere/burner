@@ -2,6 +2,9 @@
 # burner guest init (pid 1). everything here runs inside the VM.
 # drives: vda base (ro), vdb scratch ext4 (rw), vdc job tar (raw, ro), vdd result tar (raw, rw)
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# the systemctl stand-in, once protocol 2 set it up: the job's and the
+# shell's namespaces run this script again, and get it too
+if [ -d /run/burner/bin ]; then PATH=/run/burner/bin:$PATH; fi
 export PATH
 # how this init talks to the host (console markers, /result layout). burner
 # passes the one it picked off the image's init copy, and this init speaks
@@ -55,20 +58,29 @@ console_dev() {
 # the image's burner-guest helper, when it was built with one
 GUEST=/usr/libexec/burner/guest
 
-# the systemctl stand-in's state and its log of every call (protocol 2), in
-# 1M of ram that's not on the scratch disk. /run/systemd/system says systemd
-# runs, so debian's package scripts call systemctl (the stand-in) instead of
-# skipping the start. false when the tmpfs didn't mount: the log would sit
-# on the scratch disk out of its cap, and a run doesn't go on then
+# the systemctl stand-in (protocol 2): its state and its log of every call
+# in 1M of ram that's not on the scratch disk, and the stand-in on PATH
+# from there, first, as systemctl and service. on debian it's bound over
+# the empty /usr/bin/systemctl image-setup left, which apt's package
+# scripts find. /run/systemd/system says systemd runs, so debian's
+# package scripts call it instead of skipping the start. false when any
+# of it didn't take: the log would sit on the scratch disk out of its cap
 stand_in_setup() {
-    mkdir -p /run/burner /run/systemd/system
+    [ -x /usr/lib/burner/stand-in ] || return 0
+    mkdir -p /run/burner || return 1
     mount -t tmpfs -o size=1m,mode=1777 tmpfs /run/burner 2>/dev/null || return 1
-    # root's calls and the burner user's (--user) go in the one log
-    : > /run/burner/services
-    chmod 0666 /run/burner/services
-    # no sticky bit: a flag root set, the burner user can clear
-    mkdir -p /run/burner/units
-    chmod 0777 /run/burner/units
+    # root's calls and the burner user's (--user) go in the one log; no
+    # sticky bit on units/, so a flag root set the burner user can clear
+    { : > /run/burner/services && chmod 0666 /run/burner/services \
+        && mkdir -p /run/burner/units /run/burner/bin && chmod 0777 /run/burner/units \
+        && ln -s /usr/lib/burner/stand-in /run/burner/bin/systemctl \
+        && ln -s /usr/lib/burner/stand-in /run/burner/bin/service \
+        && mkdir -p /run/systemd/system; } 2>/dev/null || return 1
+    if [ -f /usr/bin/systemctl ] && [ ! -s /usr/bin/systemctl ]; then
+        mount --bind /usr/lib/burner/stand-in /usr/bin/systemctl 2>/dev/null || return 1
+    fi
+    PATH=/run/burner/bin:$PATH
+    export PATH
 }
 
 # $1 as lowercase hex, = when empty: how guest text goes to burner
@@ -331,8 +343,12 @@ shell_mode() {
         return 1
     }
     ti "$term" || ! ti xterm-256color || term=xterm-256color
-    # the stand-in answers in a shell too; you see what it says there
-    grep -q 'burner\.proto=2' /proc/cmdline && stand_in_setup
+    # the stand-in answers in a shell too; you see what it says there. one
+    # that can't be set up stops the shell, as it stops a run
+    if grep -q 'burner\.proto=2' /proc/cmdline && ! stand_in_setup; then
+        echo "burner-init: the systemctl stand-in couldn't be set up" > "$con"
+        halt
+    fi
     # --user: the login shell is the burner user's, in its home
     user=""
     grep -q 'burner\.user=1' /proc/cmdline && user=burner
@@ -422,7 +438,7 @@ start_result() {
     C=/result/chunks; mkdir -p "$C"
     echo "${proto:-$PROTO}" > /result/proto
     if [ "$proto" = 2 ]; then
-        stand_in_setup || setup_failed="the systemctl stand-in's tmpfs didn't mount"
+        stand_in_setup || setup_failed="the systemctl stand-in couldn't be set up"
     fi
 
     # raw console: no \n -> \r\n, so the live bytes match the log exactly

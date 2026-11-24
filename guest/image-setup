@@ -62,20 +62,22 @@ else
     echo "image-setup: $img is built without the burner-guest helper (BURNER_GUEST=path), so --report can't list its files or processes" >&2
 fi
 
-# the systemctl stand-in, never on an image whose pid 1 is systemd
+# the systemctl stand-in, never on an image whose pid 1 is systemd. it's
+# only a file here: guest init puts it on PATH for protocol 2 runs and
+# shells, so an image booted as protocol 1 has the commands it had before
 if [ -f "$here/stand-in" ] && [ "${PID1:-}" != systemd ]; then
-    install -d -m 0755 "$r/usr/lib/burner" "$r/usr/local/bin" "$r/usr/local/sbin"
+    install -d -m 0755 "$r/usr/lib/burner"
     install -m 0755 "$here/stand-in" "$r/usr/lib/burner/stand-in"
-    ln -sf /usr/lib/burner/stand-in "$r/usr/local/bin/systemctl"
-    ln -sf /usr/lib/burner/stand-in "$r/usr/local/sbin/service"
     # apt runs package scripts with PATH /usr/sbin:/usr/bin:/sbin:/bin, so on
-    # debian the stand-in is /usr/bin/systemctl too, under a dpkg diversion:
-    # a package that ships the real one (systemd, pulled in by cron and
-    # others) puts it at systemctl.real and leaves the stand-in
+    # debian protocol 2 binds the stand-in over /usr/bin/systemctl: an empty
+    # file here, not something that runs, under a dpkg diversion, so a
+    # package that ships the real one (systemd, pulled in by cron and
+    # others) puts it at systemctl.real and leaves this
     if [ -x "$r/usr/bin/dpkg-divert" ]; then
         chroot "$r" dpkg-divert --quiet --local --rename \
             --divert /usr/bin/systemctl.real --add /usr/bin/systemctl \
             || die "dpkg-divert /usr/bin/systemctl failed"
-        ln -sf /usr/lib/burner/stand-in "$r/usr/bin/systemctl"
+        rm -f "$r/usr/bin/systemctl"
+        install -m 0644 /dev/null "$r/usr/bin/systemctl"
     fi
 fi

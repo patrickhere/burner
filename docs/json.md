@@ -112,7 +112,7 @@ with `--report`, `result.files` is what the job left on its scratch disk, as an 
 | `started`, `programs`, `lost`, `not_listed` | exec events seen, distinct programs, events the guest kernel dropped, and execs gone before the listener could read them (above 0 means `complete` is false), events past the listener's 20,000 |
 | `execs[]` | folded by `exe` and `argv`: `t` is the first one's, in seconds since the job started by the guest's clock, `count` how many, `uid`, `pid`, `ppid` and `exit` the first one's (`exit` null when it was still running or the exit was lost). at most 1,000 rows, the first seen, plus every row that ran as a uid other than the job's. argv at most 64 arguments of 256 characters |
 | `left_running[]` | what guest init stopped after the job exited, `exe` and `argv`, at most 100 |
-| `services[]` | every call to the stand-in (`/usr/local/bin/systemctl`, `service`): `t`, `tool`, `argv` (after the tool), `uid`, `source` (`stand-in`, or `systemd` on an image with systemd as pid 1), `states` (`asked` for a call that would change something). at most 500 |
+| `services[]` | every call to the stand-in (`systemctl` and `service` on a 0.4 image's PATH): `t`, `tool`, `argv` (after the tool), `uid`, `source` (`stand-in`, or `systemd` on an image with systemd as pid 1), `states` (`asked` for a call that would change something). at most 500 |
 
 `timing_secs.inspect` is the inspector VM, boot to parse, null without one. a run whose stand-in got calls also says so without `--report`: one line on stderr and a warning of kind `services`. a report that couldn't see something is a warning of kind `report`, never a failure, and never changes the exit code.
 
