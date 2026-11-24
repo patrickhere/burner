@@ -1,10 +1,16 @@
 //! the host side's fuzz checks: what burner run, the -H client and the
 //! network log's producers parse
 
-use super::Check;
-use crate::result::accept_meta;
+use std::io::Cursor;
 
-pub const TARGETS: &[(&str, Check)] = &[("meta_json", meta_json)];
+use super::Check;
+use crate::result::{self, Layout, Meta, accept_meta};
+
+pub const TARGETS: &[(&str, Check)] = &[
+    ("meta_json", meta_json),
+    ("result_tar", result_tar),
+    ("result_clean", result_clean),
+];
 
 /// the parser child's answer on stdout, as the parent reads it: at most 64K
 /// of utf-8, anything else is already an error there
@@ -29,5 +35,240 @@ pub fn meta_json(data: &[u8]) {
     }
     for w in [&m.fail, &m.ended].into_iter().flatten() {
         assert!(w.len() <= 16 && w.bytes().all(|b| b.is_ascii_lowercase()));
+    }
+}
+
+/// a raw tar header's size field, read the way prescan reads it
+fn octal(f: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(f)
+        .ok()?
+        .trim_matches(|c| c == ' ' || c == '\0');
+    if s.is_empty() {
+        return Some(0);
+    }
+    u64::from_str_radix(s, 8).ok()
+}
+
+/// where prescan finds headers in a tar it took: each member's header, the
+/// size field saying how far the next one is
+fn header_starts(data: &[u8]) -> Vec<u64> {
+    let (mut off, mut v) = (0usize, Vec::new());
+    while off + 512 <= data.len() {
+        let h = &data[off..off + 512];
+        if h.iter().all(|&b| b == 0) {
+            break;
+        }
+        v.push(off as u64);
+        let size = octal(&h[124..136]).expect("prescan took this size") as usize;
+        off += 512 + size.div_ceil(512) * 512;
+    }
+    v
+}
+
+/// one member of a tar burner wrote
+#[derive(Debug, PartialEq)]
+struct Member {
+    name: String,
+    dir: bool,
+    body: Vec<u8>,
+}
+
+/// a tar the parser wrote, read back: only regular files and directories,
+/// named rc, log.txt, out or out/..., every part plain, no links, no pax
+/// records, under the size cap. the raw headers are 0, 5 and the GNU long
+/// names the tar crate writes for names past 100 bytes
+fn clean_members(tar_bytes: &[u8]) -> Vec<Member> {
+    let mut off = 0;
+    while off + 512 <= tar_bytes.len() {
+        let h = &tar_bytes[off..off + 512];
+        if h.iter().all(|&b| b == 0) {
+            break;
+        }
+        assert!(matches!(h[156], b'0' | b'5' | b'L'), "type {:?}", h[156]);
+        let size = octal(&h[124..136]).expect("a size the tar crate wrote") as usize;
+        off += 512 + size.div_ceil(512) * 512;
+    }
+    let mut ar = tar::Archive::new(Cursor::new(tar_bytes));
+    let (mut v, mut total) = (Vec::new(), 0u64);
+    for e in ar.entries().expect("a tar the tar crate wrote") {
+        let mut e = e.expect("a member the tar crate wrote");
+        let kind = e.header().entry_type();
+        assert!(kind.is_file() || kind.is_dir(), "{kind:?}");
+        let path = e.path().expect("a path").into_owned();
+        assert!(
+            path.components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "{path:?}"
+        );
+        let name = path
+            .to_str()
+            .expect("utf-8, as clean_name wants")
+            .to_string();
+        assert!(
+            name == "rc" || name == "log.txt" || name == "out" || name.starts_with("out/"),
+            "{name}"
+        );
+        assert!(!kind.is_dir() || name == "out" || name.starts_with("out/"));
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut e, &mut body).expect("its body");
+        total += body.len() as u64;
+        v.push(Member {
+            name,
+            dir: kind.is_dir(),
+            body,
+        });
+    }
+    assert!(total <= result::RESULT_SIZE + (4 << 20));
+    v
+}
+
+/// walk a tar as `layout`, with a clean tar written. None when the parser
+/// refuses it, as the run would
+fn walk(data: &[u8], layout: Layout) -> Option<(Vec<u8>, Vec<u8>, Meta)> {
+    let mut src = Cursor::new(data);
+    result::prescan(&mut src, data.len() as u64).ok()?;
+    let starts = header_starts(data);
+    // every member the tar crate reads starts at a header prescan saw: the
+    // two never disagree on where one ends
+    let mut ar = tar::Archive::new(Cursor::new(data));
+    if let Ok(entries) = ar.entries() {
+        for e in entries {
+            let Ok(e) = e else { break };
+            assert!(
+                starts.contains(&e.raw_header_position()),
+                "a member at {} prescan never saw",
+                e.raw_header_position()
+            );
+        }
+    }
+    let (mut log, mut meta) = (Vec::new(), Meta::default());
+    let mut b = tar::Builder::new(Vec::new());
+    result::walk_layout(Cursor::new(data), &mut log, Some(&mut b), &mut meta, layout).ok()?;
+    Some((b.into_inner().expect("a Vec takes it"), log, meta))
+}
+
+/// the rc member, when the clean tar has one, matches what the parser read
+fn rc_member_matches(m: &[Member], meta: &Meta) {
+    match m.iter().find(|m| m.name == "rc") {
+        Some(rc) => assert_eq!(
+            Some(format!("{}\n", meta.rc.expect("an rc member means an rc"))),
+            String::from_utf8(rc.body.clone()).ok()
+        ),
+        None => assert!(meta.rc.is_none()),
+    }
+}
+
+/// what the -H client does with a clean tar: parse it again, as Clean. it
+/// comes out the same, but for an rc out of range (the guest's words, which
+/// accept_meta refuses either way)
+fn rechecks_the_same(clean: &[u8], first: &[Member], meta: &Meta) {
+    let (again, log, meta2) =
+        walk(clean, Layout::Clean).expect("the client takes what the parser wrote");
+    let second = clean_members(&again);
+    let keep = |v: &[Member]| -> Vec<(String, bool, usize)> {
+        v.iter()
+            .filter(|m| m.name != "rc" || meta.rc.is_some_and(|rc| (0..=255).contains(&rc)))
+            .map(|m| (m.name.clone(), m.dir, m.body.len()))
+            .collect()
+    };
+    assert_eq!(keep(first), keep(&second));
+    let log1 = first.iter().find(|m| m.name == "log.txt").map(|m| &m.body);
+    assert_eq!(log1.map_or(&[][..], |b| b.as_slice()), log.as_slice());
+    if meta.rc.is_some_and(|rc| (0..=255).contains(&rc)) {
+        assert_eq!(meta.rc, meta2.rc);
+    }
+}
+
+/// a guest's result disk, as the parser child reads it. what it writes is a
+/// clean tar the client takes again unchanged
+pub fn result_tar(data: &[u8]) {
+    let Some((clean, log, meta)) = walk(data, Layout::Guest) else {
+        return;
+    };
+    let m = clean_members(&clean);
+    assert!(log.len() as u64 <= result::LOG_CAP);
+    let log_member = m.iter().find(|m| m.name == "log.txt");
+    assert_eq!(
+        log_member.map_or(&[][..], |m| m.body.as_slice()),
+        log.as_slice()
+    );
+    rc_member_matches(&m, &meta);
+    rechecks_the_same(&clean, &m, &meta);
+}
+
+/// a clean tar from a far end, as the -H client reads it
+pub fn result_clean(data: &[u8]) {
+    let Some((clean, _, meta)) = walk(data, Layout::Clean) else {
+        return;
+    };
+    let m = clean_members(&clean);
+    rc_member_matches(&m, &meta);
+    rechecks_the_same(&clean, &m, &meta);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    /// the host targets on stable, without libFuzzer: each seed mutated at
+    /// random for BURNER_SOAK rounds a target (2000 if unset). not coverage
+    /// guided, a quick look before the nightly runs.
+    /// `cargo test -p burnervm --lib soak -- --ignored`
+    #[test]
+    #[ignore]
+    fn soak() {
+        let rounds: usize = std::env::var("BURNER_SOAK")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(2000);
+        let only = std::env::var("BURNER_SOAK_TARGET").ok();
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = move |n: usize| -> usize {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n.max(1) as u64) as usize
+        };
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fuzz/seeds");
+        for (name, check) in super::TARGETS {
+            if only.as_deref().is_some_and(|o| o != *name) {
+                continue;
+            }
+            let mut seeds: Vec<Vec<u8>> = std::fs::read_dir(dir.join(name))
+                .unwrap()
+                .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+                .collect();
+            seeds.sort();
+            for _ in 0..rounds {
+                let mut d = seeds[rnd(seeds.len())].clone();
+                for _ in 0..1 + rnd(8) {
+                    let at = rnd(d.len() + 1);
+                    match rnd(6) {
+                        0 if !d.is_empty() => {
+                            let i = at.min(d.len() - 1);
+                            d[i] ^= 1 << rnd(8)
+                        }
+                        1 => d.insert(at, rnd(256) as u8),
+                        2 if at < d.len() => {
+                            d.remove(at);
+                        }
+                        3 => {
+                            let o = &seeds[rnd(seeds.len())];
+                            let from = rnd(o.len() + 1);
+                            let to = from + rnd(o.len() - from + 1);
+                            d.splice(at..at, o[from..to].iter().copied());
+                        }
+                        4 if !d.is_empty() => {
+                            let i = at.min(d.len() - 1);
+                            d[i] = b"\0\n\x1b[;0123456789?:mBbu"[rnd(21)]
+                        }
+                        _ => d.truncate(at),
+                    }
+                }
+                if std::panic::catch_unwind(|| check(&d)).is_err() {
+                    panic!("{name}: fails on {:02x?}", d);
+                }
+            }
+        }
     }
 }

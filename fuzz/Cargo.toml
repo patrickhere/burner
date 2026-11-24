@@ -27,6 +27,20 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "result_tar"
+path = "fuzz_targets/result_tar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "result_clean"
+path = "fuzz_targets/result_clean.rs"
+test = false
+doc = false
+bench = false
+
 # the guest side's and the report's go under this one, each calling
 # burnervm::fuzzcheck::guest
 
