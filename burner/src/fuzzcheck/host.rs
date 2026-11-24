@@ -3,13 +3,18 @@
 
 use std::io::Cursor;
 
+use std::time::Instant;
+
 use super::Check;
+use crate::output::{Screen, TermFilter, TtyEscape, escape_controls, escape_for};
 use crate::result::{self, Layout, Meta, accept_meta};
 
 pub const TARGETS: &[(&str, Check)] = &[
     ("meta_json", meta_json),
     ("result_tar", result_tar),
     ("result_clean", result_clean),
+    ("term_filter", term_filter),
+    ("tty_escape", tty_escape),
 ];
 
 /// the parser child's answer on stdout, as the parent reads it: at most 64K
@@ -206,12 +211,176 @@ pub fn result_clean(data: &[u8]) {
     rechecks_the_same(&clean, &m, &meta);
 }
 
+/// the first byte says how many cut points follow (at most 7), each a byte
+/// scaled to what's left: that's fed whole, and fed in those pieces
+fn cuts(data: &[u8]) -> (Vec<&[u8]>, &[u8]) {
+    let Some((&n, rest)) = data.split_first() else {
+        return (Vec::new(), data);
+    };
+    let n = (n as usize % 8).min(rest.len());
+    let (c, body) = rest.split_at(n);
+    let mut at: Vec<usize> = c.iter().map(|&b| b as usize * body.len() / 255).collect();
+    at.sort_unstable();
+    let mut pieces = Vec::new();
+    let mut from = 0;
+    for a in at.into_iter().chain([body.len()]) {
+        pieces.push(&body[from..a]);
+        from = a;
+    }
+    (pieces, body)
+}
+
+/// what a terminal could do with bytes the filter let out, read without the
+/// filter's own code: text, the few controls it keeps, and only the
+/// sequences its allowlist names. no OSC, DCS, APC, PM or SOS ever, no C1
+/// control in any form, no query, nothing unfinished
+fn terminal_safe(out: &[u8], ascii: bool) {
+    let text = std::str::from_utf8(out).expect("the filter only lets whole utf-8 out");
+    for c in text.chars() {
+        assert!(!('\u{80}'..='\u{9f}').contains(&c), "C1 {c:?}");
+        assert!(!ascii || c.is_ascii(), "{c:?} on an ascii terminal");
+    }
+    const MODES: &[u32] = &[1, 7, 12, 25, 1048, 1049, 2004];
+    let mut i = 0;
+    while i < out.len() {
+        let b = out[i];
+        i += 1;
+        if b == 0x7f {
+            panic!("DEL let out");
+        }
+        if b >= 0x20 {
+            continue;
+        }
+        if b != 0x1b {
+            assert!(b"\t\n\x0b\x0c\r\x08\x07".contains(&b), "control {b:#x}");
+            continue;
+        }
+        let next = *out.get(i).expect("a lone ESC at the end");
+        i += 1;
+        match next {
+            b'7' | b'8' | b'M' | b'=' | b'>' => {}
+            b'(' | b')' => {
+                let set = *out.get(i).expect("a charset without its final");
+                i += 1;
+                assert!(set == b'B' || set == b'0', "charset {set:#x}");
+            }
+            b'[' => {
+                let start = i;
+                while i < out.len() && (0x30..=0x3f).contains(&out[i]) {
+                    i += 1;
+                }
+                let params = &out[start..i];
+                let fin = *out.get(i).expect("a CSI without its final");
+                i += 1;
+                assert!((0x40..=0x7e).contains(&fin), "CSI {params:?} then {fin:#x}");
+                let p = std::str::from_utf8(params).expect("ascii");
+                if let Some(modes) = p.strip_prefix('?') {
+                    assert!(fin == b'h' || fin == b'l', "?{modes}{}", fin as char);
+                    for m in modes.split(';') {
+                        let n: u32 = m.parse().expect("a mode number");
+                        assert!(MODES.contains(&n), "mode {n}");
+                    }
+                    continue;
+                }
+                assert!(
+                    p.bytes()
+                        .all(|c| c.is_ascii_digit() || c == b';' || c == b':'),
+                    "CSI {p:?}{}",
+                    fin as char
+                );
+                match fin {
+                    b'h' | b'l' => assert_eq!(p, "4"),
+                    b'J' => assert!(matches!(p, "" | "0" | "1" | "2"), "ED {p}"),
+                    // at most 16 parameters, the linux console's limit
+                    b'm' => assert!(p.split(';').count() <= 16, "SGR {p}"),
+                    _ => assert!(
+                        b"@ABCDEFGHIJKLMPSTXZ`adefr".contains(&fin),
+                        "CSI final {}",
+                        fin as char
+                    ),
+                }
+            }
+            _ => panic!("ESC {next:#x} let out"),
+        }
+    }
+}
+
+/// a shell's output through the terminal filter: the same however the
+/// reads cut it, safe for the caller's terminal, unchanged by a second
+/// pass, and never much longer than what came in. the screen tracker
+/// takes it, and its reset leaves the alt screen and bracketed paste off
+pub fn term_filter(data: &[u8]) {
+    let Some((&flags, data)) = data.split_first() else {
+        return;
+    };
+    let ascii = flags & 1 == 1;
+    let (pieces, body) = cuts(data);
+    let now = Instant::now();
+    let whole = TermFilter::new(ascii).feed_at(body, now);
+    let mut f = TermFilter::new(ascii);
+    let split: Vec<u8> = pieces.iter().flat_map(|p| f.feed_at(p, now)).collect();
+    assert_eq!(whole, split, "where the reads were cut changed the output");
+    terminal_safe(&whole, ascii);
+    assert_eq!(
+        TermFilter::new(ascii).feed_at(&whole, now),
+        whole,
+        "a second pass changed it"
+    );
+    assert!(
+        whole.len() <= 2 * body.len() + 16,
+        "{} from {}",
+        whole.len(),
+        body.len()
+    );
+    let mut s = Screen::default();
+    s.feed(&whole);
+    let reset = s.reset();
+    terminal_safe(&reset, true);
+    s.feed(&reset);
+    assert!(!s.paste(), "bracketed paste still on after the reset");
+    assert!(
+        !s.reset().windows(8).any(|w| w == b"\x1b[?1049l"),
+        "still on the alt screen after the reset"
+    );
+}
+
+/// guest bytes escaped for a terminal that isn't the guest's (the -H
+/// client, burner log, messages): valid utf-8, no control but tab, newline
+/// and a carriage return before one, no C1, ascii only for an ascii
+/// terminal, and the stream version cuts nothing differently
+pub fn tty_escape(data: &[u8]) {
+    let Some((&flags, data)) = data.split_first() else {
+        return;
+    };
+    let (pieces, body) = cuts(data);
+    for ascii in [false, true] {
+        let e = escape_for(body, ascii);
+        let s = std::str::from_utf8(&e).expect("escaped is utf-8");
+        let mut it = s.chars().peekable();
+        while let Some(c) = it.next() {
+            match c {
+                '\t' | '\n' => {}
+                '\r' => assert_eq!(it.peek(), Some(&'\n'), "a lone CR"),
+                c => {
+                    assert!(!c.is_control(), "{c:?}");
+                    assert!(!ascii || c.is_ascii(), "{c:?}");
+                }
+            }
+        }
+    }
+    let mut t = TtyEscape::default();
+    let mut split: Vec<u8> = pieces.iter().flat_map(|p| t.feed(p)).collect();
+    split.extend(t.finish());
+    assert_eq!(split, escape_controls(body), "flags {flags}");
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     /// the host targets on stable, without libFuzzer: each seed mutated at
-    /// random for BURNER_SOAK rounds a target (2000 if unset). not coverage
+    /// random for BURNER_SOAK rounds a target (2000 if unset), from
+    /// BURNER_SOAK_SEED, only BURNER_SOAK_TARGET if set. not coverage
     /// guided, a quick look before the nightly runs.
     /// `cargo test -p burnervm --lib soak -- --ignored`
     #[test]
@@ -222,7 +391,11 @@ mod tests {
             .and_then(|n| n.parse().ok())
             .unwrap_or(2000);
         let only = std::env::var("BURNER_SOAK_TARGET").ok();
-        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut x: u64 = std::env::var("BURNER_SOAK_SEED")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0x9e37_79b9_7f4a_7c15)
+            | 1;
         let mut rnd = move |n: usize| -> usize {
             x ^= x << 13;
             x ^= x >> 7;
