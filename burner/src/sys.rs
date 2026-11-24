@@ -1074,6 +1074,12 @@ mod lock_held_tests {
         assert!(lock_held(&p).unwrap());
         assert!(lock_held(&p).unwrap(), "checking takes nothing away");
         drop(f);
+        // a child another test forks meanwhile holds a copy of the fd until
+        // it execs, so give that a moment
+        let until = Instant::now() + Duration::from_secs(2);
+        while lock_held(&p).unwrap() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(!lock_held(&p).unwrap(), "let go with its fd");
         let other = base.join("other");
         fs::write(&other, "").unwrap();
