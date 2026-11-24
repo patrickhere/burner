@@ -294,10 +294,7 @@ pub fn child_main(mode: &str) -> ExitCode {
     // everything that needs more than the fds themselves happens before the
     // sandbox goes on: the checks above, and the keys every HashSet is seeded from
     let _ = std::collections::hash_map::RandomState::new();
-    // no user of its own to run as on macOS, so a sandbox with no rights past
-    // the fds it was handed keeps a parser bug away from your files and the net
-    #[cfg(target_os = "macos")]
-    if let Err(e) = crate::macnet::sandbox::apply(crate::macnet::sandbox::NOTHING) {
+    if let Err(e) = confine() {
         eprintln!("burner: {e}");
         return ExitCode::from(2);
     }
@@ -334,6 +331,16 @@ pub fn child_main(mode: &str) -> ExitCode {
     }
     println!("{}", serde_json::to_string(&meta).unwrap_or_default());
     ExitCode::SUCCESS
+}
+
+/// what the parser child gives up before it reads a byte the guest wrote.
+/// no user of its own to run as on macOS, so a sandbox with no rights past
+/// the fds it was handed keeps a parser bug away from your files and the
+/// net. on linux it's already a user of its own (parse_inner)
+fn confine() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    crate::macnet::sandbox::apply(crate::macnet::sandbox::NOTHING).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn fatal(msg: &str) -> io::Error {
