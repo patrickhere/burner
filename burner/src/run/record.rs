@@ -333,9 +333,9 @@ pub struct Service {
     pub uid: Option<u32>,
     /// stand-in or systemd: who's telling
     pub source: String,
-    /// what it got to: asked, enabled, running or failed. null when the
-    /// source doesn't say
-    pub state: Option<String>,
+    /// what it got to, as many as apply: asked, enabled, running, failed.
+    /// empty when the source doesn't say
+    pub states: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -767,10 +767,15 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<Files>(&j).unwrap(), f);
         let s: Service = serde_json::from_str(
-            r#"{"t":31.5,"tool":"systemctl","argv":["enable","--now","x"],"uid":0,"source":"stand-in","state":null}"#,
+            r#"{"t":31.5,"tool":"systemctl","argv":["enable","--now","x"],"uid":0,"source":"stand-in","states":["asked"]}"#,
         )
         .unwrap();
         assert_eq!((s.source.as_str(), s.argv.len()), ("stand-in", 3));
+        let s: Service = serde_json::from_str(
+            r#"{"t":null,"tool":"systemd","argv":["ollama.service"],"uid":null,"source":"systemd","states":["enabled","running"]}"#,
+        )
+        .unwrap();
+        assert_eq!(s.states, ["enabled", "running"]);
         // the record reads back strictly
         assert!(
             serde_json::from_str::<Running>(r#"{"exe":"/bin/sleep","argv":[],"pid":3}"#).is_err()
