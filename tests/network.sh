@@ -703,6 +703,47 @@ grep -qx 'rc=125' "$T/gwkill.txt" && grep -q "burner's dns stopped, VM stopped" 
   && [ -z "$(pgrep -f -- ' __gateway ')" ]
 check $? "a dead burner dns stops its VM (125)" "$(tr '\n' ' ' < "$T/gwkill.txt") left=$(pgrep -af -- ' __gateway ' | tr '\n' ' ')"
 
+# what upstream gets from burner's dns: a recorder on 127.0.0.77:53 as the
+# only resolver (net.dns = "resolvers"). the guest asks its gateway with an
+# ECS option, a cookie and junk after the question; the recorder sees one
+# clean question: burner's own id, RD, an empty OPT, nothing else
+sudo burner config | sed 's|^dns = .*|dns = "resolvers"|; s|^resolvers = \[|resolvers = ["127.0.0.77"]\nold_resolvers = [|' \
+  | python3 -I -c 'import sys; t = sys.stdin.read(); import re; t = re.sub(r"old_resolvers = \[[^\]]*\]\n", "", t); print(t, end="")' \
+  | sudo tee /etc/burner/rec-dns.toml >/dev/null
+cat > "$T/recorder.py" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.77", 53))
+s.settimeout(40)
+out = open(sys.argv[1], "wb")
+try:
+    while True:
+        q, a = s.recvfrom(4096)
+        out.write(len(q).to_bytes(2, "big") + q); out.flush()
+        # NXDOMAIN with the question echoed
+        s.sendto(q[:2] + b"\x81\x83" + q[4:6] + b"\x00\x00\x00\x00\x00\x00" + q[12:q.index(b"\x00", 12) + 5], a)
+except socket.timeout:
+    pass
+PY
+sudo python3 -I "$T/recorder.py" "$T/rec.bin" & recp=$!
+sleep 1
+q='\001\002\001\000\000\001\000\000\000\000\000\001\006rectst\007example\000\000\001\000\001\000\000\051\020\000\000\000\000\000\000\030\000\010\000\010\000\001\030\000\012\001\002\003\000\012\000\010\001\002\003\004\005\006\007\010junk'
+sudo burner --config /etc/burner/rec-dns.toml run --img "$IMG" --net web --log none -- "$PRE""printf '$q' | udp \$(sed -n s/^nameserver.//p /etc/resolv.conf | head -n 1) 53; sleep 2; echo sent" </dev/null > "$T/rec.txt" 2>&1
+sudo kill "$recp" 2>/dev/null; wait "$recp" 2>/dev/null
+sudo rm -f /etc/burner/rec-dns.toml
+python3 -I - "$T/rec.bin" <<'PY'
+import sys
+b = open(sys.argv[1], "rb").read()
+msgs = []
+while len(b) >= 2:
+    n = int.from_bytes(b[:2], "big"); msgs.append(b[2:2 + n]); b = b[2 + n:]
+want_tail = b"\x06rectst\x07example\x00\x00\x01\x00\x01" + b"\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x00"
+ok = len(msgs) == 1 and msgs[0][:2] != b"\x01\x02" and msgs[0][2:12] == b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x01" and msgs[0][12:] == want_tail
+print(len(msgs), [m.hex() for m in msgs][:2])
+sys.exit(0 if ok else 1)
+PY
+check $? "burner's dns asks upstream in its own words: one clean question, burner's id and OPT, no options or junk" "$(tr '\n' ' ' < "$T/rec.txt" | head -c 200)"
+
 # --net fake: burner answers every name with the VM's gateway and every tcp
 # connection itself, to any address and port, and logs what came: http
 # requests whole, the name a tls hello asked for. nothing leaves: a

@@ -877,6 +877,23 @@ grep -q "^warn  doctor .*older than burner 0.3.1 and doesn't cover burner doctor
 
 # ---- 0.4: fake net and burner's dns over -H
 
+# fake mode over -H: the far end does it all, the client gets its summary
+# and its rows, and nothing left there either
+"$B" -H lo run --net fake --json-fd 3 -- 'curl -s -m 5 -o /dev/null -w "%{http_code}" http://198.51.100.9:8080/x' </dev/null >"$T/rf.out" 2>"$T/rf.err" 3>"$T/rf.js"; rc=$?
+python3 -I - "$T" "$rc" <<'PY'
+import json, sys
+t, rc = sys.argv[1:]
+d = json.load(open(t + "/rf.js"))
+n = d["result"]["network"]
+ok = rc == "0" and open(t + "/rf.out").read() == "200" and d["host"] == "lo" and n["net"] == "fake" \
+    and any(e["kind"] == "http" and e["verdict"] == "faked" and e["dst"] == "198.51.100.9" for e in n["events"]) \
+    and "burner: net fake: nothing left this machine" in open(t + "/rf.err").read()
+sys.exit(0 if ok else 1)
+PY
+r=$?
+if [ "$r" = 0 ]; then ok "real: --net fake over -H, the far end answers and logs, the client shows it"
+else bad "real fake over -H" "rc=$rc $(short "$T/rf.err")"; fi
+
 # ---- 0.4: protocol 2 over -H, split output, the report's copies
 
 vms_gone && ok "no VMs left running" || bad "leftovers" "$(sudo -n burner ls)"
