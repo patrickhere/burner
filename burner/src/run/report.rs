@@ -585,7 +585,13 @@ fn processes_lines(p: &serde_json::Value, out: &mut Vec<String>, limits: &mut Ve
         .and_then(|e| e.as_array())
         .cloned()
         .unwrap_or_default();
-    if left.is_empty() {
+    let whole = p.get("complete").and_then(|c| c.as_bool()) == Some(true);
+    if left.is_empty() && !whole {
+        out.push(
+            "    still running at the end, stopped by burner: none listed (the list may be missing some)"
+                .into(),
+        );
+    } else if left.is_empty() {
         out.push("    still running at the end, stopped by burner: none".into());
     } else {
         out.push("    still running at the end, stopped by burner:".into());

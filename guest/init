@@ -66,8 +66,10 @@ left_note() {
     eh=-
     if [ -n "$e" ]; then eh=$(hexof "$e"); fi
     line="R $1 $eh"
+    # its first 1K of argv, 64 args at most, as the listener keeps them: a
+    # line is never more than a few K
     # shellcheck disable=SC2046
-    set -- $(tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | head -n 64 | while IFS= read -r a; do hexof "$a"; echo; done)
+    set -- $(head -c 1024 "/proc/$1/cmdline" 2>/dev/null | tr '\0' '\n' | head -n 64 | while IFS= read -r a; do hexof "$a"; echo; done)
     for a in "$@"; do line="$line $a"; done
     printf '%s\n' "$line"
 }
@@ -78,14 +80,17 @@ left_note() {
 left_running() {
     pids=""
     for d in /proc/[0-9]*; do pids="$pids ${d#/proc/}"; done
-    n=0
+    n=0 bytes=0
     for p in $pids; do
         [ "$p" = 1 ] && continue
         [ -e "/proc/$p" ] || continue
         n=$((n + 1))
-        # past 100 the list says it was cut, so it's never taken as whole
-        if [ "$n" -gt 100 ]; then echo "MORE"; break; fi
-        left_note "$p"
+        # past 100, or past the 64K the strays list holds, the list says it
+        # was cut, so it's never taken as whole
+        if [ "$n" -gt 100 ] || [ "$bytes" -ge 60000 ]; then echo "MORE"; break; fi
+        l=$(left_note "$p")
+        bytes=$((bytes + ${#l} + 1))
+        printf '%s\n' "$l"
     done
 }
 
