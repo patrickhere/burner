@@ -154,6 +154,150 @@ fn only_these_fds(want: &[i32]) -> bool {
     true
 }
 
+/// reads at the end, across every socket, before what's left is called lost
+const LAST_READS: usize = 4096;
+
+/// burner run's SIGTERM, the VM gone: what's still queued on every socket
+/// (a question, a new connection, a request's last bytes) read and logged
+/// as if it had come in time, then every caught connection's last words and
+/// its bytes. nothing more can come, so this ends; past LAST_READS what's
+/// left is a record lost
+fn last_words(
+    guest: Ipv4Addr,
+    fake: Option<&Option<std::sync::Arc<crate::fakenet::ca::Ca>>>,
+    r: &mut Resolver,
+    caught: &mut Vec<Caught>,
+    streams: &mut Vec<Stream>,
+    buf: &mut [u8],
+    now: Instant,
+) -> Vec<crate::netlog::Line> {
+    use crate::netlog::Line;
+    let mut lines = Vec::new();
+    // what's been read (or accepted); at LAST_READS the rest is lost
+    let mut reads = 0usize;
+    let more = |reads: &mut usize| *reads < LAST_READS;
+    let accept = |fd: i32| -> Option<(i32, libc::sockaddr_in)> {
+        // SAFETY: a zeroed sockaddr_in is valid
+        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        // SAFETY: accept4 into a live address
+        let c = unsafe {
+            libc::accept4(
+                fd,
+                (&mut sa as *mut libc::sockaddr_in).cast(),
+                &mut len,
+                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            )
+        };
+        (c >= 0).then_some((c, sa))
+    };
+    let from_guest =
+        |sa: &libc::sockaddr_in| Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)) == guest;
+    // questions over udp
+    while more(&mut reads) {
+        // SAFETY: a zeroed sockaddr_in is valid
+        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let Got::Bytes(len) = recv(UDP, buf, Some(&mut sa)) else {
+            break;
+        };
+        reads += 1;
+        if from_guest(&sa) {
+            let from = From {
+                port: u16::from_be(sa.sin_port),
+                tcp: false,
+            };
+            lines.extend(r.guest_query(from, &buf[..len], now).1);
+        }
+    }
+    // streams and caught connections nobody accepted yet
+    while more(&mut reads) {
+        let Some((fd, sa)) = accept(TCP) else { break };
+        reads += 1;
+        if from_guest(&sa) && streams.len() < STREAMS {
+            streams.push(Stream {
+                fd,
+                from: From {
+                    port: u16::from_be(sa.sin_port),
+                    tcp: true,
+                },
+                inb: Vec::new(),
+                out: Vec::new(),
+                last: now,
+                eof: false,
+            });
+        } else {
+            // SAFETY: closing the fd accept just gave us
+            unsafe { libc::close(fd) };
+        }
+    }
+    if let Some(ca) = fake {
+        while more(&mut reads) {
+            let Some((fd, sa)) = accept(FAKE) else { break };
+            reads += 1;
+            match original_dst(fd).filter(|_| caught.len() < CAUGHT && from_guest(&sa)) {
+                Some((dst, port)) => {
+                    let (s, line) = crate::fakenet::Session::with_ca(
+                        u16::from_be(sa.sin_port),
+                        dst,
+                        port,
+                        now,
+                        ca.clone(),
+                    );
+                    lines.push(line);
+                    caught.push(Caught {
+                        fd,
+                        s,
+                        out: Vec::new(),
+                        closing: false,
+                    });
+                }
+                None => {
+                    // SAFETY: closing the fd accept just gave us
+                    unsafe { libc::close(fd) };
+                    if from_guest(&sa) {
+                        lines.push(Line::Lost { n: 1 });
+                    }
+                }
+            }
+        }
+    }
+    // what's queued on each stream and each caught connection
+    for s in streams.iter_mut() {
+        while more(&mut reads) {
+            let Got::Bytes(len) = recv(s.fd, buf, None) else {
+                break;
+            };
+            reads += 1;
+            s.inb.extend_from_slice(&buf[..len]);
+        }
+        while s.inb.len() >= 2 {
+            let want = usize::from(u16::from_be_bytes([s.inb[0], s.inb[1]]));
+            if s.inb.len() < 2 + want {
+                break;
+            }
+            let msg: Vec<u8> = s.inb.drain(..2 + want).skip(2).collect();
+            lines.extend(r.guest_query(s.from, &msg, now).1);
+        }
+    }
+    for c in caught.iter_mut() {
+        while !c.s.closed() && more(&mut reads) {
+            match recv(c.fd, buf, None) {
+                Got::Bytes(len) => {
+                    reads += 1;
+                    lines.extend(c.s.input(&buf[..len], now).lines);
+                }
+                Got::End => lines.extend(c.s.eof(now).lines),
+                Got::Again => break,
+            }
+        }
+        lines.extend(c.s.done(now));
+    }
+    if reads >= LAST_READS {
+        lines.push(Line::Lost { n: 1 });
+    }
+    lines
+}
+
 /// everything on KEY to its end, no more than the CA's pipe ever carries
 fn read_key() -> Option<zeroize::Zeroizing<Vec<u8>>> {
     use crate::fakenet::ca::SECRET_MAX;
@@ -421,13 +565,19 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
         }
         let now = Instant::now();
         if TERM.load(std::sync::atomic::Ordering::SeqCst) {
-            // the run is ending: every caught connection's last words and
-            // its bytes, so the log can say it's whole
-            for c in &mut caught {
-                if !log(&c.s.done(now)) {
-                    break;
-                }
-            }
+            // the run is ending, its VM gone: what's still queued, then
+            // every caught connection's last words and its bytes, so the
+            // log can say it's whole
+            let lines = last_words(
+                guest,
+                fake.then_some(&ca),
+                &mut r,
+                &mut caught,
+                &mut streams,
+                &mut buf,
+                now,
+            );
+            log(&lines);
             return ExitCode::SUCCESS;
         }
         let ready = |i: usize| fds[i].revents != 0;
@@ -704,6 +854,109 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
 mod tests {
     use super::*;
     use crate::seccomp::tests::{attempt, refuses_the_basics};
+
+    /// what was queued when burner run said stop is read and logged: a
+    /// caught connection's request, a question over udp
+    #[test]
+    fn last_words_read_whats_queued() {
+        // in a child, whose fds 3 to 5 can be the gateway's own
+        // SAFETY: the child sets up sockets, reads, and _exits; the parent
+        // waits for it
+        let st = unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                let ok = (|| -> Option<bool> {
+                    let sock = |ty: i32| {
+                        let fd = libc::socket(libc::AF_INET, ty | libc::SOCK_NONBLOCK, 0);
+                        (fd >= 0).then_some(fd)
+                    };
+                    let lo = libc::sockaddr_in {
+                        sin_family: libc::AF_INET as libc::sa_family_t,
+                        sin_port: 0,
+                        sin_addr: libc::in_addr {
+                            s_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
+                        },
+                        sin_zero: [0; 8],
+                    };
+                    let sl = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                    let u = sock(libc::SOCK_DGRAM)?;
+                    libc::bind(u, (&lo as *const libc::sockaddr_in).cast(), sl);
+                    libc::dup2(u, UDP);
+                    for fd in [TCP, FAKE] {
+                        let t = sock(libc::SOCK_STREAM)?;
+                        libc::bind(t, (&lo as *const libc::sockaddr_in).cast(), sl);
+                        libc::listen(t, 4);
+                        libc::dup2(t, fd);
+                    }
+                    // a question from the "guest" (127.0.0.1) to udp 3
+                    let mut at: libc::sockaddr_in = std::mem::zeroed();
+                    let mut al = sl;
+                    libc::getsockname(UDP, (&mut at as *mut libc::sockaddr_in).cast(), &mut al);
+                    let q =
+                        crate::dns::build_query(7, &[b"queued".to_vec(), b"example".to_vec()], 1);
+                    let c = sock(libc::SOCK_DGRAM)?;
+                    libc::sendto(
+                        c,
+                        q.as_ptr().cast(),
+                        q.len(),
+                        0,
+                        (&at as *const libc::sockaddr_in).cast(),
+                        sl,
+                    );
+                    // a caught connection with half a request waiting
+                    let mut sp = [0; 2];
+                    libc::socketpair(
+                        libc::AF_UNIX,
+                        libc::SOCK_STREAM | libc::SOCK_NONBLOCK,
+                        0,
+                        sp.as_mut_ptr(),
+                    );
+                    let req = b"GET /queued HTTP/1.1\r\nHost: q.example\r\n";
+                    libc::write(sp[1], req.as_ptr().cast(), req.len());
+                    let t0 = Instant::now();
+                    let (s, _) =
+                        crate::fakenet::Session::new(1, Ipv4Addr::new(203, 0, 113, 9), 80, t0);
+                    let mut caught = vec![Caught {
+                        fd: sp[0],
+                        s,
+                        out: Vec::new(),
+                        closing: false,
+                    }];
+                    let mut r = Resolver::new(
+                        Policy::Fake {
+                            gateway: Ipv4Addr::LOCALHOST,
+                        },
+                        Ipv4Addr::LOCALHOST,
+                        1,
+                        t0,
+                    );
+                    let mut buf = vec![0u8; 65536];
+                    let lines = last_words(
+                        Ipv4Addr::LOCALHOST,
+                        Some(&None),
+                        &mut r,
+                        &mut caught,
+                        &mut Vec::new(),
+                        &mut buf,
+                        t0,
+                    );
+                    use crate::netlog::Line;
+                    let http = lines.iter().any(
+                        |l| matches!(l, Line::Http { req, .. } if req.path == "/queued" && req.cut),
+                    );
+                    let dns = lines.iter().any(|l| matches!(l, Line::Dns { dns, .. } if dns.name.as_deref() == Some("queued.example")));
+                    let bytes = matches!(lines.last(), Some(Line::Bytes { .. }));
+                    Some(http && dns && bytes)
+                })();
+                libc::_exit(if ok == Some(true) { 0 } else { 5 });
+            }
+            let mut st = 0;
+            libc::waitpid(pid, &mut st, 0);
+            st
+        };
+        assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "{st}");
+    }
 
     #[test]
     fn the_gateways_filter() {
