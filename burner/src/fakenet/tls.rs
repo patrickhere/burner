@@ -114,9 +114,11 @@ fn parse(rec: &[u8]) -> Option<TlsInfo> {
                 let Some(mut list) = body.field(2) else {
                     continue;
                 };
+                // eight at most, each cut to 64 bytes, so the line always
+                // fits in the log whatever the guest put there
                 while let Some(p) = list.field(1) {
                     if info.alpn.len() < 8 && !p.0.is_empty() {
-                        info.alpn.push(escape(p.0));
+                        info.alpn.push(escape(&p.0[..p.0.len().min(64)]));
                     }
                 }
             }

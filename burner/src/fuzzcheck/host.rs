@@ -893,6 +893,19 @@ pub fn resolver(data: &[u8]) {
     }
 }
 
+/// a line fake mode writes always fits and reads back: none is ever lost
+/// to the size cap, whatever the guest sent
+fn fits_and_reads_back(l: netlog::Line) {
+    let s = serde_json::to_string(&l).expect("it serializes");
+    assert!(
+        s.len() <= LINE_CAP,
+        "{} bytes: {}",
+        s.len(),
+        &s[..200.min(s.len())]
+    );
+    assert_eq!(netlog::accept_line(&s), Some(l), "{s}");
+}
+
 /// a line reads back as written, or is too long and counted as invalid
 fn reads_back(l: netlog::Line) {
     let s = serde_json::to_string(&l).expect("it serializes");
@@ -952,7 +965,7 @@ pub fn http_request(data: &[u8]) {
     assert!(whole.close || !closed);
     assert!(whole.done.len() <= netlog::REQUESTS);
     for (req, host, _) in whole.done {
-        reads_back(netlog::Line::Http {
+        fits_and_reads_back(netlog::Line::Http {
             sport: 1,
             dst: Ipv4Addr::new(172, 29, 217, 1),
             port: 80,
@@ -968,7 +981,7 @@ pub fn client_hello(data: &[u8]) {
         return;
     };
     assert!(!tls.decrypted && tls.alpn.len() <= 8);
-    reads_back(netlog::Line::Tls {
+    fits_and_reads_back(netlog::Line::Tls {
         sport: 1,
         dst: Ipv4Addr::new(172, 29, 217, 1),
         port: 443,
@@ -1008,7 +1021,7 @@ pub fn fake_session(data: &[u8]) {
         "cut differently"
     );
     assert!(!body.is_empty() || out.is_empty(), "burner spoke first");
-    lines.into_iter().for_each(reads_back);
+    lines.into_iter().for_each(fits_and_reads_back);
 }
 
 #[cfg(test)]

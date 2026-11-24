@@ -142,6 +142,11 @@ fn pump_as(
         let Some(c) = g.as_mut() else { continue };
         if buf.last() != Some(&b'\n') {
             c.invalid += 1;
+            // the gateway's lines have no counter behind them: one cut off
+            // is a record lost
+            if gateway {
+                c.lost = c.lost.saturating_add(1);
+            }
             drop(g);
             // the rest of an overlong line
             let mut skip = Vec::new();

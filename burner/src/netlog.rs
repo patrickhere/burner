@@ -558,7 +558,12 @@ impl Collector {
         };
         match accept_line(raw) {
             Some(l) if ok(self, &l) => self.line(l, now),
-            _ => self.invalid += 1,
+            // nothing else counts what the gateway served: a line of it
+            // that can't be taken is a record lost
+            _ => {
+                self.invalid += 1;
+                self.lost = self.lost.saturating_add(1);
+            }
         }
     }
 
@@ -659,6 +664,8 @@ impl Collector {
                     e.bytes_up = Some(e.bytes_up.unwrap_or(0).saturating_add(up));
                     e.bytes_down = Some(e.bytes_down.unwrap_or(0).saturating_add(down));
                 }
+                // a caught connection's bytes come once, at its close
+                self.caught.remove(&(sport, dst, port));
             }
             Line::Dns {
                 dst,
@@ -676,6 +683,9 @@ impl Collector {
                 self.summary.faked += 1;
                 if self.caught.len() < PENDING_CAP {
                     self.caught.insert((sport, dst, port), None);
+                } else {
+                    // no row for what it says next: the log isn't whole
+                    self.allowed_not_itemized += 1;
                 }
             }
             Line::Http {
@@ -689,6 +699,8 @@ impl Collector {
                     let e = &mut self.rows[i];
                     if e.requests.len() < REQUESTS {
                         e.requests.push(req);
+                    } else {
+                        self.allowed_not_itemized += 1;
                     }
                 }
             }
@@ -1911,7 +1923,8 @@ mod tests {
                 c.summary.dns,
                 c.summary.faked
             ),
-            (6, 0, 0, 0, 0)
+            // each is a record lost, so the log can't say it's whole
+            (6, 0, 6, 0, 0)
         );
         // its own: dns at the gateway
         c.take_gateway(
@@ -1927,6 +1940,45 @@ mod tests {
             t0,
         );
         assert_eq!((f.invalid, f.summary.faked), (0, 1));
+    }
+
+    #[test]
+    fn caught_connections_past_the_caps() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        // connections one after another, closed each time: their flows are
+        // retired, so far more than the map holds still get their rows
+        let mut c = Collector::new(model(Mode::Fake).with_gateway(gw), GUEST, t0);
+        for n in 0..(PENDING_CAP as u32 + 100) {
+            // one destination, so they fold into one row and only the
+            // flow map could run out
+            let (sport, d, port) = ((n % 60000) as u16 + 1, 9, 80);
+            c.take_gateway(
+                &format!(r#"{{"k":"caught","sport":{sport},"dst":"9.9.9.{d}","port":{port}}}"#),
+                t0,
+            );
+            c.take_gateway(
+                &format!(r#"{{"k":"bytes","sport":{sport},"dst":"9.9.9.{d}","port":{port},"up":0,"down":0}}"#),
+                t0,
+            );
+        }
+        assert_eq!((c.invalid, c.allowed_not_itemized), (0, 0));
+        // seventeen requests on one row, from seventeen connections: the
+        // last doesn't fit, and the log says it isn't whole
+        let mut c = Collector::new(model(Mode::Fake).with_gateway(gw), GUEST, t0);
+        for n in 1..=17u16 {
+            c.take_gateway(
+                &format!(r#"{{"k":"caught","sport":{n},"dst":"172.29.217.1","port":80}}"#),
+                t0,
+            );
+            c.take_gateway(
+                &format!(r#"{{"k":"http","sport":{n},"dst":"172.29.217.1","port":80,"host":"h","req":{{"method":"GET","path":"/{n}","headers":[],"body_bytes":0,"body_start":"","cut":false}}}}"#),
+                t0,
+            );
+        }
+        let log = finish(c, t0);
+        assert_eq!(log.events[0].requests.len(), REQUESTS);
+        assert!(!log.complete);
     }
 
     #[test]
