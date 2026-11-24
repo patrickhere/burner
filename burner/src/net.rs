@@ -391,8 +391,10 @@ const FILLED_SETS: [&str; 2] = ["blocked4", "resolvers"];
 
 /// the per-tap rate limits, each a set named burner_<this>. a reload keeps
 /// them, so it doesn't hand a VM a fresh burst either
-const RATES: [&str; 7] = [
+const RATES: [&str; 9] = [
     "pps",
+    "gwdns_web",
+    "gwdns_open",
     "dns_web",
     "dns_open",
     "ping_web",
@@ -490,8 +492,17 @@ table inet {TABLE} {{
     }}
 
     chain input {{
+        # burner's own dns, at a VM's own gateway address from its own tap
+        # only, before the log's jump: the gateway process logs what it
+        # serves, and what the filter decides keeps its message
+        iifname "{t}*" iifname . ip daddr @tap_gw tcp dport 53 ct state established accept
+        iifname @mode_web iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_web {{ iifname limit rate 20/second burst 50 packets }} accept
+        iifname @mode_open iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_open {{ iifname limit rate 20/second burst 50 packets }} accept
         iifname "{t}*" ct state new iifname vmap @log_try
         iifname "{t}*" drop
+        # a VM's gateway address answers on its own tap and nowhere else:
+        # not to the host itself, the LAN or another VM
+        ip daddr {subnet} drop
     }}
 
     chain forward {{
@@ -702,7 +713,7 @@ pub fn routing_ok(cfg: &Config) -> bool {
 /// ingress chain drops every packet from a VM, so connections that were already
 /// open stop as well, not only new ones
 fn fail_closed_script() -> String {
-    ["tap_ip", "mode_web", "mode_open"]
+    ["tap_ip", "tap_gw", "mode_web", "mode_open"]
         .iter()
         .map(|s| format!("flush set inet {TABLE} {s}\n"))
         .collect()
@@ -856,8 +867,9 @@ fn slot_elements(s: &Slot, mode: Mode) -> String {
         o += &format!("add element inet {TABLE} {map} {{ \"{tap}\" : jump {c}_{tap} }}\n");
     }
     o += &format!(
-        "add element inet {TABLE} tap_ip {{ {tap} . {} }}\nadd element inet {TABLE} mode_{} {{ {tap} }}\n",
+        "add element inet {TABLE} tap_ip {{ {tap} . {} }}\nadd element inet {TABLE} tap_gw {{ {tap} . {} }}\nadd element inet {TABLE} mode_{} {{ {tap} }}\n",
         s.guest,
+        s.host,
         mode.name()
     );
     o
@@ -1386,17 +1398,19 @@ fn drop_elements(s: &Slot) {
         let args: Vec<&str> = cmd.split(' ').collect();
         let _ = run("nft", &args);
     }
-    let _ = run(
-        "nft",
-        &[
-            "delete",
-            "element",
-            "inet",
-            TABLE,
-            "tap_ip",
-            &format!("{{ {} . {} }}", s.tap, s.guest),
-        ],
-    );
+    for (set, ip) in [("tap_ip", s.guest), ("tap_gw", s.host)] {
+        let _ = run(
+            "nft",
+            &[
+                "delete",
+                "element",
+                "inet",
+                TABLE,
+                set,
+                &format!("{{ {} . {ip} }}", s.tap),
+            ],
+        );
+    }
     for m in ["web", "open"] {
         let _ = run(
             "nft",
@@ -1837,7 +1851,7 @@ pub(crate) mod tests {
     #[test]
     fn fail_closed_empties_every_pass_set() {
         let s = fail_closed_script();
-        for set in ["tap_ip", "mode_web", "mode_open"] {
+        for set in ["tap_ip", "tap_gw", "mode_web", "mode_open"] {
             assert!(
                 s.contains(&format!("flush set inet {TABLE} {set}\n")),
                 "{set}"
@@ -2006,6 +2020,7 @@ pub(crate) mod tests {
         // the elements only: no counter, chain or rule made again
         assert!(e.lines().all(|l| l.starts_with("add element ")), "{e}");
         assert!(e.contains("add element inet burner tap_ip { bn3 . 172.29.217.14 }"));
+        assert!(e.contains("add element inet burner tap_gw { bn3 . 172.29.217.13 }"));
         assert!(e.contains("add element inet burner mode_open { bn3 }"));
         assert!(slot_script(&s, 3, Mode::Open).ends_with(&e));
         // what nft list table prints for a slot, on 1.0.9 and 1.1
@@ -2046,14 +2061,30 @@ pub(crate) mod tests {
             "oifname \"bn*\" drop",
         ];
         assert_eq!(&fwd[1..], &before[..]);
-        let input = chain(&r, "input");
+        // input: burner's own dns at the VM's own gateway first, then the
+        // log and the drop as before, then nothing else to the VM subnet
+        let input: Vec<&str> = chain(&r, "input")
+            .into_iter()
+            .filter(|l| !l.starts_with('#'))
+            .collect();
         assert_eq!(
             input,
             [
+                "iifname \"bn*\" iifname . ip daddr @tap_gw tcp dport 53 ct state established accept",
+                "iifname @mode_web iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_web { iifname limit rate 20/second burst 50 packets } accept",
+                "iifname @mode_open iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_open { iifname limit rate 20/second burst 50 packets } accept",
                 "iifname \"bn*\" ct state new iifname vmap @log_try",
-                "iifname \"bn*\" drop"
+                "iifname \"bn*\" drop",
+                "ip daddr 172.29.217.0/24 drop",
             ]
         );
+        // every accept in it names the VM's own gateway on its own tap
+        for l in input.iter().filter(|l| l.ends_with(" accept")) {
+            assert!(
+                l.contains("iifname . ip daddr @tap_gw") && l.contains("dport 53"),
+                "{l}"
+            );
+        }
         // the log chain after it decides nothing: vmap jumps into chains that
         // only return, and returns, which end it as its accept policy would
         let after = chain(&r, "log_after");
