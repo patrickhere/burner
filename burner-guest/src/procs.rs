@@ -556,11 +556,17 @@ mod linux {
 
     /// reads every datagram that's there now, or until a signal says stop
     /// reads until the socket is empty. `last`: the final pass after
-    /// SIGTERM, which reads on (the job is gone, the queue is finite)
-    fn drain(fd: &OwnedFd, st: &mut State, buf: &mut [u8], last: bool) {
+    /// SIGTERM, which reads on until its deadline, then counts a loss: a
+    /// process still making events can't hold the end up
+    fn drain(fd: &OwnedFd, st: &mut State, buf: &mut [u8], last: Option<Instant>) {
         loop {
-            if !last && STOP.load(Ordering::Relaxed) {
-                return;
+            match last {
+                None if STOP.load(Ordering::Relaxed) => return,
+                Some(until) if Instant::now() >= until => {
+                    st.counts.lost += 1;
+                    return;
+                }
+                _ => {}
             }
             let mut from = nl_addr(0, 0);
             let mut fl = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
@@ -655,7 +661,7 @@ mod linux {
             // once a second flush prompt
             let r = unsafe { libc::poll(&mut p, 1, 100) };
             if r > 0 {
-                drain(&fd, &mut st, &mut buf, false);
+                drain(&fd, &mut st, &mut buf, None);
             }
             st.out.tick();
         }
@@ -673,9 +679,8 @@ mod linux {
             if unsafe { libc::poll(&mut p, 1, 50) } <= 0 {
                 break;
             }
-            drain(&fd, &mut st, &mut buf, true);
+            drain(&fd, &mut st, &mut buf, Some(until));
             if Instant::now() >= until {
-                st.counts.lost += 1;
                 break;
             }
         }

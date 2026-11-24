@@ -1126,9 +1126,14 @@ pub fn processes(
         dropped += 1;
         came_x += u64::from(c.first() == Some(&b'X'));
     }
+    // execs gone before the listener could read them: counted, and lost
+    let mut unread = 0u64;
     for l in lines {
         if l.first() == Some(&b'X') {
             came_x += 1;
+            if l.split(|&b| b == b' ').nth(5) == Some(b"-") {
+                unread += 1;
+            }
             if read_x >= X_LINES {
                 past += 1;
                 continue;
@@ -1181,6 +1186,8 @@ pub fn processes(
         })) => (not_listed, lost, adds_up && listed == came_x),
         _ => (0, 0, false),
     };
+    // gone before they could be read: went by too fast to list, like a drop
+    let lost = lost.saturating_add(unread).min(END_MAX);
     let not_listed = end_not_listed.saturating_add(dropped).saturating_add(past);
     let programs = fold
         .rows
@@ -2040,11 +2047,12 @@ mod tests {
         );
         let p = processes(raw.as_bytes(), Some(&pend(6, 6, 0, 0)), None, &svc, 0);
         pcheck(&p);
-        assert!(p.seen && p.complete);
+        // the one whose exe went before it was read: lost, so not complete
+        assert!(p.seen && !p.complete);
         assert_eq!((p.by.as_deref(), p.why.as_deref()), (Some("guest"), None));
         assert_eq!(
             (p.started, p.programs, p.lost, p.not_listed, p.rows_cut),
-            (Some(6), Some(2), Some(0), Some(0), Some(0))
+            (Some(6), Some(2), Some(1), Some(0), Some(0))
         );
         let ex = p.execs.as_ref().unwrap();
         let got: Vec<_> = ex

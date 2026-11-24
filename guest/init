@@ -82,7 +82,9 @@ left_running() {
     for p in $pids; do
         [ "$p" = 1 ] && continue
         [ -e "/proc/$p" ] || continue
-        n=$((n + 1)); [ "$n" -le 100 ] || break
+        n=$((n + 1))
+        # past 100 the list says it was cut, so it's never taken as whole
+        if [ "$n" -gt 100 ]; then echo "MORE"; break; fi
         left_note "$p"
     done
 }
