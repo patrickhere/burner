@@ -518,10 +518,16 @@ fn unix_now() -> u64 {
 }
 
 /// linux, as root, before the slot's tap exists: bind the slot's nflog group,
-/// start the reader as burner-parse, and fold what it says. any failure is
-/// the run's: no network without a log
+/// start the reader under the VM's reader uid (`vm_uid` is the VM's own),
+/// and fold what it says. any failure is the run's: no network without a log
 #[cfg(target_os = "linux")]
-pub(super) fn start_linux(cfg: &Config, id: &str, i: u32, mode: Mode) -> anyhow::Result<()> {
+pub(super) fn start_linux(
+    cfg: &Config,
+    id: &str,
+    i: u32,
+    mode: Mode,
+    vm_uid: u32,
+) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -534,8 +540,9 @@ pub(super) fn start_linux(cfg: &Config, id: &str, i: u32, mode: Mode) -> anyhow:
         Platform::Linux,
         crate::net::blocked_sources(cfg).context("the network log's view of this host")?,
     );
-    let (pu, pg) = crate::sys::user_ids(crate::result::PARSE_USER)
-        .with_context(|| format!("no {} user, see burner doctor", crate::result::PARSE_USER))?;
+    let ru = cfg
+        .helper_uid(vm_uid, crate::config::Helper::Reader)
+        .context("the VM's uid is outside jail.uid_base's range")?;
     let sock = crate::nflog::bind(crate::net::log_group(i)).context("the network log")?;
     let parent = std::process::id() as libc::pid_t;
     let mut cmd = Command::new(crate::sys::self_exe());
@@ -545,8 +552,8 @@ pub(super) fn start_linux(cfg: &Config, id: &str, i: u32, mode: Mode) -> anyhow:
         .stderr(Stdio::null())
         .env_clear()
         .current_dir("/")
-        .uid(pu)
-        .gid(pg);
+        .uid(ru)
+        .gid(ru);
     // SAFETY: setrlimit, prctl and getppid only, all async-signal-safe
     unsafe {
         cmd.pre_exec(move || {

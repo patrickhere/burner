@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::Config;
 use crate::sys;
 
 pub const RESULT_SIZE: u64 = 256 << 20;
@@ -94,15 +95,47 @@ pub enum Layout {
 }
 
 /// parent side: parse the already-open result disk in a limited child, write the
-/// log and (optionally) a clean tar
-pub fn parse(raw: File, log: &Path, tar_out: Option<&Path>, state: &Path) -> Meta {
-    unreadable(parse_inner(raw, log, tar_out, state, Layout::Guest))
+/// log and (optionally) a clean tar. as root on linux the child runs as the
+/// parser uid of the VM that ran as `vm_uid`
+pub fn parse(raw: File, log: &Path, tar_out: Option<&Path>, cfg: &Config, vm_uid: u32) -> Meta {
+    #[cfg(target_os = "linux")]
+    let ids = match sys::is_root() {
+        true => match cfg.helper_uid(vm_uid, crate::config::Helper::Parser) {
+            Some(u) => Some((u, u)),
+            None => {
+                return unreadable(Err(io::Error::other(
+                    "the VM's uid is outside jail.uid_base's range",
+                )));
+            }
+        },
+        false => None,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let ids = {
+        let _ = vm_uid;
+        None
+    };
+    unreadable(parse_inner(
+        raw,
+        log,
+        tar_out,
+        &cfg.paths.state,
+        Layout::Guest,
+        ids,
+    ))
 }
 
 /// burner -H: a result tar from the far end, parsed again here before it
 /// reaches your tar -x, as you, under the same limits. `dir` is private to you
 pub fn recheck(tar: File, log: &Path, tar_out: &Path, dir: &Path) -> Meta {
-    unreadable(parse_inner(tar, log, Some(tar_out), dir, Layout::Clean))
+    unreadable(parse_inner(
+        tar,
+        log,
+        Some(tar_out),
+        dir,
+        Layout::Clean,
+        None,
+    ))
 }
 
 fn unreadable(r: io::Result<Meta>) -> Meta {
@@ -116,23 +149,17 @@ fn unreadable(r: io::Result<Meta>) -> Meta {
     }
 }
 
+/// `ids` is who the child runs as: a uid of its own per VM as root on
+/// linux, None to stay the caller (burner -H's client, which is never root,
+/// and macOS, which has nobody else to be)
 fn parse_inner(
     raw: File,
     log: &Path,
     tar_out: Option<&Path>,
     state: &Path,
     layout: Layout,
+    ids: Option<(u32, u32)>,
 ) -> io::Result<Meta> {
-    // as root the parser gets an account of its own. burner -H's client is
-    // never root, and runs it as you
-    #[cfg(target_os = "linux")]
-    let ids =
-        match sys::is_root() {
-            true => Some(sys::user_ids(PARSE_USER).ok_or_else(|| {
-                io::Error::other(format!("no {PARSE_USER} user, rerun install.sh"))
-            })?),
-            false => None,
-        };
     let cap = match layout {
         Layout::Guest => RESULT_SIZE,
         Layout::Clean => CLEAN_SIZE,
@@ -176,7 +203,6 @@ fn parse_inner(
         .current_dir("/");
     // on macOS burner runs as you and has no other user to switch to: the
     // parser is still its own process under the same rlimits
-    #[cfg(target_os = "linux")]
     if let Some((uid, gid)) = ids {
         cmd.uid(uid).gid(gid);
     }

@@ -78,6 +78,22 @@ pub fn user_temp() -> PathBuf {
 /// how many uids from jail.uid_base belong to VMs. also the most VMs at once
 pub const VM_UIDS: u32 = 1024;
 
+/// the processes on the host that read a VM's bytes, each under a uid of
+/// its own per VM: the VM's uid plus VM_UIDS times this. so no two runs'
+/// helpers, and no helper and a VM, share a uid
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Helper {
+    /// the network log's reader (linux)
+    Reader = 1,
+    /// burner's dns and fake net for the VM (linux)
+    Gateway = 2,
+    /// the result parser
+    Parser = 3,
+}
+
+/// the uids from jail.uid_base that are burner's: the VMs' and their helpers'
+pub const ALL_UIDS: u32 = 4 * VM_UIDS;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -153,7 +169,8 @@ pub struct Limits {
 #[serde(default, deny_unknown_fields)]
 pub struct Jail {
     /// each VM's firecracker runs as its own uid and gid out of
-    /// uid_base .. uid_base + 1023, with no account behind them
+    /// uid_base .. uid_base + 1023, with no account behind them, and the
+    /// processes that read its bytes as three more, up to uid_base + 4095
     pub uid_base: u32,
 }
 
@@ -329,10 +346,10 @@ impl Config {
             bail!("log.keep_mib: not yet, leave it out for now");
         }
         let base = self.jail.uid_base;
-        if !(65536..=(1 << 31) - VM_UIDS).contains(&base) {
+        if !(65536..=(1 << 31) - ALL_UIDS).contains(&base) {
             bail!(
-                "jail.uid_base has to be between 65536 (below that live real accounts) and {}",
-                (1u32 << 31) - VM_UIDS
+                "jail.uid_base has to be between 65536 (below that live real accounts) and {}: burner uses the {ALL_UIDS} uids from there for VMs and their helpers",
+                (1u32 << 31) - ALL_UIDS
             );
         }
         Ok(())
@@ -341,6 +358,19 @@ impl Config {
     /// the uids (and gids, same numbers) VMs run as
     pub fn vm_uids(&self) -> std::ops::Range<u32> {
         self.jail.uid_base..self.jail.uid_base + VM_UIDS
+    }
+
+    /// every uid burner gives out: the VMs' and their helpers'
+    pub fn all_uids(&self) -> std::ops::Range<u32> {
+        self.jail.uid_base..self.jail.uid_base + ALL_UIDS
+    }
+
+    /// the uid (and gid) a helper of the VM running as `vm_uid` runs as.
+    /// None for a uid that isn't a VM's
+    pub fn helper_uid(&self, vm_uid: u32, h: Helper) -> Option<u32> {
+        self.vm_uids()
+            .contains(&vm_uid)
+            .then(|| vm_uid + h as u32 * VM_UIDS)
     }
 
     pub fn subnet(&self) -> Result<(Ipv4Addr, u8)> {
@@ -857,6 +887,19 @@ mod tests {
         let c: Config = toml::from_str("[jail]\nuid_base = 400000\n").unwrap();
         c.check().unwrap();
         assert!(c.vm_uids().contains(&401_023) && !c.vm_uids().contains(&401_024));
+        // the helpers' uids: three more ranges after the VMs', the last
+        // ending 4096 from uid_base, which has to fit under 2^31
+        assert_eq!(c.all_uids(), 400_000..404_096);
+        assert_eq!(c.helper_uid(400_005, Helper::Reader), Some(401_029));
+        assert_eq!(c.helper_uid(400_005, Helper::Gateway), Some(402_053));
+        assert_eq!(c.helper_uid(401_023, Helper::Parser), Some(404_095));
+        assert_eq!(c.helper_uid(401_024, Helper::Reader), None);
+        assert_eq!(c.helper_uid(399_999, Helper::Parser), None);
+        let top = (1u32 << 31) - ALL_UIDS;
+        let at = |b: u32| toml::from_str::<Config>(&format!("[jail]\nuid_base = {b}\n")).unwrap();
+        at(top).check().unwrap();
+        let e = at(top + 1).check().unwrap_err().to_string();
+        assert!(e.contains("4096 uids"), "{e}");
     }
 
     #[test]

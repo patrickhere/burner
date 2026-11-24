@@ -674,12 +674,7 @@ fn run_vm(
             super::netwire::stop();
             let log = run_dir.join("log.bin");
             let tar_path = run_dir.join("result.tar");
-            let meta = result::parse(
-                raw_fd,
-                &log,
-                a.result.map(|_| tar_path.as_path()),
-                &cfg.paths.state,
-            );
+            let meta = result::parse(raw_fd, &log, a.result.map(|_| tar_path.as_path()), cfg, uid);
             let fc_tail = if meta.rc.is_none() {
                 tail_of(&vmm_log, 1500)
             } else {
@@ -965,7 +960,7 @@ fn launch(
     let mut ifaces = Vec::new();
     if let Some(i) = net_slot {
         // the log's reader first: a tap never passes traffic nobody records
-        super::netwire::start_linux(cfg, id, i, p.net)?;
+        super::netwire::start_linux(cfg, id, i, p.net, uid)?;
         let s = net::tap_up(cfg, i, p.net, uid)?;
         // and its watch, from a starting point before the VM can send
         super::netwire::watch_linux(&s.tap)?;
