@@ -86,7 +86,7 @@ jobs:
           # gets the same helper the release's images have
           install -m 0755 "target/$TARGET/release/burner" "target/$TARGET/release/burner-tui" \
             "target/$TARGET/release/burner-guest" "$d/"
-          cp -R install.sh dist guest images tools README.md LICENSE-MIT LICENSE-APACHE SECURITY.md "$d/"
+          cp -R install.sh dist guest images tools README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES SECURITY.md "$d/"
           chmod -R u=rwX,go=rX "$d"
           tar -C pkg --sort=name --owner=0 --group=0 --numeric-owner \
             --mtime="@$(git log -1 --format=%ct)" -cf - "$name" | gzip -9n > "$name.tar.gz"
@@ -217,7 +217,7 @@ jobs:
           d="pkg/$name"
           mkdir -p "$d"
           install -m 0755 target/release/burner target/release/burner-tui "$d/"
-          cp dist/macos/burner.entitlements README.md LICENSE-MIT LICENSE-APACHE SECURITY.md "$d/"
+          cp dist/macos/burner.entitlements README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES SECURITY.md "$d/"
           chmod -R u=rwX,go=rX "$d"
           for b in burner burner-tui; do
             file "$d/$b" | tee /dev/stderr | grep -q 'Mach-O 64-bit executable arm64'
