@@ -1,6 +1,6 @@
 //! linux: the connection log's reader. burner run (root) binds the slot's
 //! nflog group and hands the socket to `burner __read-netlog`, which runs as
-//! burner-parse under hard limits and turns each message into one JSON line
+//! the VM's reader uid under hard limits and turns each message into one JSON line
 //! (netlog::Line). the packets in those messages are the guest's, so this is
 //! the one place on linux where they're parsed: bounded, never panicking,
 //! writing nothing it didn't build itself
@@ -356,7 +356,7 @@ mod sock {
             eprintln!("burner: {READ_ARG} is internal, run by burner run");
             return ExitCode::from(2);
         }
-        // exec made it dumpable again: no other burner-parse process may
+        // exec made it dumpable again: nothing else running as this uid may
         // attach to it or read its memory
         // SAFETY: prctl with plain integer arguments
         unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };

@@ -141,15 +141,16 @@ sudo burner run --net web --in tar --result tar -- cmd
        ^              │
        │ job tar      │ result tar
        │ (raw disk)   v (raw disk, never mounted on the host)
-     stdin       burner-parse ──> /out, rc and log as a tar on stdout
-                 (its own user, hard limits, only files and dirs)
+     stdin       the parser ──> /out, rc and log as a tar on stdout
+                 (a uid of the VM's own, hard limits, a syscall
+                  list, only files and dirs)
 ```
 
 - every VM runs under firecracker's jailer as its own uid and gid, in its own cgroup with cpu, memory and pid caps. the ids come from `jail.uid_base` in the config (1900000000 up, no account behind them), so a guest that breaks out into firecracker can't open another VM's disks or signal its process. a uid stays taken until its VM is cleaned up, and `burner doctor` fails if an account, a group or a `/etc/subuid` range already uses one
 - the image is mounted read-only with an overlay on a throwaway scratch disk. the command goes in as a raw tar on its own disk
-- results come back as a raw tar the guest writes to another disk. the host never mounts anything the guest wrote: the tar is read by a separate burner process running as its own user, `burner-parse`, with hard rlimits, and only regular files and directories get through
+- results come back as a raw tar the guest writes to another disk. the host never mounts anything the guest wrote: the tar is read by a separate burner process running as a uid of that VM's own (from `jail.uid_base`, never the VM's), with hard rlimits and a syscall allowlist, and only regular files and directories get through
 - each VM gets a tap and its own /30. one nft table only lets those taps out the uplink, minus private ranges and the host's own addresses. bandwidth and disk io are capped per VM
-- the same table logs every new connection a VM tries, before and after the filter decides, to an nflog group of the VM's own. a reader running as `burner-parse` turns that into the run's connection log. the log rules only log and count, they never decide what happens to a packet
+- the same table logs every new connection a VM tries, before and after the filter decides, to an nflog group of the VM's own. a reader running as another uid of the VM's own, under its own syscall list, turns that into the run's connection log. burner's dns and `--net fake` answer at the VM's gateway from a process with a third one. the log rules only log and count, they never decide what happens to a packet
 - the time limit is enforced by burner and backed up by a reaper timer, and a VM's slot is only freed once its cgroup is empty
 
 nothing from the host goes into a VM unless you pipe it in. `--net web` means anything that goes in can leave, so don't pipe in secrets.
@@ -159,7 +160,7 @@ where to start reading the code:
 - `burner/src/run/mod.rs`, the lock order comment at the top. read it before touching anything that takes a lock
 - `burner/src/run/launch.rs`, one run from waiting for a slot to teardown
 - `burner/src/net.rs`, `ruleset()` is the whole nft table: what a tap can and can't reach
-- `burner/src/result.rs`, the parser for the result tar, run as `burner-parse`
+- `burner/src/result.rs`, the parser for the result tar, and `seccomp.rs`, the syscall lists it and the other helpers run under
 - `burner/src/netlog.rs` and `nflog.rs`, the connection log: what its producers write, how it's folded, the reader. `netmodel.rs` is the policy as a function, for explain, the log's reasons and the probe
 - `guest/init`, pid 1 inside the VM: unpacks the job, runs it, writes the result disk
 - `burner-tui/`, the terminal UI, which only ever runs the burner binary
@@ -353,7 +354,7 @@ a result over `-H` is only as trustworthy as the host it ran on. that host runs 
 - a far end on 0.4 sends its stdout and stderr apart over ssh, and makes `--report` there (`burner log ID --report` reads the copy kept here, `burner -H mini log ID --report` asks mini). one older than 0.4 runs as it did: one stream, `--merge-output` dropped, and `--report` or `--user` stop before burner runs there with a message naming its version. a 0.3 client gets split output from a 0.4 far end
 - the far end's output is escaped on your terminal like a local run's, and a shell's goes through the same terminal filter: no title, clipboard or query escapes reach your terminal, and it's reset at the end from what was really written to it
 - `~.` in a shell is read here and ends the session without asking the far end, and ctrl-c in a run stops ssh here. either way burner there sees ssh go and stops the VM
-- a `--result tar` is parsed again here by the same parser a guest's tar gets, so only regular files and directories with clean names reach your `tar -x`. here it runs as you: on a linux client under rlimits only, without the `burner-parse` user, on a mac in a sandbox too
+- a `--result tar` is parsed again here by the same parser a guest's tar gets, so only regular files and directories with clean names reach your `tar -x`. here it runs as you: on a linux client under rlimits and the same syscall list, with no uid of its own, on a mac in a sandbox too
 - the exit code comes from a line marked with a nonce the VM never sees, so the VM can't forge it (the host can). the nonce is on the far end's command line, so its process list and sudo log show it. the line has to be schema 1 json whose exit code goes with its outcome, or the run is 125 `remote_error`. a host that doesn't answer, a burner there that doesn't start, and a connection that goes in the middle all end in 125, outcome `unreachable`, `remote_error` or `lost` in `--json-fd`. ssh's own 255 never comes out as burner's: a command that really exits 255 does
 - your flags and host keys: what goes over is rebuilt from parsed arguments so nothing becomes a flag there, forwarding is always off, and a host key is never accepted or written
 - a different burner version on the far end is fine as long as it takes the arguments, `doctor` warns. one that doesn't is refused with a message saying which one to update
