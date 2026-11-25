@@ -170,9 +170,14 @@ pub fn allowed(cfg: &Config, mode: Mode, platform: Platform, way: &str) -> Vec<A
             what: "dns",
             detail: "dns to burner at the VM's gateway, which answers every name with the gateway and asks nobody".into(),
         });
+        let https = if mode == Mode::Fake {
+            "https whole too, through a CA made for the run that the VM trusts (a client that doesn't take it shows the name it asked for, its sni)"
+        } else {
+            "and for https the name the client asked for (its sni)"
+        };
         out.push(Allowed {
             what: "logged",
-            detail: "http requests whole, and for https the name the client asked for (its sni). ping and other udp stay blocked".into(),
+            detail: format!("http requests whole, {https}. ping and other udp stay blocked"),
         });
         return out;
     }
@@ -911,6 +916,28 @@ mod tests {
                 ..Rules::default()
             },
         }
+    }
+
+    #[test]
+    fn fake_says_what_it_logs() {
+        let logged = |m| {
+            allowed(&Config::default(), m, Platform::Linux, "")
+                .into_iter()
+                .find(|a| a.what == "logged")
+                .unwrap()
+                .detail
+        };
+        let fake = logged(Mode::Fake);
+        assert!(
+            fake.contains("https whole too, through a CA made for the run"),
+            "{fake}"
+        );
+        let sni = logged(Mode::FakeSni);
+        assert!(
+            sni.contains("for https the name the client asked for (its sni)"),
+            "{sni}"
+        );
+        assert!(!sni.contains("CA"), "{sni}");
     }
 
     #[test]
