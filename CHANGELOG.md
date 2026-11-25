@@ -1,5 +1,37 @@
 # changelog
 
+## 0.4.0
+
+- `--report` on run: what the command did inside the VM, after its output. the files it created, changed and deleted, the programs it ran, the services it asked for and where it connected. the file list comes from a second VM, an inspector, that boots after the run with the job's scratch disk attached read-only (the host never mounts it), the programs from the guest's own exec listener. `--json` has it as `files` and `processes`, and `sudo burner log ID --report` shows it again later. it costs a second boot and the walk, usually a second or two, 90s at most, and never changes the exit code. on linux and macs
+- stdout and stderr come back apart on 0.4 images, the command's stderr on stderr. `--merge-output` gives one stream on stdout, as before
+- the systemctl stand-in: on alpine and debian, `systemctl` and `service` start nothing, answer yes and keep a pretend state, so an installer gets to the parts you want to see. every call is written down, and a run that made any ends with one line saying so, `--report` or not
+- `--user` runs the command, and `burner shell --user` the login shell, as the image's `burner` user (uid 1000, sudo without a password), for installers that refuse root
+- a debian-systemd image: debian with systemd as pid 1, for installers that really start services. `burner setup debian-systemd` fetches it, and get.sh only brings it up on an upgrade when it's there. about 1.2s more per run than debian on an x86 box
+- dns goes through burner: a VM asks its own gateway, and burner asks again in its own words, to the resolvers this host uses (`net.dns = "host"`, the default) or to `net.resolvers` (`net.dns = "resolvers"`). so a pi-hole, split dns, a VPN's dns and a network that blocks outbound 53 all work, and the guest's own bytes never reach your resolver. every lookup is a row in the log
+- `--net fake` and `--net fake=sni`: nothing leaves the machine. burner answers every name with the VM's gateway and every tcp connection itself, to any address and port, and logs what came: http requests whole, and https too with `fake`, through a CA made for that run and put in the VM's trust store. its key never leaves the process that answers the VM's tls and dies with the run. `fake=sni` adds no CA and logs the tls server name only. on linux and macs. a shell takes the CA too, on a 0.4 image. `limits.net = "fake"` allows it and nothing more
+- on linux the result parser and the connection log's reader run as uids of the VM's own under a syscall allowlist, and so does burner's new gateway process (`burner __gateway`), so a parser bug in one run can't reach another run's helpers or files
+- every parser that reads bytes from a guest or a far end has a fuzz target. github fuzzes each one ten minutes a night, and `cargo test` replays every seed and saved crash
+- a filter reload keeps the counters, so the reader watchdog sees across one: a reader stuck right at a reload gets caught, and a connection flood at that moment no longer stops a healthy VM
+- refused runs are kept too (an unknown image, a limit, `--user` on an old image, a stdin spool that went idle), outcome `refused`. `keep_mib` under `[log]` caps each owner's records, 100 MiB by default. `log --list` marks a run that has a report with an `r`
+- every .deb in the debian images is checked against a sha256 lock in git (`images/NAME/lock-x86_64`, `lock-aarch64`), and the build fails on anything else. mmdebstrap and libkrun are pinned in `tools/pins`
+- an upgrade through install.sh that fails after it started replacing files (burner-net doesn't come up, the reaper's first pass fails, ctrl-c) is taken back, and it says what it put back. no VM starts while install.sh runs: `burner run` waits, `--no-wait` is busy
+- `burner images --json` and `burner version --json` say the guest protocol, `ls --json` shows `inspecting` while a run's inspector is up, and doctor warns about each image from before 0.4
+- `-H`: a 0.4 far end sends stdout and stderr apart and makes `--report` there, and the copy kept here keeps its report only when it reads back clean. an older far end runs as it did
+- the images have a small static helper, `burner-guest`, for the exec events, the file walk and `--user`, and the release has `guest-init`. `THIRD-PARTY-NOTICES` is in the release tarballs for the crates the CA brought in (rustls, rcgen, ring and what they pull in)
+
+things to know:
+
+- 0.3.x images keep working, as guest protocol 1: one merged stream, `--user` refused, and `--report` gets the network part with a line saying the rest wasn't looked at. `burner setup` on a mac, or `sudo burner setup alpine` (and `debian`) on linux, gets this release's. get.sh brings them up on an upgrade
+- scripts that read a run's stderr from its stdout: add `--merge-output`, or read `--json-fd`
+- a VM's nameserver is its gateway now, not `net.resolvers`, and `doctor --probe`'s gateway dns row is answered instead of blocked. dns straight to `net.resolvers` still works for tools that hard-code one
+- the stand-in starts nothing, so a service an installer "started" isn't running. use debian-systemd when it has to be
+- on debian-systemd `poweroff -f`, `reboot -f` and `halt -f` end the run with 125 and no result, since the command isn't in a pid namespace of its own there, and a root command can see init's state through /proc
+- json stays schema 1, additions only: verdict `faked`, kinds `http` and `tls`, `files`, `processes`, `network.dns`, `network.fake`. skip kinds and words you don't know
+- with `--net fake`, java's keystore, tools with their own roots built in, pinned certs and clients that only speak h2 don't take the CA: they show as tls rows with the name only
+- `jail.uid_base` needs 4096 free uids above it now (1024 before) and has to stay under 2^31, and doctor fails when an account or a subuid range has one of them. the parser no longer runs as the `burner-parse` user; install.sh keeps it for this release
+- on a mac `timing_secs.net_capped` is null (macnet doesn't count it yet), and burner's dns asks the primary resolvers only, not a VPN's scoped ones
+- on a mac, run `burner setup` again after `brew upgrade burner`, and `burner setup debian` or `debian-systemd` for the ones you have
+
 ## 0.3.1
 
 - the run log: every run and shell is kept, with a network or without, and survives a reboot. a record has the command (escaped, cut at 300 characters), image, net, tag, exit, owner, when it ran and the run's whole `--json` result, the connection log included. on linux it's in `/var/lib/burner/logs`, root-only, on a mac in `~/Library/Application Support/burner/logs`
