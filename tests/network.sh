@@ -825,6 +825,12 @@ ok = r["vm"]["net"] == "fake=sni" and n["net"] == "fake=sni" and n["fake"] == {"
 sys.exit(0 if ok else 1)
 PY
 check $? "fake=sni: no CA in the VM, the tls row has the name, not decrypted, the run says fake=sni" "$(head -c 300 "$T/sni.json")"
+# a shell with --net fake: init installs the run's CA from the job disk
+# before the login shell, so https in it goes through the CA as a run's does
+( sleep 8; printf 'echo "HTTPS $(curl -s -m 8 -o /dev/null -w %%{http_code} https://github.com/burnervm/x) CA $(sha256sum /usr/local/share/ca-certificates/burner-run.crt | head -c 8) ENV ${SSL_CERT_FILE:-none}"\r'; sleep 12; printf 'exit\r'; sleep 6 ) \
+  | script -qfec "sudo burner shell --net fake --ttl 60s $IMG" "$T/fakesh.out" >/dev/null 2>&1
+tr -d '\r' < "$T/fakesh.out" | grep -aq 'HTTPS 200 CA [0-9a-f]\{8\} ENV /etc/ssl/certs/ca-certificates.crt'
+check $? "fake in a shell: init installs the run's CA before the login shell, https goes through it" "$(tr -d '\r' < "$T/fakesh.out" | grep -a 'HTTPS\|burner:' | tail -n 3 | tr '\n' ' ' | head -c 300)"
 
 # ---- 0.4: the report's network part and the time at net.rate
 

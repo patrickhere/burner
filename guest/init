@@ -327,6 +327,24 @@ set_dns() {
     fi
 }
 
+# --net fake in a shell: the run's CA, which burner put on the job disk at
+# 512K (a run's job takes it in run.sh instead). into the system bundle and
+# where an installer's update-ca-certificates keeps it, and named for the
+# login shell in profile.d. nothing there, nothing done
+set_ca() {
+    c=$(dd if=/dev/vdc bs=1024 skip=512 count=8 2>/dev/null | tr -d '\000' \
+        | sed -n '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/p')
+    case $c in -----BEGIN*'-----END CERTIFICATE-----') ;; *) return 0 ;; esac
+    pem=/usr/local/share/ca-certificates/burner-run.crt
+    { mkdir -p "${pem%/*}" && printf '%s\n' "$c" > "$pem"; } 2>/dev/null || return 0
+    chmod 0644 "$pem"
+    b=/etc/ssl/certs/ca-certificates.crt
+    { cat "$pem" >> "$b"; } 2>/dev/null || b=$pem
+    printf 'export SSL_CERT_FILE=%s CURL_CA_BUNDLE=%s REQUESTS_CA_BUNDLE=%s NODE_EXTRA_CA_CERTS=%s PIP_CERT=%s GIT_SSL_CAINFO=%s CARGO_HTTP_CAINFO=%s\n' \
+        "$b" "$b" "$b" "$pem" "$b" "$b" "$b" > /etc/profile.d/burner-ca.sh 2>/dev/null || :
+    unset c pem b
+}
+
 # interactive: a login shell on the console, the VM ends when it exits
 shell_mode() {
     con=/dev/$(console_dev /proc/cmdline)
@@ -371,6 +389,8 @@ shell_mode() {
         echo "burner-init: the systemctl stand-in couldn't be set up" > "$con"
         halt
     fi
+    # --net fake: the run's CA, before anything in the shell runs
+    set_ca
     # --user: the login shell is the burner user's, in its home
     user=""
     grep -q 'burner\.user=1' /proc/cmdline && user=burner

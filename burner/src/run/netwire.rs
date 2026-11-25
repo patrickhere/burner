@@ -94,12 +94,12 @@ static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 
 /// `--net fake` for a run: the run's own CA (stream-x.md 2.7), held here
 /// for the process that answers the guest's tls, and its cert for the job.
-/// a shell has no job to install it from yet, so a shell's https shows the
-/// name only, as with fake=sni. None for anything else. it's made before
-/// the run queues for a slot, so it's good for the longest wait as well as
-/// the run's time limit
+/// a shell gets it on its job disk, which only a protocol 2 init reads, so
+/// a shell on an older image shows https names only, as with fake=sni.
+/// None for anything else. it's made before the run queues for a slot, so
+/// it's good for the longest wait as well as the run's time limit
 pub(super) fn make_ca(id: &str, p: &super::plan::Plan) -> anyhow::Result<Option<String>> {
-    if p.net != Mode::Fake || p.shell {
+    if !wants_ca(p.net, p.shell, p.proto) {
         return Ok(None);
     }
     let good_for = p.ttl.saturating_add(p.wait_secs);
@@ -116,6 +116,15 @@ pub(super) fn make_ca(id: &str, p: &super::plan::Plan) -> anyhow::Result<Option<
     let pem = m.pem.clone();
     crate::fakenet::ca::hold(m);
     Ok(Some(pem))
+}
+
+/// the guest protocol whose init installs the CA from a shell's job disk
+pub(super) const SHELL_CA_PROTO: u32 = 2;
+
+/// whether a run gets the run's CA: --net fake, and for a shell an init
+/// that installs it
+pub(super) fn wants_ca(net: Mode, shell: bool, proto: u32) -> bool {
+    net == Mode::Fake && (!shell || proto >= SHELL_CA_PROTO)
 }
 
 fn live<T>(f: impl FnOnce(&mut Option<Live>) -> T) -> T {
@@ -1313,6 +1322,19 @@ pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    /// a run with --net fake gets the CA on any image, a shell only where
+    /// init installs it, fake=sni and the rest never
+    #[test]
+    fn who_gets_the_ca() {
+        assert!(wants_ca(Mode::Fake, false, 1));
+        assert!(wants_ca(Mode::Fake, false, 2));
+        assert!(!wants_ca(Mode::Fake, true, 1));
+        assert!(wants_ca(Mode::Fake, true, SHELL_CA_PROTO));
+        for m in [Mode::None, Mode::FakeSni, Mode::Web, Mode::Open] {
+            assert!(!wants_ca(m, false, 2) && !wants_ca(m, true, 2), "{m:?}");
+        }
+    }
 
     #[test]
     fn slot_counts_from_one_run() {

@@ -560,10 +560,21 @@ fn run_vm(
     }
     // a shell has no job: its job disk carries the caller's terminal size
     let size = sys::term_size(1).unwrap_or((24, 80));
-    // --net fake: the run's own CA, its cert for the job (X 6.7)
+    // --net fake: the run's own CA, its cert for the job (X 6.7), or on a
+    // shell's job disk for init to install before the login shell
     let ca_pem = super::netwire::make_ca(id, p)?;
+    if p.shell && p.net == net::Mode::Fake && ca_pem.is_none() {
+        diag.put(
+            format!(
+                "burner: this image is too old to take the run's CA in a shell, https shows the SNI host only ({})\n",
+                image_fix(&p.img)
+            )
+            .as_bytes(),
+            None,
+        );
+    }
     if p.shell {
-        tty_disk(&job, size)?;
+        tty_disk(&job, size, ca_pem.as_deref())?;
     } else {
         build_job(&job, &p.cmd, a.input, spool.as_deref(), ca_pem.as_deref())?;
     }
@@ -1645,12 +1656,26 @@ fn spool_input(path: &Path, mode: Input, idle: Duration) -> Result<Option<PathBu
     Ok(Some(path.to_path_buf()))
 }
 
+/// where a shell's job disk holds the run's CA, and how much room it has
+pub(super) const TTY_CA_AT: u64 = 512 << 10;
+const TTY_CA_MAX: usize = 8 << 10;
+
 /// a shell's job disk: its first line is the caller's terminal size, which
-/// relay rewrites when the terminal is resized and guest init polls
-fn tty_disk(path: &Path, size: (u16, u16)) -> Result<()> {
+/// relay rewrites when the terminal is resized and guest init polls. with
+/// --net fake the run's CA sits at TTY_CA_AT, where a protocol 2 init reads
+/// it once before the login shell
+fn tty_disk(path: &Path, size: (u16, u16), ca: Option<&str>) -> Result<()> {
+    use std::os::unix::fs::FileExt;
     let f = File::create(path)?;
     f.set_len(1 << 20)?;
     super::console::write_size(&f, 0, size)?;
+    if let Some(pem) = ca {
+        anyhow::ensure!(
+            pem.len() <= TTY_CA_MAX,
+            "the run's CA is too big for the job disk"
+        );
+        f.write_all_at(pem.as_bytes(), TTY_CA_AT)?;
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
@@ -1982,6 +2007,41 @@ fn tail_of(path: &Path, n: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a shell's job disk: the size line at 0, the CA at TTY_CA_AT, and a
+    /// resize rewrites only the first
+    #[test]
+    fn tty_disk_holds_the_ca() {
+        use std::os::unix::fs::FileExt;
+        let d = std::env::temp_dir().join(format!("burner-ttydisk-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let p = d.join("job.tar");
+        tty_disk(&p, (24, 80), Some(pem)).unwrap();
+        let f = File::options().read(true).write(true).open(&p).unwrap();
+        super::super::console::write_size(&f, 7, (50, 200)).unwrap();
+        let b = fs::read(&p).unwrap();
+        assert_eq!(b.len(), 1 << 20);
+        assert!(b.starts_with(b"burner-tty 7 50 200 7\n"));
+        let at = TTY_CA_AT as usize;
+        assert_eq!(&b[at..at + pem.len()], pem.as_bytes());
+        assert!(b[at + pem.len()..].iter().all(|&c| c == 0));
+        let mut first = [0u8; 4];
+        f.read_exact_at(&mut first, TTY_CA_AT - 4).unwrap();
+        assert_eq!(first, [0; 4]);
+        let q = d.join("plain.tar");
+        tty_disk(&q, (24, 80), None).unwrap();
+        assert!(fs::read(&q).unwrap()[at..].iter().all(|&c| c == 0));
+        assert!(
+            tty_disk(
+                &d.join("big.tar"),
+                (24, 80),
+                Some(&"x".repeat(TTY_CA_MAX + 1))
+            )
+            .is_err()
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn json_fds_must_be_writable() {
