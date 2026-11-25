@@ -88,6 +88,12 @@ hexof() {
     if [ -z "$1" ]; then printf '='; else printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; fi
 }
 
+# the PEM cert in the first 8K of file $1 (--net fake's CA)
+ca_pem() {
+    head -c 8192 "$1" 2>/dev/null | tr -d '\000\r' \
+        | sed -n '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/p'
+}
+
 # pid $1 as an R line on stdout
 left_note() {
     e=$(readlink "/proc/$1/exe" 2>/dev/null)
@@ -135,6 +141,12 @@ inspect_mode() {
     resolv=""
     for ip in $(echo "$dns" | tr ',' ' '); do resolv="${resolv}nameserver $ip
 "; done
+    # and the run's CA (--net fake), at 512K on this VM's job disk: set_ca
+    # wrote it, with a newline, to its copy and the end of the bundle
+    dd if=/dev/vdc bs=1024 skip=512 count=8 2>/dev/null > /tmp/ca.in
+    ca=$(ca_pem /tmp/ca.in)
+    case $ca in -----BEGIN*'-----END CERTIFICATE-----') ca="$ca
+" ;; *) ca="" ;; esac
     # noload: the device is read-only, and a journal can't be replayed on it
     if ! mount -t ext4 -o ro,noload /dev/vdb /overlay 2>/dev/null; then
         echo "END error=mount" > "$R/files.end"
@@ -145,7 +157,8 @@ inspect_mode() {
         # on the scratch disk is init's (stage 2 writes to /dev before its
         # devtmpfs is there)
         "$GUEST" inspect --upper /overlay/upper --lower / --out "$R/files" \
-            --skip /dev --skip /proc --skip /sys ${dns:+--resolv "$(hexof "$resolv")"} 2>/dev/null
+            --skip /dev --skip /proc --skip /sys ${dns:+--resolv "$(hexof "$resolv")"} \
+            ${ca:+--ca "$(hexof "$ca")"} 2>/dev/null
     fi
     echo 0 > "$R/rc"
     (cd /tmp/r && tar -c -f /dev/vdd result) 2>/dev/null
@@ -327,22 +340,28 @@ set_dns() {
     fi
 }
 
-# --net fake in a shell: the run's CA, which burner put on the job disk at
-# 512K (a run's job takes it in run.sh instead). into the system bundle and
-# where an installer's update-ca-certificates keeps it, and named for the
-# login shell in profile.d. nothing there, nothing done
+# --net fake: the run's CA, the PEM read from $1 (a run's /job/ca.pem, or
+# what burner put at 512K on a shell's job disk). as root, before the job or
+# the login shell, so neither its user nor its namespace matters: into the
+# system bundle and where an installer's update-ca-certificates keeps it,
+# named in the variables tools read for the job, and in profile.d for a
+# login shell when $2 is shell. nothing there, nothing done
 set_ca() {
-    c=$(dd if=/dev/vdc bs=1024 skip=512 count=8 2>/dev/null | tr -d '\000' \
-        | sed -n '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/p')
-    case $c in -----BEGIN*'-----END CERTIFICATE-----') ;; *) return 0 ;; esac
+    c=$(ca_pem "$1")
+    case $c in -----BEGIN*'-----END CERTIFICATE-----') ;; *) unset c; return 0 ;; esac
     pem=/usr/local/share/ca-certificates/burner-run.crt
-    { mkdir -p "${pem%/*}" && printf '%s\n' "$c" > "$pem"; } 2>/dev/null || return 0
-    chmod 0644 "$pem"
+    { mkdir -p "${pem%/*}" && printf '%s\n' "$c" > "$pem" && chmod 0644 "$pem"; } 2>/dev/null || pem=""
     b=/etc/ssl/certs/ca-certificates.crt
-    { cat "$pem" >> "$b"; } 2>/dev/null || b=$pem
-    printf 'export SSL_CERT_FILE=%s CURL_CA_BUNDLE=%s REQUESTS_CA_BUNDLE=%s NODE_EXTRA_CA_CERTS=%s PIP_CERT=%s GIT_SSL_CAINFO=%s CARGO_HTTP_CAINFO=%s\n' \
-        "$b" "$b" "$b" "$pem" "$b" "$b" "$b" > /etc/profile.d/burner-ca.sh 2>/dev/null || :
-    unset c pem b
+    { printf '%s\n' "$c" >> "$b"; } 2>/dev/null || b=$pem
+    unset c
+    [ -n "$b" ] || return 0
+    export SSL_CERT_FILE="$b" CURL_CA_BUNDLE="$b" REQUESTS_CA_BUNDLE="$b" NODE_EXTRA_CA_CERTS="${pem:-$b}" \
+        PIP_CERT="$b" GIT_SSL_CAINFO="$b" CARGO_HTTP_CAINFO="$b"
+    if [ "${2:-}" = shell ]; then
+        printf 'export SSL_CERT_FILE=%s CURL_CA_BUNDLE=%s REQUESTS_CA_BUNDLE=%s NODE_EXTRA_CA_CERTS=%s PIP_CERT=%s GIT_SSL_CAINFO=%s CARGO_HTTP_CAINFO=%s\n' \
+            "$b" "$b" "$b" "${pem:-$b}" "$b" "$b" "$b" > /etc/profile.d/burner-ca.sh 2>/dev/null || :
+    fi
+    unset pem b
 }
 
 # interactive: a login shell on the console, the VM ends when it exits
@@ -390,7 +409,9 @@ shell_mode() {
         halt
     fi
     # --net fake: the run's CA, before anything in the shell runs
-    set_ca
+    dd if=/dev/vdc bs=1024 skip=512 count=8 2>/dev/null > /run/burner-ca.in
+    set_ca /run/burner-ca.in shell
+    rm -f /run/burner-ca.in
     # --user: the login shell is the burner user's, in its home
     user=""
     grep -q 'burner\.user=1' /proc/cmdline && user=burner
@@ -671,6 +692,9 @@ run_job() {
         fail input "input tar did not unpack: $(head -c 300 /result/untar.err)"
     else
         rm -f /job/input.tar /result/untar.err
+        # --net fake: the run's CA, as root before the job (an image from
+        # before 0.4 gets it from run.sh instead)
+        [ -f /job/ca.pem ] && set_ca /job/ca.pem
         stdin=/dev/null; [ -f /job/stdin ] && stdin=/job/stdin
         # what the job may write is the burner user's before it starts
         if [ -n "$user" ]; then

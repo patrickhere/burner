@@ -1,4 +1,4 @@
-//! `inspect --upper U --lower L --out F [--skip PATH]... [--resolv HEX]`:
+//! `inspect --upper U --lower L --out F [--skip PATH]... [--resolv HEX] [--ca HEX]`:
 //! the inspector VM's walk of the job's overlay upper dir. it runs after the
 //! job VM stopped, with the job's scratch disk mounted read-only at U and
 //! the pristine image as L, and lists what the job created, changed and
@@ -71,7 +71,16 @@ pub struct Args {
     pub out: OsString,
     pub skip: Vec<Vec<u8>>,
     pub resolv: Option<Vec<u8>>,
+    /// the run's CA as init installed it (--net fake)
+    pub ca: Option<Vec<u8>>,
 }
+
+/// where init puts the run's CA: its own copy, and the system bundle it
+/// appends it to
+pub const CA_COPY: &[u8] = b"/usr/local/share/ca-certificates/burner-run.crt";
+pub const CA_BUNDLE: &[u8] = b"/etc/ssl/certs/ca-certificates.crt";
+/// a bundle bigger than this is the job's, whatever it holds
+const CA_BUNDLE_MAX: u64 = 8 << 20;
 
 /// hex as --resolv takes it, either case
 pub fn unhex(s: &[u8]) -> Option<Vec<u8>> {
@@ -106,7 +115,7 @@ fn skip_path(p: &[u8]) -> Option<Vec<u8>> {
 /// the flags, each value the next argument. anything unknown, missing or
 /// given twice (but --skip) is a usage error
 pub fn parse_args(args: &[OsString]) -> Option<Args> {
-    let (mut upper, mut lower, mut out, mut resolv) = (None, None, None, None);
+    let (mut upper, mut lower, mut out, mut resolv, mut ca) = (None, None, None, None, None);
     let mut skip = Vec::new();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -121,6 +130,7 @@ pub fn parse_args(args: &[OsString]) -> Option<Args> {
                 true
             }
             "--resolv" => resolv.replace(unhex(v.as_bytes())?).is_none(),
+            "--ca" => ca.replace(unhex(v.as_bytes())?).is_none(),
             _ => false,
         };
         if !ok {
@@ -133,6 +143,7 @@ pub fn parse_args(args: &[OsString]) -> Option<Args> {
         out: out?,
         skip,
         resolv,
+        ca,
     })
 }
 
@@ -341,7 +352,7 @@ fn end_path(out: &OsString) -> OsString {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: burner-guest inspect --upper U --lower L --out F [--skip PATH]... [--resolv HEX]"
+        "usage: burner-guest inspect --upper U --lower L --out F [--skip PATH]... [--resolv HEX] [--ca HEX]"
     );
     ExitCode::from(2)
 }
@@ -697,6 +708,7 @@ pub mod walk {
         ldev: u64,
         skip: HashSet<Vec<u8>>,
         resolv: Option<&'a [u8]>,
+        ca: Option<&'a [u8]>,
         out: BufWriter<File>,
         hasher: Hasher,
         pending: Vec<Pending>,
@@ -777,6 +789,60 @@ pub mod walk {
             }
             v.sort();
             Some(v)
+        }
+
+        /// up to `max` bytes of U's or L's regular file, without following
+        /// a link or blocking on anything that isn't one
+        fn read_side(&self, upper: bool, rel: &[u8], max: u64) -> Option<Vec<u8>> {
+            let base = if upper { &self.upper } else { &self.lower };
+            let f = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(join(base, rel))
+                .ok()?;
+            let mut got = Vec::new();
+            f.take(max + 1).read_to_end(&mut got).ok()?;
+            (got.len() as u64 <= max).then_some(got)
+        }
+
+        /// the run's CA files are init's when they hold exactly what init
+        /// wrote (--net fake): its copy holding the cert alone, as 0644 and
+        /// owned like the image's bundle, and the bundle holding the
+        /// image's bytes with the cert after them, its mode and owner
+        /// unchanged. one the job changed after that is the job's
+        fn init_ca(&mut self, path: &[u8], rel: &[u8], m: &Metadata, lower_dir: bool) -> bool {
+            let Some(ca) = self.ca else {
+                return false;
+            };
+            if (path != CA_COPY && path != CA_BUNDLE) || !m.file_type().is_file() || !lower_dir {
+                return false;
+            }
+            let bundle_rel = &CA_BUNDLE[1..];
+            let Some(lb) = self
+                .lstat_lower(bundle_rel)
+                .filter(|l| l.file_type().is_file())
+            else {
+                return false;
+            };
+            if path == CA_COPY {
+                return m.mode() & 0o7777 == 0o644
+                    && (m.uid(), m.gid()) == (lb.uid(), lb.gid())
+                    && m.size() == ca.len() as u64
+                    && self.read_side(true, rel, ca.len() as u64).as_deref() == Some(ca);
+            }
+            if m.size() != lb.size() + ca.len() as u64
+                || m.size() > CA_BUNDLE_MAX
+                || (m.mode() & 0o7777, m.uid(), m.gid()) != (lb.mode() & 0o7777, lb.uid(), lb.gid())
+            {
+                return false;
+            }
+            let (Some(now), Some(was)) = (
+                self.read_side(true, rel, m.size()),
+                self.read_side(false, rel, lb.size()),
+            ) else {
+                return false;
+            };
+            now.len() == was.len() + ca.len() && now.starts_with(&was) && now.ends_with(ca)
         }
 
         /// /etc/resolv.conf is init's when it holds exactly what init wrote
@@ -888,6 +954,9 @@ pub mod walk {
                 return None;
             }
             if path == b"/etc/resolv.conf" && self.init_resolv(&rel, &um) {
+                return None;
+            }
+            if self.init_ca(&path, &rel, &um, job.lower_dir) {
                 return None;
             }
             let lm = if job.lower_dir {
@@ -1125,6 +1194,7 @@ pub mod walk {
             ldev,
             skip,
             resolv: a.resolv.as_deref(),
+            ca: a.ca.as_deref(),
             out: BufWriter::with_capacity(64 << 10, file),
             hasher: Hasher::new(lim),
             pending: Vec::new(),
@@ -1190,6 +1260,10 @@ mod tests {
         assert!(with(&["--resolv", "zz"]).is_none());
         assert!(with(&["--resolv", "00", "--resolv", "00"]).is_none());
         assert!(with(&["--resolv", ""]).unwrap().resolv == Some(Vec::new()));
+        assert_eq!(with(&["--ca", "410a"]).unwrap().ca, Some(b"A\n".to_vec()));
+        assert!(with(&["--ca", "41", "--ca", "41"]).is_none());
+        assert!(with(&["--ca", "4"]).is_none());
+        assert!(parse_args(&os(&ok)).unwrap().ca.is_none());
         assert!(with(&["--skip", "rel"]).is_none());
         assert!(with(&["--skip"]).is_none());
         assert!(with(&["--dns", "x"]).is_none());
@@ -1366,6 +1440,7 @@ mod linux_tests {
                 out: self.0.join("files").into(),
                 skip: Vec::new(),
                 resolv: None,
+                ca: None,
             }
         }
 
@@ -1546,6 +1621,66 @@ mod linux_tests {
         a.resolv = Some(b"nameserver 10.0.0.2\n".to_vec());
         run(&a, &Limits::default()).unwrap();
         assert_eq!(find(&t.lines(), b"/etc/resolv.conf").unwrap()[1], "created");
+    }
+
+    /// the run's CA files as init left them aren't the job's; any change
+    /// the job made after, to content, mode or owner, is
+    #[test]
+    fn walk_leaves_out_inits_ca() {
+        let ca = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let base = b"image roots\n";
+        let set = |t: &Tree, bundle: &[u8], bmode: u32, copy: &[u8], cmode: u32| {
+            mkdir(&t.l("etc/ssl/certs"), 0o755);
+            mkdir(&t.l("usr/local/share/ca-certificates"), 0o755);
+            write(&t.l("etc/ssl/certs/ca-certificates.crt"), base, 0o644);
+            mkdir(&t.u("etc/ssl/certs"), 0o755);
+            mkdir(&t.u("usr/local/share/ca-certificates"), 0o755);
+            write(&t.u("etc/ssl/certs/ca-certificates.crt"), bundle, bmode);
+            write(
+                &t.u("usr/local/share/ca-certificates/burner-run.crt"),
+                copy,
+                cmode,
+            );
+        };
+        let listed = |t: &Tree, ca: Option<&[u8]>| -> Vec<Vec<u8>> {
+            let mut a = t.args();
+            a.ca = ca.map(|c| c.to_vec());
+            run(&a, &Limits::default()).unwrap();
+            t.lines().into_iter().map(|(p, _)| p).collect()
+        };
+        let both = [CA_BUNDLE.to_vec(), CA_COPY.to_vec()];
+        let inits = [&base[..], ca].concat();
+        // as init wrote them: left out, and without --ca listed
+        let t = Tree::new();
+        set(&t, &inits, 0o644, ca, 0o644);
+        assert!(listed(&t, Some(ca)).is_empty());
+        let l = listed(&t, None);
+        assert!(both.iter().all(|p| l.contains(p)), "{l:?}");
+        // another cert, more after it, a mode the job set, a copy that
+        // isn't the cert: each the job's
+        for (bundle, bmode, copy, cmode, want) in [
+            (
+                [&base[..], b"other\n"].concat(),
+                0o644,
+                ca.to_vec(),
+                0o644,
+                &both[..1],
+            ),
+            (
+                [&inits[..], b"more\n"].concat(),
+                0o644,
+                ca.to_vec(),
+                0o644,
+                &both[..1],
+            ),
+            (inits.clone(), 0o666, ca.to_vec(), 0o644, &both[..1]),
+            (inits.clone(), 0o644, b"x".to_vec(), 0o644, &both[1..]),
+            (inits.clone(), 0o644, ca.to_vec(), 0o755, &both[1..]),
+        ] {
+            let t = Tree::new();
+            set(&t, &bundle, bmode, &copy, cmode);
+            assert_eq!(listed(&t, Some(ca)), want);
+        }
     }
 
     #[test]

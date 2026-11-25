@@ -825,6 +825,12 @@ ok = r["vm"]["net"] == "fake=sni" and n["net"] == "fake=sni" and n["fake"] == {"
 sys.exit(0 if ok else 1)
 PY
 check $? "fake=sni: no CA in the VM, the tls row has the name, not decrypted, the run says fake=sni" "$(head -c 300 "$T/sni.json")"
+# --net fake with --user: init installs the run's CA as root before the job,
+# so the system bundle has it and a sudo that drops the job's variables
+# still trusts it
+burner run --img "$IMG" --net fake --user -- 'echo "U $(id -u) HTTPS $(sudo curl -s -m 8 -o /dev/null -w %{http_code} https://github.com/burnervm/x) ENV ${SSL_CERT_FILE:-none}"' </dev/null > "$T/fakeu.txt" 2>/dev/null
+grep -qx 'U 1000 HTTPS 200 ENV /etc/ssl/certs/ca-certificates.crt' "$T/fakeu.txt"
+check $? "fake with --user: init installs the run's CA as root, sudo curl as the job trusts it" "$(head -c 300 "$T/fakeu.txt")"
 # a shell with --net fake: init installs the run's CA from the job disk
 # before the login shell, so https in it goes through the CA as a run's does
 ( sleep 8; printf 'echo "HTTPS $(curl -s -m 8 -o /dev/null -w %%{http_code} https://github.com/burnervm/x) CA $(sha256sum /usr/local/share/ca-certificates/burner-run.crt | head -c 8) ENV ${SSL_CERT_FILE:-none}"\r'; sleep 12; printf 'exit\r'; sleep 6 ) \

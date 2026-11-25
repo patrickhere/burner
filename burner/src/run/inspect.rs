@@ -48,12 +48,20 @@ pub(super) enum Inspected {
 }
 
 /// the run's slot is still held, the job's VM has exited, its jail (linux)
-/// or VM dir (mac) is still there. `dns` is the job's burner.dns word, so the
-/// list can leave out the resolv.conf init wrote
-pub(super) fn inspect(cfg: &Config, p: &Plan, id: &str, uid: u32, dns: &str) -> Inspected {
+/// or VM dir (mac) is still there. `dns` is the job's burner.dns word and
+/// `ca` the run's CA (--net fake), so the list can leave out the resolv.conf
+/// and the CA files init wrote
+pub(super) fn inspect(
+    cfg: &Config,
+    p: &Plan,
+    id: &str,
+    uid: u32,
+    dns: &str,
+    ca: Option<&str>,
+) -> Inspected {
     let t = Instant::now();
     let secs = |t: Instant| (t.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
-    let r = run(cfg, p, id, uid, dns);
+    let r = run(cfg, p, id, uid, dns, ca);
     let name = cgroup::inspector(id);
     cleanup(cfg, &name);
     match r {
@@ -71,9 +79,16 @@ fn failed(_: impl std::fmt::Debug) -> Why {
 }
 
 /// boots it, waits for it, parses its disk. Ok(None) when stopped
-fn run(cfg: &Config, p: &Plan, id: &str, uid: u32, dns: &str) -> Result<Option<Files>, Why> {
+fn run(
+    cfg: &Config,
+    p: &Plan,
+    id: &str,
+    uid: u32,
+    dns: &str,
+    ca: Option<&str>,
+) -> Result<Option<Files>, Why> {
     let name = cgroup::inspector(id);
-    let (mut child, raw, dir) = launch_vm(cfg, p, id, &name, uid, dns).map_err(failed)?;
+    let (mut child, raw, dir) = launch_vm(cfg, p, id, &name, uid, dns, ca).map_err(failed)?;
     let deadline = Instant::now() + Duration::from_secs(HOST_SECS);
     let marked = Ledger::open(&cfg.paths.state).and_then(|led| {
         led.update(id, |v| {
@@ -181,14 +196,25 @@ fn boot_line(console: &str, token: &str, dns: &str) -> String {
     )
 }
 
-/// a disk with nothing on it: the inspector reads its words off the kernel line
-fn empty_disk(path: &Path) -> std::io::Result<()> {
+/// the inspector's job disk: nothing on it but the run's CA, where a
+/// shell's has it (--net fake). its other words are on the kernel line
+fn job_disk(path: &Path, ca: Option<&str>) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
     let f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    f.set_len(1 << 20)
+    f.set_len(1 << 20)?;
+    match ca {
+        Some(pem) if pem.len() <= launch::JOB_CA_MAX => {
+            f.write_all_at(pem.as_bytes(), launch::JOB_CA_AT)
+        }
+        Some(_) => Err(std::io::Error::other(
+            "the run's CA is too big for the job disk",
+        )),
+        None => Ok(()),
+    }
 }
 
 /// linux: firecracker under the jailer as the run's uid, in a jail and cgroup
@@ -202,6 +228,7 @@ fn launch_vm(
     name: &str,
     uid: u32,
     dns: &str,
+    ca: Option<&str>,
 ) -> Result<(Child, File, std::path::PathBuf)> {
     use serde_json::json;
     let jails = cfg.paths.root.join("jail/firecracker");
@@ -216,7 +243,7 @@ fn launch_vm(
     for f in ["vmlinux", "rootfs.ext4", "scratch.ext4"] {
         fs::hard_link(job.join(f), root.join(f)).with_context(|| format!("linking {f}"))?;
     }
-    empty_disk(&root.join("job.tar"))?;
+    job_disk(&root.join("job.tar"), ca)?;
     let raw = root.join("result.raw");
     launch::reserve(cfg, &raw, RESULT_SIZE)?;
     let raw_fd = File::open(&raw)?;
@@ -307,6 +334,7 @@ fn launch_vm(
     _name: &str,
     _uid: u32,
     dns: &str,
+    ca: Option<&str>,
 ) -> Result<(Child, File, std::path::PathBuf)> {
     let dir = cfg.paths.root.join(super::admin::VM_DIRS).join(id);
     let kernel = fs::canonicalize(cfg.paths.root.join("kernel/vmlinux"))?;
@@ -321,7 +349,7 @@ fn launch_vm(
         crate::config::trusted_file(f)?;
     }
     let job = dir.join("inspect-job.tar");
-    empty_disk(&job)?;
+    job_disk(&job, ca)?;
     let raw = dir.join("inspect.raw");
     launch::reserve(cfg, &raw, RESULT_SIZE)?;
     let raw_fd = File::open(&raw)?;

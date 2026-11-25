@@ -118,13 +118,15 @@ pub(super) fn make_ca(id: &str, p: &super::plan::Plan) -> anyhow::Result<Option<
     Ok(Some(pem))
 }
 
-/// the guest protocol whose init installs the CA from a shell's job disk
-pub(super) const SHELL_CA_PROTO: u32 = 2;
+/// the guest protocol whose init installs the run's CA itself, as root
+/// before the job or the login shell (a run's from its job tar, a shell's
+/// from its job disk). older images get run.sh's prologue, shells nothing
+pub(super) const INIT_CA_PROTO: u32 = 2;
 
 /// whether a run gets the run's CA: --net fake, and for a shell an init
 /// that installs it
 pub(super) fn wants_ca(net: Mode, shell: bool, proto: u32) -> bool {
-    net == Mode::Fake && (!shell || proto >= SHELL_CA_PROTO)
+    net == Mode::Fake && (!shell || proto >= INIT_CA_PROTO)
 }
 
 fn live<T>(f: impl FnOnce(&mut Option<Live>) -> T) -> T {
@@ -1330,7 +1332,7 @@ mod tests {
         assert!(wants_ca(Mode::Fake, false, 1));
         assert!(wants_ca(Mode::Fake, false, 2));
         assert!(!wants_ca(Mode::Fake, true, 1));
-        assert!(wants_ca(Mode::Fake, true, SHELL_CA_PROTO));
+        assert!(wants_ca(Mode::Fake, true, INIT_CA_PROTO));
         for m in [Mode::None, Mode::FakeSni, Mode::Web, Mode::Open] {
             assert!(!wants_ca(m, false, 2) && !wants_ca(m, true, 2), "{m:?}");
         }

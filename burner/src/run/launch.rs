@@ -576,7 +576,15 @@ fn run_vm(
     if p.shell {
         tty_disk(&job, size, ca_pem.as_deref())?;
     } else {
-        build_job(&job, &p.cmd, a.input, spool.as_deref(), ca_pem.as_deref())?;
+        let prologue = p.proto < super::netwire::INIT_CA_PROTO;
+        build_job(
+            &job,
+            &p.cmd,
+            a.input,
+            spool.as_deref(),
+            ca_pem.as_deref(),
+            prologue,
+        )?;
     }
 
     record::mark(Mark::Queue);
@@ -867,7 +875,8 @@ fn run_vm(
                     files = if !meta.helper {
                         not_seen("no_helper").0
                     } else {
-                        match super::inspect::inspect(cfg, p, id, uid, &vmm_dns) {
+                        match super::inspect::inspect(cfg, p, id, uid, &vmm_dns, ca_pem.as_deref())
+                        {
                             Inspected::Listed(f, secs) => {
                                 record::set_inspect(secs);
                                 *f
@@ -1656,13 +1665,14 @@ fn spool_input(path: &Path, mode: Input, idle: Duration) -> Result<Option<PathBu
     Ok(Some(path.to_path_buf()))
 }
 
-/// where a shell's job disk holds the run's CA, and how much room it has
-pub(super) const TTY_CA_AT: u64 = 512 << 10;
-const TTY_CA_MAX: usize = 8 << 10;
+/// where a shell's job disk, or the inspector's, holds the run's CA, and
+/// how much room it has
+pub(super) const JOB_CA_AT: u64 = 512 << 10;
+pub(super) const JOB_CA_MAX: usize = 8 << 10;
 
 /// a shell's job disk: its first line is the caller's terminal size, which
 /// relay rewrites when the terminal is resized and guest init polls. with
-/// --net fake the run's CA sits at TTY_CA_AT, where a protocol 2 init reads
+/// --net fake the run's CA sits at JOB_CA_AT, where a protocol 2 init reads
 /// it once before the login shell
 fn tty_disk(path: &Path, size: (u16, u16), ca: Option<&str>) -> Result<()> {
     use std::os::unix::fs::FileExt;
@@ -1671,20 +1681,21 @@ fn tty_disk(path: &Path, size: (u16, u16), ca: Option<&str>) -> Result<()> {
     super::console::write_size(&f, 0, size)?;
     if let Some(pem) = ca {
         anyhow::ensure!(
-            pem.len() <= TTY_CA_MAX,
+            pem.len() <= JOB_CA_MAX,
             "the run's CA is too big for the job disk"
         );
-        f.write_all_at(pem.as_bytes(), TTY_CA_AT)?;
+        f.write_all_at(pem.as_bytes(), JOB_CA_AT)?;
     }
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
 
-/// the guest takes the run's CA before the command: into the system bundle
-/// (or, when the job can't write it, a bundle of its own), where an
-/// installer's update-ca-certificates keeps it, and named in the variables
-/// tools read. a tool that's missing never fails the job (X 6.7, the same
-/// install a protocol 2 init will do)
+/// an image from before 0.4 takes the run's CA in run.sh, before the
+/// command: into the system bundle (or, when the job can't write it, a
+/// bundle of its own), where an installer's update-ca-certificates keeps it,
+/// and named in the variables tools read. a tool that's missing never fails
+/// the job. a protocol 2 init does the same as root before the job starts
+/// (guest/init set_ca), so the job's user and namespace don't matter
 const CA_PROLOGUE: &str = r#"if [ -f /job/ca.pem ]; then
 b=/etc/ssl/certs/ca-certificates.crt
 if ! { cat /job/ca.pem >> "$b"; } 2>/dev/null; then b=/tmp/burner-ca.crt; { cat /etc/ssl/certs/ca-certificates.crt /job/ca.pem > "$b"; } 2>/dev/null || b=/job/ca.pem; fi
@@ -1700,12 +1711,13 @@ fn build_job(
     mode: Input,
     spool: Option<&Path>,
     ca: Option<&str>,
+    prologue: bool,
 ) -> Result<()> {
     let f = File::create(job)?;
     let mut b = tar::Builder::new(f);
     let script = match ca {
-        Some(_) => format!("{CA_PROLOGUE}{cmd}\n"),
-        None => format!("{cmd}\n"),
+        Some(_) if prologue => format!("{CA_PROLOGUE}{cmd}\n"),
+        _ => format!("{cmd}\n"),
     };
     let mut h = tar::Header::new_ustar();
     h.set_size(script.len() as u64);
@@ -2008,7 +2020,45 @@ fn tail_of(path: &Path, n: u64) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// a shell's job disk: the size line at 0, the CA at TTY_CA_AT, and a
+    /// the CA goes in a job as ca.pem either way, and run.sh installs it
+    /// itself only for an image whose init doesn't
+    #[test]
+    fn job_tar_and_the_ca() {
+        let d = std::env::temp_dir().join(format!("burner-jobtar-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let read = |p: &Path| -> Vec<(String, String)> {
+            let mut a = tar::Archive::new(File::open(p).unwrap());
+            a.entries()
+                .unwrap()
+                .map(|e| {
+                    let mut e = e.unwrap();
+                    let name = e.path().unwrap().to_string_lossy().into_owned();
+                    let mut body = String::new();
+                    std::io::Read::read_to_string(&mut e, &mut body).unwrap();
+                    (name, body)
+                })
+                .collect()
+        };
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        for (prologue, want) in [(true, true), (false, false)] {
+            let p = d.join(format!("job-{prologue}.tar"));
+            build_job(&p, "echo hi", Input::None, None, Some(pem), prologue).unwrap();
+            let got = read(&p);
+            assert_eq!(got[0].0, "run.sh");
+            assert_eq!(got[0].1.starts_with(CA_PROLOGUE), want);
+            assert!(got[0].1.ends_with("echo hi\n"));
+            assert_eq!(got[1], ("ca.pem".to_string(), pem.to_string()));
+        }
+        let p = d.join("plain.tar");
+        build_job(&p, "echo hi", Input::None, None, None, true).unwrap();
+        assert_eq!(
+            read(&p),
+            vec![("run.sh".to_string(), "echo hi\n".to_string())]
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// a shell's job disk: the size line at 0, the CA at JOB_CA_AT, and a
     /// resize rewrites only the first
     #[test]
     fn tty_disk_holds_the_ca() {
@@ -2023,11 +2073,11 @@ mod tests {
         let b = fs::read(&p).unwrap();
         assert_eq!(b.len(), 1 << 20);
         assert!(b.starts_with(b"burner-tty 7 50 200 7\n"));
-        let at = TTY_CA_AT as usize;
+        let at = JOB_CA_AT as usize;
         assert_eq!(&b[at..at + pem.len()], pem.as_bytes());
         assert!(b[at + pem.len()..].iter().all(|&c| c == 0));
         let mut first = [0u8; 4];
-        f.read_exact_at(&mut first, TTY_CA_AT - 4).unwrap();
+        f.read_exact_at(&mut first, JOB_CA_AT - 4).unwrap();
         assert_eq!(first, [0; 4]);
         let q = d.join("plain.tar");
         tty_disk(&q, (24, 80), None).unwrap();
@@ -2036,7 +2086,7 @@ mod tests {
             tty_disk(
                 &d.join("big.tar"),
                 (24, 80),
-                Some(&"x".repeat(TTY_CA_MAX + 1))
+                Some(&"x".repeat(JOB_CA_MAX + 1))
             )
             .is_err()
         );
