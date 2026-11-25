@@ -17,7 +17,7 @@
 - an upgrade through install.sh that fails after it started replacing files (burner-net doesn't come up, the reaper's first pass fails, ctrl-c) is taken back, and it says what it put back. no VM starts while install.sh runs: `burner run` waits, `--no-wait` is busy
 - `burner images --json` and `burner version --json` say the guest protocol, `ls --json` shows `inspecting` while a run's inspector is up, and doctor warns about each image from before 0.4
 - `-H`: a 0.4 far end sends stdout and stderr apart and makes `--report` there, and the copy kept here keeps its report only when it reads back clean. an older far end runs as it did
-- the images have a small static helper, `burner-guest`, for the exec events, the file walk and `--user`, and the release has `guest-init`. `THIRD-PARTY-NOTICES` is in the release tarballs for the crates the CA brought in (rustls, rcgen, ring and what they pull in)
+- the images have a small static helper, `burner-guest`, for the exec events, the file walk and `--user`, and the release has `guest-init`. `THIRD-PARTY-NOTICES` is in the release tarballs, with the licence of every crate in the release builds
 
 things to know:
 

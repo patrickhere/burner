@@ -452,6 +452,6 @@ both VM suites run on github's kvm runners on every push to main, once on each i
 
 MIT or Apache-2.0, your pick. see `LICENSE-MIT` and `LICENSE-APACHE`. security reports: `SECURITY.md`.
 
-the crates behind `--net fake`'s CA and tls (ring, rustls, rcgen and what they pull in) keep their own licences. their notices are in `THIRD-PARTY-NOTICES`, which ships next to the binary.
+the crates burner is built from keep their own licences. `THIRD-PARTY-NOTICES` has the notice for every one in the release builds, and ships next to the binary.
 
 the logo and the rest of `brand/` are cc-by-4.0, and the name and the `>]` mark come with a short trademark note. both are in `brand/README.md`.
