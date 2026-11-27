@@ -825,6 +825,24 @@ ok = r["vm"]["net"] == "fake=sni" and n["net"] == "fake=sni" and n["fake"] == {"
 sys.exit(0 if ok else 1)
 PY
 check $? "fake=sni: no CA in the VM, the tls row has the name, not decrypted, the run says fake=sni" "$(head -c 300 "$T/sni.json")"
+# past the gateway's caps (32 caught connections, 8 dns streams at once) it
+# closes the rest, and each one from the guest is a record lost: the log
+# says it isn't whole, and the run goes on
+HOLD="$PRE"'h() { if [ -x /bin/bash ]; then /bin/bash -c "exec 3<>/dev/tcp/$1/$2 && sleep 6"; else sleep 6 | timeout 7 nc "$1" "$2"; fi; }
+g=$(sed -n s/^nameserver.//p /etc/resolv.conf | head -n 1)
+'
+json3 "$T/capf.json" burner run --img "$IMG" --net fake --json-fd 3 -- "$HOLD"'for i in $(seq 1 40); do h 198.51.100.6 80 >/dev/null 2>&1 & done; wait; echo held' </dev/null > "$T/capf.txt" 2>/dev/null
+json3 "$T/capd.json" burner run --img "$IMG" --net web --json-fd 3 -- "$HOLD"'for i in $(seq 1 12); do h $g 53 >/dev/null 2>&1 & done; wait; echo held' </dev/null > "$T/capd.txt" 2>/dev/null
+python3 -I - "$T/capf.json" 8 "$T/capd.json" 4 <<'PY'
+import json, sys
+for f, want in zip(sys.argv[1::2], sys.argv[2::2]):
+    r = json.load(open(f))["result"]
+    n = r["network"]
+    if not (r["outcome"] == "exited" and r["rc"] == 0 and not n["complete"] and n["lost"] >= int(want)):
+        print(f, r["outcome"], r["rc"], n["complete"], n["lost"])
+        sys.exit(1)
+PY
+check $? "gateway caps: caught connections past 32 and dns streams past 8 are closed and counted lost, the log isn't whole" "$(cat "$T/capf.txt" "$T/capd.txt" | tr '\n' ' ') $(head -c 200 "$T/capf.json")"
 # --net fake with --user: init installs the run's CA as root before the job,
 # so the system bundle has it and a sudo that drops the job's variables
 # still trusts it
