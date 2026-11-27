@@ -4,8 +4,10 @@
 //!
 //! - `as-user NAME [--home] -- CMD...`: run CMD as NAME from the image's
 //!   /etc/passwd and /etc/group, with HOME, USER and LOGNAME set
-//! - `procs OUT`: the exec listener for --report
+//! - `frame TOKEN`: stderr's live view as console frames (protocol 2)
+//! - `procs [--job-ns] OUT`: the exec listener for --report
 //! - `inspect ...`: the inspector VM's walk of the job's scratch disk
+//! - `check`: its version, for image-setup's check that it runs in the image
 
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -16,7 +18,13 @@ mod procs;
 mod user;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: burner-guest as-user NAME [--home] -- CMD...");
+    eprintln!(
+        "usage: burner-guest as-user NAME [--home] -- CMD...
+       burner-guest frame TOKEN
+       burner-guest procs [--job-ns] OUT
+       burner-guest inspect --upper U --lower L --out F [--skip PATH]... [--resolv HEX] [--ca HEX]
+       burner-guest check"
+    );
     ExitCode::from(2)
 }
 

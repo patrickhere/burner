@@ -555,7 +555,6 @@ pub(crate) mod linux {
         }
     }
 
-    /// reads every datagram that's there now, or until a signal says stop
     /// reads until the socket is empty. `last`: the final pass after
     /// SIGTERM, which reads on until its deadline, then counts a loss: a
     /// process still making events can't hold the end up
