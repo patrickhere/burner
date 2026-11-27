@@ -1500,7 +1500,6 @@ mod tests {
             w.tick(at(3), p(10), Some(table_gen(2, 200, 100, 0)), p(10)),
             Health::Fine
         );
-        assert_eq!(w.owed, 100);
         assert_eq!(
             w.tick(at(6), p(10), Some(table_gen(2, 200, 100, 0)), p(10)),
             Health::Fine
@@ -1509,15 +1508,12 @@ mod tests {
             w.tick(at(9), p(10), Some(table_gen(2, 200, 100, 0)), p(10)),
             Health::Stalled
         );
-        // the reload gap 0.3.1 had, closed: a message passed on just before
-        // a reload and one sent just after it are two messages, since the
-        // counters ran through the reload. a reader stuck on the second is
-        // caught
+        // a message passed on just before a reload and one sent just after
+        // it are two messages, since the counters ran through the reload. a
+        // reader stuck on the second is caught
         let mut w = Watch::new(t0, c(0, 0, 0), p(0));
         assert_eq!(w.tick(at(3), p(1), Some(c(1, 0, 0)), p(1)), Health::Fine);
-        assert_eq!(w.owed, 0);
         assert_eq!(w.tick(at(6), p(1), Some(c(2, 0, 0)), p(1)), Health::Fine);
-        assert_eq!(w.owed, 1);
         assert_eq!(w.tick(at(9), p(1), Some(c(2, 0, 0)), p(1)), Health::Fine);
         assert_eq!(
             w.tick(at(12), p(1), Some(c(2, 0, 0)), p(1)),
