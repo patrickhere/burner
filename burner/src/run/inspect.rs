@@ -8,7 +8,6 @@
 //! cgroup (linux) is the run's ID-i, so kill, the reaper and teardown cover it
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::chown;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -74,7 +73,9 @@ pub(super) fn inspect(
 /// why it didn't list, files.why's word
 struct Why(&'static str);
 
-fn failed(_: impl std::fmt::Debug) -> Why {
+/// files.why has only the word, so what went wrong goes to syslog
+fn failed(id: &str, e: anyhow::Error) -> Why {
+    sys::syslog(&format!("{id}: the inspector failed: {e:#}"));
     Why("inspector_failed")
 }
 
@@ -88,7 +89,8 @@ fn run(
     ca: Option<&str>,
 ) -> Result<Option<Files>, Why> {
     let name = cgroup::inspector(id);
-    let (mut child, raw, dir) = launch_vm(cfg, p, id, &name, uid, dns, ca).map_err(failed)?;
+    let (mut child, raw, dir) =
+        launch_vm(cfg, p, id, &name, uid, dns, ca).map_err(|e| failed(id, e))?;
     let deadline = Instant::now() + Duration::from_secs(HOST_SECS);
     let marked = Ledger::open(&cfg.paths.state).and_then(|led| {
         led.update(id, |v| {
@@ -99,15 +101,12 @@ fn run(
     // a VM nobody's watching never stays up
     if let Err(e) = marked {
         stop(&mut child, &name);
-        return Err(failed(e));
+        return Err(failed(id, e));
     }
     // the console is drained, never shown: the inspector says nothing to you
     if let Some(mut out) = child.stdout.take() {
         std::thread::spawn(move || {
-            let mut sink = std::io::sink();
-            let _ = std::io::copy(&mut (&mut out).take(1 << 20), &mut sink);
-            let mut buf = [0u8; 65536];
-            while matches!(out.read(&mut buf), Ok(n) if n > 0) {}
+            let _ = std::io::copy(&mut out, &mut std::io::sink());
         });
     }
     let mut timed_out = false;
