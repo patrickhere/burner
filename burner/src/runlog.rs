@@ -1076,7 +1076,7 @@ fn command_of(cmd: &str) -> String {
     text(&one, COMMAND_CAP)
 }
 
-fn outcome_name(o: RunOutcome) -> String {
+pub(crate) fn outcome_name(o: RunOutcome) -> String {
     match serde_json::to_value(o) {
         Ok(Value::String(s)) => s,
         _ => "sandbox_error".into(),

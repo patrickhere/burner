@@ -473,7 +473,7 @@ fn run(cfg: &Config, a: &RunArgs) -> Result<u8> {
 
 /// the report after the run, from the record as it stands
 fn print_report(a: &RunArgs, p: &Plan, id: &str, code: u8, net: Option<&crate::netlog::NetLog>) {
-    let r = record::peek();
+    let (outcome, rc, secs, r) = record::peek();
     let h = super::report::Head {
         id,
         img: &p.img,
@@ -481,12 +481,9 @@ fn print_report(a: &RunArgs, p: &Plan, id: &str, code: u8, net: Option<&crate::n
         stdin: a.input == Input::Stdin,
         host: None,
         exit: code,
-        outcome: r
-            .get("outcome")
-            .and_then(|o| o.as_str())
-            .unwrap_or("exited"),
-        rc: r.get("rc").and_then(|c| c.as_i64()),
-        secs: r.get("secs").and_then(|s| s.as_f64()).unwrap_or(0.0),
+        outcome: &crate::runlog::outcome_name(outcome),
+        rc: rc.map(i64::from),
+        secs,
         net: p.net.name(),
     };
     for line in super::report::lines(&h, &r, net) {

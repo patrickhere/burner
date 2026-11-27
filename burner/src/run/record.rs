@@ -470,14 +470,15 @@ pub(super) fn set_network(n: crate::netlog::NetLog) {
 }
 
 /// the run as it stands, for the report printed before the json: how it
-/// ended so far, its parts, the time since it was queued
-pub(super) fn peek() -> Value {
+/// ended so far (rc only for an exit), the time since it was queued, and
+/// its parts as the report reads them
+pub(super) fn peek() -> (RunOutcome, Option<i32>, f64, Value) {
     with(|r| {
         let (o, rc) = r.outcome.unwrap_or((RunOutcome::SandboxError, None));
         let secs = r.marks[Mark::Queue as usize].map_or(0.0, |q| q.elapsed().as_secs_f64());
-        json!({"outcome": o, "rc": rc.filter(|_| o == RunOutcome::Exited), "secs": secs,
-               "files": r.files, "processes": r.processes,
-               "timing_secs": {"net_capped": r.net_capped}})
+        let parts = json!({"files": r.files, "processes": r.processes,
+                           "timing_secs": {"net_capped": r.net_capped}});
+        (o, rc.filter(|_| o == RunOutcome::Exited), secs, parts)
     })
 }
 
