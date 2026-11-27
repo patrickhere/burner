@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::record::{Files, Processes, Service};
+use super::records::{arg, text};
 use crate::guesttext;
 
 /// result/services as guest init copies it
@@ -90,40 +91,6 @@ pub fn why_word(w: &str) -> Option<&'static str> {
     WHYS.iter().copied().find(|x| *x == w)
 }
 
-/// the bytes of a hex word, `=` for none
-fn unhex(w: &str) -> Option<Vec<u8>> {
-    if w == "=" {
-        return Some(Vec::new());
-    }
-    if w.is_empty() || !w.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..w.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(w.get(i..i + 2)?, 16).ok())
-        .collect()
-}
-
-/// guest text as the report keeps it: escaped, cut to `max` characters
-fn text(b: &[u8], max: usize) -> String {
-    let e = guesttext::escape(b);
-    if e.chars().count() <= max {
-        return e;
-    }
-    // cut on a char, never inside an escape
-    let mut out = String::new();
-    for c in e.chars() {
-        if out.chars().count() >= max {
-            break;
-        }
-        out.push(c);
-    }
-    while !guesttext::is_escaped(&out) {
-        out.pop();
-    }
-    out
-}
-
 const TOOLS: &[&str] = &["systemctl", "service", "rc-service", "rc-update", "systemd"];
 const SOURCES: &[&str] = &["stand-in", "systemd"];
 const STATES: &[&str] = &["asked", "enabled", "running", "failed"];
@@ -169,7 +136,7 @@ fn service_line(l: &[u8], t0: Option<f64>) -> Option<Service> {
     let tool = word(TOOLS, f.next()?)?;
     let mut argv = Vec::new();
     for w in f {
-        let b = unhex(w)?;
+        let b = arg(w)?;
         if argv.len() < ARGS {
             argv.push(text(&b, ARG_CHARS));
         }
@@ -261,7 +228,7 @@ pub fn reread(b: &[u8]) -> Option<GuestReport> {
             (r.services_calls.saturating_sub(r.stand_in_calls)).saturating_mul(LINE_MIN),
         )
         .saturating_add(r.services_bad.saturating_mul(BAD_MIN));
-    let counts = counts && r.stand_in_calls <= r.services_calls && bytes <= SERVICES_CAP + 1;
+    let counts = counts && bytes <= SERVICES_CAP + 1;
     let fits = r.services.len() <= SERVICE_ROWS && counts && r.services.iter().all(ok_service);
     if !fits {
         return None;

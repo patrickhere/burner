@@ -99,7 +99,7 @@ fn unhex(w: &str) -> Option<Vec<u8>> {
 }
 
 /// an argument: hex, or `=` for an empty one
-fn arg(w: &str) -> Option<Vec<u8>> {
+pub(super) fn arg(w: &str) -> Option<Vec<u8>> {
     if w == "=" { Some(Vec::new()) } else { unhex(w) }
 }
 
@@ -157,7 +157,7 @@ fn sha_ok(w: &str) -> bool {
 /// never inside an escape. only as many bytes as can make max+1 characters
 /// are escaped (a char is at most 4 bytes), so a long name costs no more
 /// than a short one
-fn text(b: &[u8], max: usize) -> String {
+pub(super) fn text(b: &[u8], max: usize) -> String {
     let b = &b[..b.len().min(max.saturating_mul(4).saturating_add(4))];
     let e = guesttext::escape(b);
     match e.char_indices().nth(max) {
