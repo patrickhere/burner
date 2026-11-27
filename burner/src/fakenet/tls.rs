@@ -68,11 +68,7 @@ pub fn hello(b: &[u8]) -> Option<TlsInfo> {
         hs.extend_from_slice(&w[at + 5..end]);
         at = end;
     }
-    Some(parse(&hs).unwrap_or(TlsInfo {
-        sni: None,
-        alpn: Vec::new(),
-        decrypted: false,
-    }))
+    Some(parse(&hs).unwrap_or_default())
 }
 
 struct R<'a>(&'a [u8]);
@@ -120,11 +116,7 @@ fn parse(rec: &[u8]) -> Option<TlsInfo> {
     h.field(1)?;
     h.field(2)?;
     h.field(1)?;
-    let mut info = TlsInfo {
-        sni: None,
-        alpn: Vec::new(),
-        decrypted: false,
-    };
+    let mut info = TlsInfo::default();
     let Some(mut ext) = h.field(2) else {
         return Some(info);
     };

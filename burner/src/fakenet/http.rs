@@ -463,8 +463,8 @@ impl Http {
             }
             let (v, vc) = cut_bytes(value, VALUE_KEPT);
             cut |= vc;
-            r.headers
-                .push((String::from_utf8(name).unwrap_or_default(), escape(v)));
+            let name = String::from_utf8(name).expect("a token is ascii");
+            r.headers.push((name, escape(v)));
         }
         r.cut = cut;
         self.req = Some(r);

@@ -361,11 +361,7 @@ impl Session {
         match self.st {
             St::Raw | St::Sniff if !self.buf.is_empty() => self.first(&mut st),
             St::Tls => {
-                let info = tls::hello(&self.buf).unwrap_or(TlsInfo {
-                    sni: None,
-                    alpn: Vec::new(),
-                    decrypted: false,
-                });
+                let info = tls::hello(&self.buf).unwrap_or_default();
                 self.tls(info, &mut st);
             }
             _ => self.close(&mut st),

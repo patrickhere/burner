@@ -105,7 +105,7 @@ pub struct Event {
 }
 
 /// a tls hello's server name and protocols, the guest's words
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsInfo {
     pub sni: Option<String>,

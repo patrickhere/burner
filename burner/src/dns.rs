@@ -285,7 +285,7 @@ pub fn parse_question(b: &[u8]) -> Result<Question, (Option<u16>, Refusal)> {
         l += 1 + n;
     }
     // an EDNS record among the rest says how big an answer the guest takes
-    let counts = [6, 8, 10].map(|o| u16_at(b, o).unwrap_or(0) as usize);
+    let counts = [6, 8, 10].map(|o| usize::from(u16::from_be_bytes([b[o], b[o + 1]])));
     let mut udp_max = 512;
     for _ in 0..counts.iter().sum::<usize>().min(MAX_RECORDS) {
         let Ok((_, n)) = name(b, at) else { break };
