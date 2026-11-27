@@ -160,7 +160,13 @@ impl Resolver {
             Ok(q) => q,
             Err((id, why)) => {
                 let d = DnsInfo::query(b, id.unwrap_or(0));
-                let lines = vec![self.line(from, Verdict::Allowed, None, d)];
+                // burner answers it either way, but under fake nothing is
+                // allowed out, and the log mustn't say otherwise
+                let verdict = match self.policy {
+                    Policy::Forward { .. } => Verdict::Allowed,
+                    Policy::Fake { .. } => Verdict::Faked,
+                };
+                let lines = vec![self.line(from, verdict, None, d)];
                 // a message with no id gets nothing: there's nothing to answer
                 let out = id.map(|id| {
                     let rcode = match why {
@@ -570,5 +576,16 @@ mod tests {
         }
         assert_eq!(r.in_flight(), 0);
         assert!(r.tick(t0 + Duration::from_secs(60)).0.is_empty());
+        // a malformed one too: answered FORMERR, logged as faked
+        let (out, lines) = r.guest_query(U, b"\x12\x34\x01\x00junk", t0);
+        assert!(matches!(&out[..], [Out::Guest { bytes, .. }] if bytes[3] & 0xf == 1));
+        assert!(matches!(
+            &lines[..],
+            [Line::Dns {
+                verdict: Verdict::Faked,
+                dns,
+                ..
+            }] if dns.malformed
+        ));
     }
 }
