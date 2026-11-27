@@ -146,7 +146,14 @@ pub fn keep(e: Ended) -> bool {
             raw: _,
             id,
             outcome,
-        } => keep_remote(host, args, t0, code, env, id, outcome).unwrap_or(false),
+        } => match keep_remote(host, args, t0, code, env, id, outcome) {
+            Ok(kept) => kept,
+            Err(err) => {
+                let id = id.unwrap_or("a run");
+                crate::sys::syslog(&format!("{id} on {host}: couldn't keep the run log: {err}"));
+                false
+            }
+        },
     }
 }
 
