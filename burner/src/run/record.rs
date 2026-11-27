@@ -233,14 +233,14 @@ pub struct RunResult {
     pub result_tar: Option<TarInfo>,
     /// the connection log, null for a run without a network
     pub network: Option<crate::netlog::NetLog>,
-    /// what --report saw. null without it, and for now always
+    /// what --report saw, null without it
     pub files: Option<Files>,
     pub processes: Option<Processes>,
 }
 
-// the report's shapes (docs/json.md once they're filled). guest text in
-// them, paths, link targets and argv, is escaped by guesttext::escape. the
-// words are open lists: a reader treats one it doesn't know as not seen
+// the report's shapes (docs/json.md). guest text in them, paths, link
+// targets and argv, is escaped by guesttext::escape. the words are open
+// lists: a reader treats one it doesn't know as not seen
 
 /// result.files: what the job left on its scratch disk, as an inspector VM
 /// listed it after the run. the counts and lists are null when not seen
