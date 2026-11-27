@@ -362,7 +362,7 @@ impl Splitter {
     /// console bytes in, the job's output out. true when this call found BEGIN.
     /// the run uses feed_split; this is the one-stream view the console
     /// fuzz target drives
-    #[allow(dead_code)]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn feed(&mut self, data: &[u8], emit: &mut impl FnMut(&[u8])) -> bool {
         self.feed_split(data, emit, &mut |_| {})
     }
