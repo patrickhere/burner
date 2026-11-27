@@ -155,13 +155,15 @@ inspect_mode() {
     else
         # /dev, /proc and /sys were the job's own mounts, what's under them
         # on the scratch disk is init's (stage 2 writes to /dev before its
-        # devtmpfs is there)
+        # devtmpfs is there). what the helper says on stderr goes to the
+        # console: an inspector's result carries no error file
         "$GUEST" inspect --upper /overlay/upper --lower / --out "$R/files" \
             --skip /dev --skip /proc --skip /sys ${dns:+--resolv "$(hexof "$resolv")"} \
-            ${ca:+--ca "$(hexof "$ca")"} 2>/dev/null
+            ${ca:+--ca "$(hexof "$ca")"}
     fi
     echo 0 > "$R/rc"
-    (cd /tmp/r && tar -c -f /dev/vdd result) 2>/dev/null
+    (cd /tmp/r && tar -c -f /dev/vdd result) 2>/dev/null \
+        || echo "burner-init: result disk write failed" > /dev/console
     halt
 }
 
