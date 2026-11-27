@@ -570,12 +570,10 @@ pub(crate) mod tests {
         }
         let seeds =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fuzz/seeds/result_tar");
-        let Ok(rd) = std::fs::read_dir(&seeds) else {
-            return;
-        };
         let tmp = std::env::temp_dir().join(format!("burner-seccomp-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
-        for e in rd {
+        // the saved tars when the tree has them; the ones built below always
+        for e in std::fs::read_dir(&seeds).into_iter().flatten() {
             let p = e.unwrap().path();
             let t = tmp.join(p.file_name().unwrap());
             std::fs::copy(&p, &t).unwrap();

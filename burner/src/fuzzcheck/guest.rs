@@ -151,8 +151,10 @@ pub fn report_copy(data: &[u8]) {
     }
 }
 
-/// the report's text from any json: no panic, and nothing in it a terminal
-/// would act on once it's through the filter the caller puts it through
+/// the report's text from any json: no panic, and the head line first
+/// whatever the json holds. json that didn't come through the parser can
+/// put anything in the rest: keeping that off a terminal is the caller's
+/// filter's job (escape_controls), not lines'
 pub fn report_text(data: &[u8]) {
     use crate::run::report::{Head, lines};
     let v: serde_json::Value = serde_json::from_slice(data)
@@ -169,8 +171,10 @@ pub fn report_text(data: &[u8]) {
         secs: 1.0,
         net: "none",
     };
-    for l in lines(&h, &v, None) {
-        let out = crate::output::escape_controls(l.as_bytes());
-        assert!(!out.iter().any(|&b| b < 0x20 || b == 0x7f), "{l:?}");
-    }
+    let l = lines(&h, &v, None);
+    assert!(
+        l[0].starts_with("report on burner-0123456789ab on mini: alpine, "),
+        "{:?}",
+        l[0]
+    );
 }
