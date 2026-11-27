@@ -75,6 +75,32 @@ fn original_dst(fd: i32) -> Option<(Ipv4Addr, u16)> {
         )
     })
 }
+
+/// a connection queued on listener `fd`, and where it came from
+fn accept(fd: i32) -> Option<(i32, libc::sockaddr_in)> {
+    // SAFETY: a zeroed sockaddr_in is valid
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    // SAFETY: accept4 into a live address
+    let c = unsafe {
+        libc::accept4(
+            fd,
+            (&mut sa as *mut libc::sockaddr_in).cast(),
+            &mut len,
+            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+        )
+    };
+    (c >= 0).then_some((c, sa))
+}
+
+/// a connection just accepted that isn't kept, closed. the guest's (a
+/// stream whose questions go unread, a caught connection with no row) is a
+/// record lost, so the log can't say it's whole; anyone else's is nothing
+fn refuse(fd: i32, from_guest: bool) -> Option<crate::netlog::Line> {
+    // SAFETY: closing the fd accept just gave us
+    unsafe { libc::close(fd) };
+    from_guest.then_some(crate::netlog::Line::Lost { n: 1 })
+}
 /// the first upstream; the rest follow
 const UP0: i32 = 6;
 /// fake mode with the run's CA: the pipe its key comes down
@@ -236,21 +262,6 @@ fn last_words(
     // what's been read (or accepted); at LAST_READS the rest is lost
     let mut reads = 0usize;
     let more = |reads: &mut usize| *reads < LAST_READS;
-    let accept = |fd: i32| -> Option<(i32, libc::sockaddr_in)> {
-        // SAFETY: a zeroed sockaddr_in is valid
-        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        // SAFETY: accept4 into a live address
-        let c = unsafe {
-            libc::accept4(
-                fd,
-                (&mut sa as *mut libc::sockaddr_in).cast(),
-                &mut len,
-                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            )
-        };
-        (c >= 0).then_some((c, sa))
-    };
     let from_guest =
         |sa: &libc::sockaddr_in| Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)) == guest;
     // questions over udp
@@ -277,11 +288,7 @@ fn last_words(
     while more(&mut reads) {
         let Some((fd, sa)) = accept(TCP) else { break };
         reads += 1;
-        if from_guest(&sa) && streams.len() >= STREAMS {
-            // SAFETY: closing the fd accept just gave us
-            unsafe { libc::close(fd) };
-            lines.push(Line::Lost { n: 1 });
-        } else if from_guest(&sa) {
+        if from_guest(&sa) && streams.len() < STREAMS {
             streams.push(Stream {
                 fd,
                 from: From {
@@ -294,8 +301,7 @@ fn last_words(
                 eof: false,
             });
         } else {
-            // SAFETY: closing the fd accept just gave us
-            unsafe { libc::close(fd) };
+            lines.extend(refuse(fd, from_guest(&sa)));
         }
     }
     if let Some(ca) = fake {
@@ -319,13 +325,7 @@ fn last_words(
                         closing: false,
                     });
                 }
-                None => {
-                    // SAFETY: closing the fd accept just gave us
-                    unsafe { libc::close(fd) };
-                    if from_guest(&sa) {
-                        lines.push(Line::Lost { n: 1 });
-                    }
-                }
+                None => lines.extend(refuse(fd, from_guest(&sa))),
             }
         }
     }
@@ -683,40 +683,28 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
             }
         }
         // a new tcp stream from the guest
-        if ready(1) {
-            let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-            let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
-            // SAFETY: accept4 into a live address
-            let fd = unsafe {
-                libc::accept4(
-                    TCP,
-                    (&mut sa as *mut libc::sockaddr_in).cast(),
-                    &mut len,
-                    libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                )
-            };
-            if fd >= 0 {
-                let from_guest = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)) == guest;
-                if streams.len() >= STREAMS || !from_guest {
-                    // SAFETY: closing the fd accept just gave us
-                    unsafe { libc::close(fd) };
-                    // the guest's questions on it go unread: a record lost
-                    if from_guest && !log(&[crate::netlog::Line::Lost { n: 1 }]) {
-                        return ExitCode::SUCCESS;
-                    }
-                } else {
-                    streams.push(Stream {
-                        fd,
-                        from: From {
-                            port: u16::from_be(sa.sin_port),
-                            tcp: true,
-                        },
-                        inb: Vec::new(),
-                        out: Vec::new(),
-                        last: now,
-                        eof: false,
-                    });
+        if ready(1)
+            && let Some((fd, sa)) = accept(TCP)
+        {
+            let from_guest = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)) == guest;
+            if streams.len() >= STREAMS || !from_guest {
+                if let Some(lost) = refuse(fd, from_guest)
+                    && !log(&[lost])
+                {
+                    return ExitCode::SUCCESS;
                 }
+            } else {
+                streams.push(Stream {
+                    fd,
+                    from: From {
+                        port: u16::from_be(sa.sin_port),
+                        tcp: true,
+                    },
+                    inb: Vec::new(),
+                    out: Vec::new(),
+                    last: now,
+                    eof: false,
+                });
             }
         }
         // upstreams' answers
@@ -796,30 +784,14 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
             let base = 2 + ups.len() + polled;
             if fds[base].revents != 0 {
                 for _ in 0..16 {
-                    // SAFETY: a zeroed sockaddr_in is valid
-                    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-                    let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
-                    // SAFETY: accept4 into a live address
-                    let fd = unsafe {
-                        libc::accept4(
-                            FAKE,
-                            (&mut sa as *mut libc::sockaddr_in).cast(),
-                            &mut len,
-                            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                        )
-                    };
-                    if fd < 0 {
-                        break;
-                    }
+                    let Some((fd, sa)) = accept(FAKE) else { break };
                     let dst = original_dst(fd);
                     let from_guest = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)) == guest;
                     let Some((dst, port)) = dst.filter(|_| caught.len() < CAUGHT && from_guest)
                     else {
-                        // SAFETY: closing the fd accept just gave us
-                        unsafe { libc::close(fd) };
-                        // a connection the log has no row for: say it's
-                        // lost, so the log can't say it's whole
-                        if from_guest && !log(&[crate::netlog::Line::Lost { n: 1 }]) {
+                        if let Some(lost) = refuse(fd, from_guest)
+                            && !log(&[lost])
+                        {
                             return ExitCode::SUCCESS;
                         }
                         continue;
