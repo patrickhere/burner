@@ -344,12 +344,6 @@ pub fn end_line(s: &Summary, d: Duration) -> String {
     )
 }
 
-fn end_path(out: &OsString) -> OsString {
-    let mut p = out.clone();
-    p.push(".end");
-    p
-}
-
 fn usage() -> ExitCode {
     eprintln!(
         "usage: burner-guest inspect --upper U --lower L --out F [--skip PATH]... [--resolv HEX] [--ca HEX]"
@@ -377,8 +371,9 @@ pub fn main(args: &[OsString]) -> ExitCode {
 #[cfg(target_os = "linux")]
 pub mod walk {
     use super::*;
+    use crate::procs::linux::{create, write_end};
     use std::collections::HashSet;
-    use std::ffi::{CString, OsStr};
+    use std::ffi::CString;
     use std::fs::{File, Metadata, OpenOptions};
     use std::io::{BufWriter, Read, Write};
     use std::os::fd::AsRawFd;
@@ -392,16 +387,6 @@ pub mod walk {
     const SUMS_MAX: usize = 1 << 20;
     /// E lines held back for their hashes at most, so memory stays small
     const PENDING_MAX: usize = 1024;
-
-    fn create(path: &OsStr) -> std::io::Result<File> {
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-    }
 
     /// base/rel, without a doubled / when base is /
     fn join(base: &[u8], rel: &[u8]) -> PathBuf {
@@ -1148,12 +1133,6 @@ pub mod walk {
         v
     }
 
-    fn write_end(out: &OsString, line: &str) {
-        if let Ok(mut f) = create(&end_path(out)) {
-            let _ = f.write_all(line.as_bytes());
-        }
-    }
-
     /// the walk: F and F.end written, the counts back. Err when F can't be
     /// made or U can't be read, F.end saying `error=upper` for the latter
     pub fn run(a: &Args, lim: &Limits) -> Result<Summary, ()> {
@@ -1367,7 +1346,6 @@ mod tests {
             "END listed=3 not_listed=1 hashed=2 not_hashed=4 errors=5 secs=80.001 caps=entries,time\n"
         );
         assert!(end_line(&Summary::default(), Duration::ZERO).ends_with(" caps=-\n"));
-        assert_eq!(end_path(&"/r/files".into()), "/r/files.end");
     }
 
     #[test]

@@ -294,9 +294,10 @@ pub fn main(args: &[OsString]) -> ExitCode {
 }
 
 #[cfg(target_os = "linux")]
-mod linux {
+pub(crate) mod linux {
     use super::*;
     use std::collections::HashSet;
+    use std::ffi::OsStr;
     use std::fs::{File, OpenOptions};
     use std::io::{BufWriter, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -327,7 +328,7 @@ mod linux {
     }
 
     /// create or truncate, 0600, and never through a symlink
-    fn create(path: &OsString) -> std::io::Result<File> {
+    pub(crate) fn create(path: &OsStr) -> std::io::Result<File> {
         OpenOptions::new()
             .write(true)
             .create(true)
@@ -337,7 +338,7 @@ mod linux {
             .open(path)
     }
 
-    fn write_end(out: &OsString, line: &str) {
+    pub(crate) fn write_end(out: &OsString, line: &str) {
         if let Ok(mut f) = create(&end_path(out)) {
             let _ = f.write_all(line.as_bytes());
         }
