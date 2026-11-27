@@ -209,11 +209,14 @@ impl Drop for Proc {
 
 /// start macnet on its end of the pair, in the VMM's process group: whatever
 /// stops the VM (teardown, burner kill, the reaper) signals that group. what it
-/// says goes to `log`, the VM's log, never the caller's terminal
+/// says goes to `log`, the VM's log, never the caller's terminal. `upstreams`
+/// is what upstreams() gave burner run, none under fake
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     cfg: &Config,
     mode: crate::net::Mode,
     s: &crate::net::Slot,
+    upstreams: &[Ipv4Addr],
     fd: OwnedFd,
     group: u32,
     log: std::fs::File,
@@ -230,10 +233,8 @@ pub fn spawn(
     for r in &cfg.net.resolvers {
         cmd.args(["--resolver", &r.to_string()]);
     }
-    if !mode.fake() {
-        for u in upstreams(cfg)? {
-            cmd.args(["--upstream", &u.to_string()]);
-        }
+    for u in upstreams {
+        cmd.args(["--upstream", &u.to_string()]);
     }
     if let Some(e) = ev {
         cmd.args(["--events", &e.to_string()]);

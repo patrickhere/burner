@@ -1080,7 +1080,8 @@ pub(super) fn start_linux(
 }
 
 /// macOS: macnet writes to the other end of `events`. its going away isn't
-/// the run's business, the network goes with it
+/// the run's business, the network goes with it. `upstreams` is what macnet
+/// is started with
 #[cfg(target_os = "macos")]
 pub(super) fn start_mac(
     cfg: &Config,
@@ -1089,25 +1090,21 @@ pub(super) fn start_mac(
     guest: Ipv4Addr,
     events: std::os::fd::OwnedFd,
     blocked: Vec<crate::net::Blocked>,
+    upstreams: &[Ipv4Addr],
 ) {
     // the slot's gateway is the address just below the guest's
     let gateway = Ipv4Addr::from(u32::from(guest).wrapping_sub(1));
     let model = Model::new(cfg, mode, Platform::Mac, blocked).with_gateway(gateway);
-    let dns_use = if mode.fake() {
-        Some(crate::netlog::DnsUse {
-            via: "burner".into(),
-            source: "fake".into(),
-            upstreams: Vec::new(),
-        })
-    } else {
-        crate::macnet::upstreams(cfg)
-            .ok()
-            .map(|u| crate::netlog::DnsUse {
-                via: "burner".into(),
-                source: crate::net::dns_source(cfg).into(),
-                upstreams: u.iter().map(|u| u.to_string()).collect(),
-            })
-    };
+    let dns_use = Some(crate::netlog::DnsUse {
+        via: "burner".into(),
+        source: if mode.fake() {
+            "fake"
+        } else {
+            crate::net::dns_source(cfg)
+        }
+        .into(),
+        upstreams: upstreams.iter().map(|u| u.to_string()).collect(),
+    });
     let sha = crate::fakenet::ca::held_sha256().filter(|_| mode == Mode::Fake);
     let fake_use = mode.fake().then(|| crate::netlog::FakeUse {
         tls: if sha.is_some() { "ca" } else { "sni" }.into(),
