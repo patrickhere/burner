@@ -23,7 +23,7 @@ pub fn set_dir(state: &Path) {
 }
 
 pub fn dir() -> PathBuf {
-    DIR.get().cloned().unwrap_or_default()
+    DIR.get().cloned().expect("set_dir first")
 }
 
 fn path(id: &str) -> PathBuf {
@@ -150,7 +150,8 @@ pub fn stop_net(id: &str) {
     }
 }
 
-/// only net down takes every VM down at once, and on macOS VMs have no network yet
+/// every VM down at once. its one caller is net.rs's fail_closed, for the
+/// linux filter, which never runs here: it's for net.rs to build on a mac
 #[allow(dead_code)]
 pub fn kill_all() {
     for e in fs::read_dir(dir()).into_iter().flatten().flatten() {
