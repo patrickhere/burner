@@ -309,7 +309,6 @@ impl Config {
         if crate::net::Mode::parse(&l.net).is_none() || l.net == "fake=sni" {
             bail!("limits.net must be none, fake, web or open");
         }
-        // not built yet: a setting that would quietly do nothing is refused
         if l.vcpus == 0
             || l.mem_mib < 128
             || l.disk_gib == 0
