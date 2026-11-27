@@ -204,15 +204,12 @@ pub fn teardown(cfg: &Config, id: &str, child: Option<&mut Child>) -> bool {
 }
 
 /// who asked for the run: the sudo caller when there is one, else our own
-/// uid. on a mac burner runs as you, so a SUDO_UID left by sudo -u is
-/// someone else's and doesn't count
+/// uid
 pub(super) fn caller_uid() -> String {
-    std::env::var("SUDO_UID")
-        .ok()
-        .filter(|_| cfg!(target_os = "linux"))
-        .filter(|u| u.bytes().all(|b| b.is_ascii_digit()) && u.parse::<u32>().is_ok())
+    sys::sudo_uid()
         // SAFETY: getuid can't fail
-        .unwrap_or_else(|| unsafe { libc::getuid() }.to_string())
+        .unwrap_or_else(|| unsafe { libc::getuid() })
+        .to_string()
 }
 
 pub fn log_line(msg: &str) {
@@ -264,15 +261,6 @@ impl LsVm {
             ttl_left_secs: v.deadline_boot.map(|d| (d - now).max(0.0) as u64),
         }
     }
-}
-
-/// through sudo, the caller. None for root itself, which sees every VM, and
-/// on a mac, where every VM in the ledger is already yours
-fn sudo_caller() -> Option<u32> {
-    std::env::var("SUDO_UID")
-        .ok()
-        .filter(|_| cfg!(target_os = "linux"))
-        .and_then(|u| u.parse().ok())
 }
 
 /// ls and kill read and change the ledger, which is root's on linux
@@ -371,7 +359,7 @@ pub fn ls(cfg: &Config) -> Result<ExitCode> {
     // the room left is the machine's, every user's VMs count
     let used_mem_mib = vms.iter().map(|v| v.mem_mib).sum();
     // through sudo it's the caller's VMs, like kill and log; root sees all
-    let caller = sudo_caller();
+    let caller = sys::sudo_uid();
     let mine: Vec<LsVm> = vms
         .iter()
         .filter(|v| caller.is_none_or(|c| v.owner == Some(c)))
@@ -467,7 +455,7 @@ pub fn kill(cfg: &Config, a: &KillArgs) -> Result<ExitCode> {
         Pick::Mine(tag) => return kill_mine(cfg, tag),
     };
     // through sudo you can only kill what you started. real root can kill anything
-    let caller = sudo_caller();
+    let caller = sys::sudo_uid();
     // nothing is printed while the ledger is locked: a stalled stderr would hold it
     let refused = {
         let led = Ledger::open(&cfg.paths.state)?;

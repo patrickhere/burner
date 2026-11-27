@@ -697,13 +697,9 @@ fn home_of(uid: u32) -> Option<PathBuf> {
 }
 
 /// who asked for the run: the sudo caller when there is one, else our own
-/// uid. the same rule as run/admin.rs caller_uid: on a mac always our own
+/// uid, as run/admin.rs caller_uid has it
 fn caller_uid() -> u32 {
-    std::env::var("SUDO_UID")
-        .ok()
-        .filter(|_| cfg!(target_os = "linux"))
-        .filter(|u| u.bytes().all(|b| b.is_ascii_digit()) && !u.is_empty())
-        .and_then(|u| u.parse().ok())
+    crate::sys::sudo_uid()
         // SAFETY: getuid can't fail
         .unwrap_or_else(|| unsafe { libc::getuid() })
 }
@@ -772,7 +768,7 @@ impl Store {
         #[cfg(target_os = "linux")]
         if this_machine {
             // through sudo it's the caller's runs; root itself sees every one
-            let caller: Option<u32> = std::env::var("SUDO_UID").ok().and_then(|u| u.parse().ok());
+            let caller = crate::sys::sudo_uid();
             let logs = machine_dir(cfg);
             let dirs: Vec<(PathBuf, u32)> = match caller {
                 Some(u) => vec![(logs.join(u.to_string()), u)],

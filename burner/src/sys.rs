@@ -11,6 +11,17 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// the uid sudo was run by: digits only, as sudo writes it. never on a
+/// mac, where burner runs as you and a SUDO_UID left by sudo -u is
+/// someone else's
+pub fn sudo_uid() -> Option<u32> {
+    std::env::var("SUDO_UID")
+        .ok()
+        .filter(|_| cfg!(target_os = "linux"))
+        .filter(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|u| u.parse().ok())
+}
+
 #[cfg(target_os = "linux")]
 pub fn boot_id() -> String {
     fs::read_to_string("/proc/sys/kernel/random/boot_id")
