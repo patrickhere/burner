@@ -695,6 +695,9 @@ pub mod walk {
         resolv: Option<&'a [u8]>,
         ca: Option<&'a [u8]>,
         out: BufWriter<File>,
+        /// a write to F failed: nothing more is written, and what wasn't
+        /// is counted not listed
+        full: bool,
         hasher: Hasher,
         pending: Vec<Pending>,
         sum: Summary,
@@ -1064,6 +1067,10 @@ pub mod walk {
 
         /// queues the line under the caps, with its hash requests
         fn emit(&mut self, f: Found) {
+            if self.full {
+                self.sum.not_listed += 1;
+                return;
+            }
             if self.sum.listed >= self.lim.entries {
                 self.sum.cap_entries = true;
                 self.sum.not_listed += 1;
@@ -1099,10 +1106,14 @@ pub mod walk {
             }
         }
 
-        /// hashes the batch and writes the lines waiting for it, in order
+        /// hashes the batch and writes the lines waiting for it, in order.
+        /// a batch that didn't all reach F is counted not listed, as procs
+        /// does a line: F.end never counts lines F may not have
         fn flush(&mut self) {
             let sums = self.hasher.run(self.deadline());
             let get = |i: Option<usize>| i.and_then(|i| sums.get(i).cloned().flatten());
+            let batch = self.pending.len() as u64;
+            let mut ok = !self.full;
             for mut p in std::mem::take(&mut self.pending) {
                 let su = get(p.upper);
                 if p.compare
@@ -1112,9 +1123,13 @@ pub mod walk {
                     p.e.what.push("content");
                 }
                 let line = e_line(&p.e, su.as_deref());
-                let _ = self.out.write_all(line.as_bytes());
+                ok = ok && self.out.write_all(line.as_bytes()).is_ok();
             }
-            let _ = self.out.flush();
+            if !(ok && self.out.flush().is_ok()) {
+                self.full = true;
+                self.sum.listed -= batch;
+                self.sum.not_listed += batch;
+            }
         }
     }
 
@@ -1137,13 +1152,22 @@ pub mod walk {
     /// made or U can't be read, F.end saying `error=upper` for the latter
     pub fn run(a: &Args, lim: &Limits) -> Result<Summary, ()> {
         let start = Instant::now();
-        let file = match create(&a.out) {
-            Ok(f) => f,
+        match create(&a.out) {
+            Ok(f) => run_into(a, lim, f, start),
             Err(e) => {
                 eprintln!("burner-guest: {}: {e}", a.out.to_string_lossy());
-                return Err(());
+                Err(())
             }
-        };
+        }
+    }
+
+    /// the walk into F, already made
+    pub(crate) fn run_into(
+        a: &Args,
+        lim: &Limits,
+        file: File,
+        start: Instant,
+    ) -> Result<Summary, ()> {
         let upper = absolute(&a.upper);
         let lower = absolute(&a.lower);
         let um = std::fs::symlink_metadata(join(&upper, b""));
@@ -1175,6 +1199,7 @@ pub mod walk {
             resolv: a.resolv.as_deref(),
             ca: a.ca.as_deref(),
             out: BufWriter::with_capacity(64 << 10, file),
+            full: false,
             hasher: Hasher::new(lim),
             pending: Vec::new(),
             sum: Summary {
@@ -1377,7 +1402,7 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
-    use super::walk::run;
+    use super::walk::{run, run_into};
     use super::*;
     use std::ffi::CString;
     use std::fs;
@@ -1762,6 +1787,34 @@ mod linux_tests {
         symlink(t.0.join("upper"), t.0.join("ln")).unwrap();
         a.upper = t.0.join("ln").into();
         assert!(run(&a, &Limits::default()).is_err());
+    }
+
+    #[test]
+    fn full_output() {
+        // F on a full disk: what didn't reach it isn't listed, so F.end
+        // claims no line F doesn't have, and the host reads the list as
+        // not whole
+        let t = Tree::new();
+        for i in 0..3 {
+            write(&t.u(&format!("f{i}")), b"x", 0o644);
+        }
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let s = run_into(
+            &t.args(),
+            &Limits::default(),
+            full,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        assert_eq!((s.listed, s.not_listed), (0, 3));
+        assert!(
+            t.end().starts_with("END listed=0 not_listed=3 "),
+            "{}",
+            t.end()
+        );
     }
 
     #[test]
