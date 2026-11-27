@@ -684,18 +684,23 @@ pub fn dns_upstreams(cfg: &Config) -> Result<Vec<std::net::IpAddr>> {
             .take(crate::resolver::UPSTREAMS)
             .map(|&r| r.into())
             .collect()),
-        config::Dns::Host => {
-            let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-            let found = resolv_conf(&text);
-            if found.is_empty() {
-                bail!(
-                    "net.dns = \"host\" but this host's /etc/resolv.conf names no resolver. set net.dns = \"resolvers\" in {}",
-                    crate::config::default_path().display()
-                );
-            }
-            Ok(found)
-        }
+        config::Dns::Host => host_upstreams(std::path::Path::new("/etc/resolv.conf")),
     }
+}
+
+/// net.dns = "host": the resolvers in this host's resolv.conf, at `path`
+fn host_upstreams(path: &std::path::Path) -> Result<Vec<std::net::IpAddr>> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let found = resolv_conf(&text);
+    if found.is_empty() {
+        bail!(
+            "net.dns = \"host\" but this host's {} names no resolver. set net.dns = \"resolvers\" in {}",
+            path.display(),
+            crate::config::default_path().display()
+        );
+    }
+    Ok(found)
 }
 
 /// the nameserver lines of a resolv.conf, at most 3, in order. a scoped
@@ -2798,6 +2803,12 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(up, ["9.9.9.9", "1.1.1.1"]);
         assert_eq!(dns_source(&cfg), "resolvers");
+        // one that can't be read says so, not that it names no resolver
+        let e = format!(
+            "{:#}",
+            host_upstreams(std::path::Path::new("/")).unwrap_err()
+        );
+        assert!(e.starts_with("reading /: "), "{e}");
     }
 
     #[test]
