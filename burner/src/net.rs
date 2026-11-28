@@ -23,6 +23,15 @@ const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
 const IP_FORWARD: &str = "/proc/sys/net/ipv4/ip_forward";
 const FORWARD_MARK: &str = "forwarding-turned-on";
 const PUBLIC_IP: &str = "public-ip";
+/// run --expose on linux: the SO_MARK burner run puts on its own sockets to
+/// a VM's exposed port, which the filter copies into the connection's ct
+/// mark. a reply gets back in only with it, and setting SO_MARK takes
+/// CAP_NET_ADMIN, so another local process connecting straight to the
+/// guest gets nothing. 0x2062 stays clear of what common tools test:
+/// kubernetes' 0x4000 and 0x8000, cilium's 0x0f00, calico's and
+/// tailscale's upper 16 bits, wg-quick's 0xca6c, istio's 0x539. burner
+/// uses no other mark
+pub const EXPOSE_MARK: u32 = 0x2062;
 const PUBLIC_IP_EVERY: Duration = Duration::from_secs(600);
 const PUBLIC_IP_URLS: [&str; 2] = ["https://ipv4.icanhazip.com", "https://api.ipify.org"];
 
@@ -437,7 +446,7 @@ pub fn fake_ok() -> bool {
 }
 
 /// the base chains whose rules a reload replaces, one flush each
-const FILLED_CHAINS: [&str; 4] = ["ingress", "input", "forward", "log_after"];
+const FILLED_CHAINS: [&str; 5] = ["ingress", "input", "output", "forward", "log_after"];
 /// and the sets it refills. the per-slot ones (tap_ip, tap_gw, the mode
 /// sets, the log maps) aren't here, a reload keeps them
 const FILLED_SETS: [&str; 2] = ["blocked4", "resolvers"];
@@ -471,6 +480,7 @@ fn ruleset_for(cfg: &Config, uplink: &str, blocked: &[String], load: Load) -> St
         .join(", ");
     let subnet = &cfg.net.subnet;
     let t = TAP_PREFIX;
+    let mark = EXPOSE_MARK;
     // each per-tap rate limit's state: declared sets the rules update, not
     // meters, which nft 1.0 won't add again over the set one left behind
     let rates: String = RATES
@@ -510,6 +520,9 @@ fn ruleset_for(cfg: &Config, uplink: &str, blocked: &[String], load: Load) -> St
     }}
     chain input {{
         type filter hook input priority filter - 10; policy accept;
+    }}
+    chain output {{
+        type filter hook output priority filter - 10; policy accept;
     }}
     chain forward {{
         type filter hook forward priority filter - 10; policy accept;
@@ -556,8 +569,9 @@ table inet {TABLE} {{
         iifname "{t}*" iifname . ip daddr @tap_gw tcp dport {{ 53, {FAKE_PORT} }} ct state established accept
         # --expose: replies to the connections burner run made itself to the
         # VM's exposed port, from it, to that tap's gateway. the reply
-        # direction of a connection the host started, nothing new from the VM
-        iifname "{t}*" iifname . ip daddr . tcp sport @expose ct direction reply ct state established accept
+        # direction of a connection the host started with burner's mark,
+        # nothing new from the VM and nothing another local process started
+        iifname "{t}*" iifname . ip daddr . tcp sport @expose ct direction reply ct state established ct mark {mark:#x} accept
         iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_fake {{ iifname limit rate 20/second burst 50 packets }} accept
         # --net fake: every tcp connection from a fake tap was redirected
         # here. only a redirected one: past the redirect's rate limit, a
@@ -570,6 +584,13 @@ table inet {TABLE} {{
         # a VM's gateway address answers on its own tap and nowhere else:
         # not to the host itself, the LAN or another VM
         ip daddr {subnet} drop
+    }}
+
+    # --expose: burner run's own sockets to an exposed port carry its
+    # SO_MARK, which only a process with CAP_NET_ADMIN can set. the
+    # connection keeps it in its ct mark for input to check the replies
+    chain output {{
+        oifname "{t}*" oifname . ip saddr . tcp dport @expose meta mark {mark:#x} ct mark set {mark:#x}
     }}
 
     chain forward {{
@@ -1501,7 +1522,9 @@ fn expose_element(s: &Slot, port: u16) -> String {
 /// burner's layout: an older one has no expose set
 pub fn expose_add(cfg: &Config, s: &Slot, port: u16) -> Result<()> {
     let _lock = net_lock_for(cfg, std::time::Duration::from_secs(60))?;
-    if run("nft", &["list", "set", "inet", TABLE, "expose"]).is_err() {
+    // the output chain came with the mark: a table without it would let
+    // replies to anyone's connection in
+    if run("nft", &["list", "chain", "inet", TABLE, "output"]).is_err() {
         bail!("the VM network was set up by a burner without --expose, run burner net up again");
     }
     run(
@@ -2189,6 +2212,7 @@ pub(crate) mod tests {
             [
                 "flush chain inet burner ingress",
                 "flush chain inet burner input",
+                "flush chain inet burner output",
                 "flush chain inet burner forward",
                 "flush chain inet burner log_after",
                 "flush chain ip burner_nat postrouting",
@@ -2320,7 +2344,7 @@ pub(crate) mod tests {
             input,
             [
                 "iifname \"bn*\" iifname . ip daddr @tap_gw tcp dport { 53, 29217 } ct state established accept",
-                "iifname \"bn*\" iifname . ip daddr . tcp sport @expose ct direction reply ct state established accept",
+                "iifname \"bn*\" iifname . ip daddr . tcp sport @expose ct direction reply ct state established ct mark 0x2062 accept",
                 "iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_fake { iifname limit rate 20/second burst 50 packets } accept",
                 "iifname @mode_fake iifname . ip daddr @tap_gw tcp dport 29217 ct status dnat accept",
                 "iifname @mode_web iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_web { iifname limit rate 20/second burst 50 packets } accept",
@@ -2337,10 +2361,26 @@ pub(crate) mod tests {
             let gw = l.contains("iifname . ip daddr @tap_gw")
                 && (l.contains("dport 53") || l.contains("29217"));
             let expose = l.contains("iifname . ip daddr . tcp sport @expose")
-                && l.contains("ct direction reply ct state established");
+                && l.contains("ct direction reply ct state established")
+                && l.contains(&format!(" ct mark {EXPOSE_MARK:#x} "));
             assert!(gw ^ expose, "{l}");
         }
         assert!(r.contains("set expose { type ifname . ipv4_addr . inet_service; }"));
+        // and the mark comes only from burner run's own sockets: output
+        // copies it into the ct mark for its own connections to an exposed
+        // port, decides nothing, and nothing else sets that ct mark
+        assert!(r.contains("type filter hook output priority filter - 10; policy accept;"));
+        assert_eq!(
+            chain(&r, "output")
+                .into_iter()
+                .filter(|l| !l.starts_with('#'))
+                .collect::<Vec<_>>(),
+            [
+                "oifname \"bn*\" oifname . ip saddr . tcp dport @expose meta mark 0x2062 ct mark set 0x2062"
+            ]
+        );
+        assert_eq!(r.matches("ct mark set").count(), 1);
+        assert_eq!(EXPOSE_MARK & 0xffff_cf00, 0);
         // the redirect, every tcp port but dns, to the gateway's fake port
         let nat = fake_nat_script();
         assert!(nat.contains("iifname @fake_taps tcp dport != 53 ct state new update @burner_fake { iifname limit rate 50/second burst 100 packets } redirect to :29217"));

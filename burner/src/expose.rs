@@ -182,15 +182,83 @@ impl Drop for Forward {
 }
 
 /// linux: straight to the guest over its tap. the source is the tap's own
-/// address, which the filter's expose set lets the replies back to
+/// address, and the socket carries burner's mark: the filter lets back in
+/// only the replies to connections with both, so another local process
+/// dialing the guest itself gets nothing
 #[cfg(target_os = "linux")]
 pub fn linux_connect(guest: std::net::Ipv4Addr, port: u16) -> Connect {
-    let to = std::net::SocketAddr::from((guest, port));
     Arc::new(move || {
-        let s = TcpStream::connect_timeout(&to, Duration::from_secs(5))?;
+        let s = marked_connect(guest, port, crate::net::EXPOSE_MARK, Duration::from_secs(5))?;
         let _ = s.set_nodelay(true);
         Ok(Box::new(s) as Box<dyn Duplex>)
     })
+}
+
+/// a tcp connection whose packets carry SO_MARK `mark` from its first
+/// SYN, given `wait` to connect. setting the mark takes CAP_NET_ADMIN
+#[cfg(target_os = "linux")]
+fn marked_connect(
+    ip: std::net::Ipv4Addr,
+    port: u16,
+    mark: u32,
+    wait: Duration,
+) -> io::Result<TcpStream> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    fn opt<T>(fd: i32, name: i32, v: &T) -> io::Result<()> {
+        // SAFETY: v lives across the call and the length is its own
+        let r = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                name,
+                (v as *const T).cast(),
+                std::mem::size_of::<T>() as libc::socklen_t,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    // SAFETY: socket() makes a new fd, owned right after
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is ours and open
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    opt(fd, libc::SO_MARK, &mark)?;
+    // a blocking connect gives up after SO_SNDTIMEO
+    let tv = |d: Duration| libc::timeval {
+        tv_sec: d.as_secs() as libc::time_t,
+        tv_usec: d.subsec_micros() as libc::suseconds_t,
+    };
+    opt(fd, libc::SO_SNDTIMEO, &tv(wait))?;
+    let sa = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from(ip).to_be(),
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: sa is a whole sockaddr_in and the length is its own
+    let r = unsafe {
+        libc::connect(
+            fd,
+            (&sa as *const libc::sockaddr_in).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if r != 0 {
+        let e = io::Error::last_os_error();
+        return Err(match e.raw_os_error() {
+            Some(libc::EINPROGRESS) | Some(libc::EAGAIN) => io::ErrorKind::TimedOut.into(),
+            _ => e,
+        });
+    }
+    opt(fd, libc::SO_SNDTIMEO, &tv(Duration::ZERO))?;
+    Ok(TcpStream::from(owned))
 }
 
 /// macOS: burner run's end of the --expose socket, from launch until the
@@ -514,5 +582,41 @@ mod tests {
         let mut b = [0u8; 16];
         assert!(matches!(c.read(&mut b), Ok(0) | Err(_)));
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+
+    /// the forward's sockets carry burner's mark from the start, which is
+    /// what the filter lets replies in by. only root may set one: anyone
+    /// else is refused, never handed an unmarked socket
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sockets_carry_the_mark() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let got = marked_connect(
+            std::net::Ipv4Addr::LOCALHOST,
+            port,
+            crate::net::EXPOSE_MARK,
+            Duration::from_secs(5),
+        );
+        // SAFETY: geteuid can't fail
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(got.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            return;
+        }
+        let s = got.unwrap();
+        let mut mark: u32 = 0;
+        let mut len = std::mem::size_of::<u32>() as libc::socklen_t;
+        // SAFETY: mark and len are ours and sized
+        let r = unsafe {
+            libc::getsockopt(
+                s.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                (&mut mark as *mut u32).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!((r, mark), (0, crate::net::EXPOSE_MARK));
+        assert!(l.accept().is_ok());
     }
 }

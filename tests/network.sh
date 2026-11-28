@@ -890,7 +890,7 @@ fi
 # the forward reaches the VM's port with the printed name and nothing else,
 # shows in burner ls while it's open, and is gone with the run: the port,
 # the ls column and the filter's element. a server on 0.0.0.0:8000 in the VM
-srv='echo exposed-ok > /tmp/index.html; cd /tmp; if command -v python3 >/dev/null; then python3 -m http.server 8000 >/dev/null 2>&1 & else busybox httpd -f -p 8000 -h /tmp & fi; sleep 40'
+srv='echo "guest-ip $(ip -4 -o addr show scope global | awk "{print \$4; exit}")"; echo exposed-ok > /tmp/index.html; cd /tmp; if command -v python3 >/dev/null; then python3 -m http.server 8000 >/dev/null 2>&1 & else busybox httpd -f -p 8000 -h /tmp & fi; sleep 40'
 sudo burner run --img "$IMG" --net web --ttl 90s --expose 8000 -- "$srv" </dev/null > "$T/ex.out" 2> "$T/ex.err" &
 expid=$!
 for _ in $(seq 60); do grep -q '^burner: forwarding ' "$T/ex.err" && break; sleep 1; done
@@ -908,6 +908,19 @@ listen=$(ss -Htln "sport = :$eport" | awk '{print $4}')
 [ -n "$eport" ] && [ "$got" = exposed-ok ] && [ "$wrong" = 403 ] && [ "$ls_has" = 1 ] && [ "$listen" = "127.0.0.1:$eport" ] \
   && ok "--expose: the printed name gets to the VM's port, 127.0.0.1 gets a 403, burner ls shows it, it listens on loopback only" \
   || bad "--expose" "port=$eport got=$(printf %s "$got" | head -c 80) wrong=$wrong ls=$ls_has listen=$listen $(head -c 300 "$T/ex.err")"
+# the secret is the only way in: a local user who dials the VM's own
+# address and port gets nothing back (only burner run's marked sockets
+# get replies), and the printed name still works after
+gip=$(sed -n 's/^guest-ip \([0-9.]*\)\/.*/\1/p' "$T/ex.out")
+if [ "$me" = 0 ]; then
+    echo "SKIP  --expose: a local user's direct connection  (no user to be: no sudo caller and no nobody)"
+else
+    direct=$(as_me curl -s -m 5 -o /dev/null -w '%{http_code}' "http://$gip:8000/" 2>/dev/null); drc=$?
+    again=$(curl -s -m 5 -H "Host: $ehost" "http://127.0.0.1:$eport/" 2>/dev/null)
+    [ -n "$gip" ] && [ "$direct" = 000 ] && [ "$drc" = 28 ] && [ "$again" = exposed-ok ] \
+      && ok "--expose: a local user's own connection to the VM's port gets nothing, the printed name still gets through" \
+      || bad "--expose direct" "gip=$gip direct=$direct rc=$drc again=$(printf %s "$again" | head -c 80)"
+fi
 wait "$expid"
 gone=$(sudo nft list set inet burner expose | grep -c ' \. 8000')
 ! (exec 3<>"/dev/tcp/127.0.0.1/$eport") 2>/dev/null && [ "$gone" = 0 ] && ! sudo burner ls | grep -q "127.0.0.1:$eport" \
