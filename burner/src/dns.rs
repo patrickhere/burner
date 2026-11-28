@@ -414,6 +414,42 @@ pub fn answer_for_guest(b: &[u8], ticket: u16, q: &Question, max: usize) -> Opti
     Some(v)
 }
 
+/// how long an upstream's answer may be served again from a cache: the
+/// lowest ttl among its answer and authority records, and for a negative
+/// answer its SOA's minimum too. None for anything that isn't a whole
+/// NOERROR or NXDOMAIN answer with at least one record to take a ttl from
+pub fn cache_ttl(b: &[u8]) -> Option<u32> {
+    let (_, _, _, mut at) = question(b, true).ok()?;
+    let flags = u16_at(b, 2).ok()?;
+    // TC: a cut answer is no answer to keep
+    if flags & 0x0200 != 0 || !matches!(flags & 0xf, 0 | 3) {
+        return None;
+    }
+    let an = u16_at(b, 6).ok()? as usize;
+    let ns = u16_at(b, 8).ok()? as usize;
+    if an + ns == 0 || an + ns > 2 * MAX_RECORDS {
+        return None;
+    }
+    let mut ttl = u32::MAX;
+    for _ in 0..an + ns {
+        let (_, n) = name(b, at).ok()?;
+        let rtype = u16_at(b, at + n).ok()?;
+        let t =
+            u32::from(u16_at(b, at + n + 4).ok()?) << 16 | u32::from(u16_at(b, at + n + 6).ok()?);
+        let rdlen = u16_at(b, at + n + 8).ok()? as usize;
+        let rd = at + n + 10;
+        let data = b.get(rd..rd + rdlen)?;
+        // a ttl with the top bit set reads as 0 (rfc 2181)
+        ttl = ttl.min(if t > i32::MAX as u32 { 0 } else { t });
+        if rtype == 6 && rdlen >= 20 {
+            let m = &data[rdlen - 4..];
+            ttl = ttl.min(u32::from_be_bytes([m[0], m[1], m[2], m[3]]));
+        }
+        at = rd + rdlen;
+    }
+    Some(ttl)
+}
+
 pub fn qtype_name(t: u16) -> String {
     match t {
         1 => "A".into(),

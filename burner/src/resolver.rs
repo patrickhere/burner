@@ -29,6 +29,13 @@ const BURST: f64 = 50.0;
 pub const UPSTREAMS: usize = 3;
 /// what a faked A answer lives for
 const FAKE_TTL: u32 = 5;
+/// answers kept per VM, so a name asked again within its ttl takes no
+/// token: docker asks A and AAAA for the same two names for every layer
+pub const CACHE_ENTRIES: usize = 256;
+/// the longest an answer is kept, whatever its ttl says
+pub const CACHE_TTL: Duration = Duration::from_secs(300);
+/// an answer bigger than this isn't kept, so the cache stays under 1M
+const CACHE_BYTES: usize = 4096;
 
 /// what the resolver does with a question
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +63,25 @@ pub enum Out {
     Upstream { upstream: usize, bytes: Vec<u8> },
 }
 
+/// a cached answer: upstream's bytes as they came, under the ticket they
+/// came with, until `until`
+struct Cached {
+    bytes: Vec<u8>,
+    ticket: u16,
+    until: Instant,
+}
+
+/// a question as the cache keys it: its labels in lowercase and its type.
+/// class is always IN by the time anything is cached
+type CacheKey = (Vec<Vec<u8>>, u16);
+
+fn cache_key(q: &Question) -> CacheKey {
+    (
+        q.labels.iter().map(|l| l.to_ascii_lowercase()).collect(),
+        q.qtype,
+    )
+}
+
 struct Pending {
     from: From,
     q: Question,
@@ -72,6 +98,7 @@ pub struct Resolver {
     /// the address the guest asks, for the log's rows
     gateway: Ipv4Addr,
     pending: HashMap<u16, Pending>,
+    cache: HashMap<CacheKey, Cached>,
     tokens: f64,
     filled: Instant,
     /// burner's query ids: a keyed hash of a counter, with keys the OS's
@@ -89,6 +116,7 @@ impl Resolver {
             policy,
             gateway,
             pending: HashMap::new(),
+            cache: HashMap::new(),
             tokens: BURST,
             filled: now,
             ids: std::collections::hash_map::RandomState::new(),
@@ -220,6 +248,16 @@ impl Resolver {
         }) {
             return (Vec::new(), Vec::new());
         }
+        // a name answered before and still within its ttl: the same answer
+        // again, from here, and no token. what the guest gets is still
+        // logged as an answer, like one from upstream
+        if let Some(bytes) = self.cached(&q, max, now) {
+            let lines = vec![
+                self.line(from, Verdict::Allowed, None, info),
+                self.answer_line(from, &bytes),
+            ];
+            return (vec![Out::Guest { to: from, bytes }], lines);
+        }
         if self.pending.len() >= IN_FLIGHT || !self.take_token(now) {
             return (
                 Vec::new(),
@@ -249,7 +287,7 @@ impl Resolver {
         &mut self,
         upstream: usize,
         b: &[u8],
-        _now: Instant,
+        now: Instant,
     ) -> Option<(Out, Line)> {
         let ticket = u16::from_be_bytes([*b.first()?, *b.get(1)?]);
         let p = self.pending.get(&ticket)?;
@@ -258,6 +296,7 @@ impl Resolver {
         }
         let bytes = dns::answer_for_guest(b, ticket, &p.q, p.max)?;
         let p = self.pending.remove(&ticket)?;
+        self.keep(&p.q, b, ticket, now);
         let line = self.answer_line(p.from, &bytes);
         Some((Out::Guest { to: p.from, bytes }, line))
     }
@@ -296,6 +335,55 @@ impl Resolver {
             }
         }
         (out, lines)
+    }
+
+    /// the cached answer to `q` for a guest that takes `max`, its id put
+    /// back. an expired one goes
+    fn cached(&mut self, q: &Question, max: usize, now: Instant) -> Option<Vec<u8>> {
+        let k = cache_key(q);
+        let c = self.cache.get(&k)?;
+        if now >= c.until {
+            self.cache.remove(&k);
+            return None;
+        }
+        dns::answer_for_guest(&c.bytes, c.ticket, q, max)
+    }
+
+    /// an upstream's answer to `q`, kept for its ttl (CACHE_TTL at most)
+    /// when it's one worth keeping. a full cache drops what's expired, then
+    /// the entry closest to expiring
+    fn keep(&mut self, q: &Question, b: &[u8], ticket: u16, now: Instant) {
+        if b.len() > CACHE_BYTES {
+            return;
+        }
+        let Some(ttl) = dns::cache_ttl(b) else {
+            return;
+        };
+        let ttl = Duration::from_secs(u64::from(ttl)).min(CACHE_TTL);
+        if ttl.is_zero() {
+            return;
+        }
+        let k = cache_key(q);
+        if !self.cache.contains_key(&k) && self.cache.len() >= CACHE_ENTRIES {
+            self.cache.retain(|_, c| c.until > now);
+            if self.cache.len() >= CACHE_ENTRIES
+                && let Some(old) = self
+                    .cache
+                    .iter()
+                    .min_by_key(|(_, c)| c.until)
+                    .map(|(k, _)| k.clone())
+            {
+                self.cache.remove(&old);
+            }
+        }
+        self.cache.insert(
+            k,
+            Cached {
+                bytes: b.to_vec(),
+                ticket,
+                until: now + ttl,
+            },
+        );
     }
 
     /// whether a query from there is still waiting for its answer
@@ -486,6 +574,208 @@ mod tests {
         assert_eq!(r.guest_query(U, &query(1, "x.y", 1), t0).0.len(), 0);
         assert_eq!(r.guest_query(U, &query(1, "x.y", 28), t0).0.len(), 1);
         assert_eq!(r.in_flight(), 2);
+    }
+
+    /// a guest's query answered from upstream once, with `ips` (ttl 60)
+    fn answered(r: &mut Resolver, from: From, id: u16, name: &str, at: Instant) {
+        let (out, _) = r.guest_query(from, &query(id, name, 1), at);
+        let (_, _, t) = asked(&out);
+        r.upstream_answer(0, &response(t, name, &[[140, 82, 112, 3]]), at)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_name_asked_again_comes_from_the_cache() {
+        let mut r = fwd(1);
+        let t0 = Instant::now();
+        answered(&mut r, U, 1, "registry-1.docker.io", t0);
+        let tokens = r.tokens;
+        // again, another id and port, another case: from the cache, the
+        // guest's id put back, logged as asked and answered, no token taken
+        let other = From {
+            port: 5001,
+            tcp: false,
+        };
+        let (out, lines) = r.guest_query(other, &query(7, "Registry-1.Docker.IO", 1), t0);
+        let Some(Out::Guest { to, bytes }) = out.first() else {
+            panic!("{out:?}")
+        };
+        assert_eq!((*to, out.len()), (other, 1));
+        let a = dns::parse_response(bytes).unwrap();
+        assert_eq!(a.id, 7);
+        assert!(
+            a.records
+                .contains(&dns::Data::A(Ipv4Addr::new(140, 82, 112, 3)))
+        );
+        assert!(matches!(
+            &lines[..],
+            [
+                Line::Dns {
+                    verdict: Verdict::Allowed,
+                    ..
+                },
+                Line::Answer { .. }
+            ]
+        ));
+        assert_eq!(r.tokens, tokens);
+        assert_eq!(r.in_flight(), 0);
+        // another type is another question
+        assert_eq!(
+            asked(
+                &r.guest_query(U, &query(8, "registry-1.docker.io", 28), t0)
+                    .0
+            )
+            .0,
+            0
+        );
+    }
+
+    #[test]
+    fn hits_take_no_token_however_many() {
+        let mut r = fwd(1);
+        let t0 = Instant::now();
+        answered(&mut r, U, 1, "a.example", t0);
+        // far past the burst, at one instant: every one served
+        for i in 0..500u16 {
+            let (out, _) = r.guest_query(
+                From {
+                    port: 1000 + i,
+                    tcp: false,
+                },
+                &query(i, "a.example", 1),
+                t0,
+            );
+            assert!(matches!(&out[..], [Out::Guest { .. }]), "{i}");
+        }
+        // and the bucket is as the first lookup left it: 49 more go
+        // upstream, then the rate limit
+        let mut up = 0;
+        for i in 0..60u16 {
+            let (out, _) = r.guest_query(U, &query(i, &format!("n{i}.example"), 1), t0);
+            up += out.len();
+        }
+        assert_eq!(up, 49);
+    }
+
+    #[test]
+    fn cached_answers_expire() {
+        let mut r = fwd(1);
+        let t0 = Instant::now();
+        answered(&mut r, U, 1, "a.example", t0);
+        let hit = |r: &mut Resolver, at| {
+            matches!(
+                &r.guest_query(U, &query(2, "a.example", 1), at).0[..],
+                [Out::Guest { .. }]
+            )
+        };
+        // the answer's ttl is 60
+        assert!(hit(&mut r, t0 + Duration::from_secs(59)));
+        assert!(!hit(&mut r, t0 + Duration::from_secs(60)));
+        // never past CACHE_TTL, whatever the ttl says
+        let mut r = fwd(1);
+        let (out, _) = r.guest_query(U, &query(1, "b.example", 1), t0);
+        let (_, _, t) = asked(&out);
+        let mut ans = response(t, "b.example", &[[1, 2, 3, 4]]);
+        let n = ans.len();
+        // the A record's ttl, then the cname's: a day each
+        ans[n - 10..n - 6].copy_from_slice(&86400u32.to_be_bytes());
+        let c = ans.len() - 16 - 12;
+        ans[c..c + 4].copy_from_slice(&86400u32.to_be_bytes());
+        assert_eq!(dns::cache_ttl(&ans), Some(86400));
+        r.upstream_answer(0, &ans, t0).unwrap();
+        let hit = |r: &mut Resolver, at| {
+            matches!(
+                &r.guest_query(U, &query(2, "b.example", 1), at).0[..],
+                [Out::Guest { .. }]
+            )
+        };
+        assert!(hit(&mut r, t0 + CACHE_TTL - Duration::from_secs(1)));
+        assert!(!hit(&mut r, t0 + CACHE_TTL));
+    }
+
+    #[test]
+    fn the_cache_is_capped() {
+        let mut r = fwd(1);
+        let mut t = Instant::now();
+        for i in 0..CACHE_ENTRIES as u16 + 10 {
+            // a second apart, past the rate's refill
+            t += Duration::from_millis(100);
+            answered(&mut r, U, i, &format!("n{i}.example"), t);
+            assert!(r.cache.len() <= CACHE_ENTRIES);
+        }
+        assert_eq!(r.cache.len(), CACHE_ENTRIES);
+        // the oldest went first, the newest are there
+        assert!(
+            !r.cache
+                .contains_key(&(vec![b"n0".to_vec(), b"example".to_vec()], 1))
+        );
+        let last = format!("n{}", CACHE_ENTRIES + 9);
+        assert!(
+            r.cache
+                .contains_key(&(vec![last.into_bytes(), b"example".to_vec()], 1))
+        );
+    }
+
+    #[test]
+    fn what_isnt_cached() {
+        let t0 = Instant::now();
+        let again = |r: &mut Resolver| r.guest_query(U, &query(2, "a.example", 1), t0).0;
+        // SERVFAIL, a cut answer, a ttl of 0, an answer with no records
+        for edit in [
+            (|a: &mut Vec<u8>| a[3] = 0x82) as fn(&mut Vec<u8>),
+            |a| a[2] |= 0x02,
+            |a| {
+                let n = a.len();
+                a[n - 10..n - 6].fill(0);
+            },
+            |a| {
+                a[6..8].fill(0);
+            },
+        ] {
+            let mut r = fwd(1);
+            let (out, _) = r.guest_query(U, &query(1, "a.example", 1), t0);
+            let (_, _, t) = asked(&out);
+            let mut ans = response(t, "a.example", &[[1, 2, 3, 4]]);
+            edit(&mut ans);
+            let _ = r.upstream_answer(0, &ans, t0);
+            assert!(matches!(&again(&mut r)[..], [Out::Upstream { .. }]));
+        }
+        // the upstream's own timeout: SERVFAIL from burner, nothing kept
+        let mut r = fwd(1);
+        r.guest_query(U, &query(1, "a.example", 1), t0);
+        r.tick(t0 + UPSTREAM_WAIT);
+        assert!(r.cache.is_empty());
+        // a rate-limited query is still refused as before, cache or not
+        let mut r = fwd(1);
+        r.tokens = 0.0;
+        let (out, lines) = r.guest_query(U, &query(1, "c.example", 1), t0);
+        assert!(out.is_empty());
+        assert!(matches!(
+            &lines[..],
+            [Line::Dns {
+                reason: Some(Reason::Rate),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn negative_answers_keep_the_soa_minimum() {
+        // NXDOMAIN with a SOA in authority: ttl 3600, minimum 30
+        let mut a = query(1, "nope.example", 1);
+        a[2] = 0x81;
+        a[3] = 0x83;
+        a[9] = 1;
+        a.extend([0xc0, 12, 0, 6, 0, 1, 0, 0, 0x0e, 0x10, 0, 22]);
+        a.extend([0, 0]); // mname, rname: the root
+        a.extend(1u32.to_be_bytes());
+        a.extend(7200u32.to_be_bytes());
+        a.extend(900u32.to_be_bytes());
+        a.extend(86400u32.to_be_bytes());
+        a.extend(30u32.to_be_bytes());
+        assert_eq!(dns::cache_ttl(&a), Some(30));
+        // a query is no answer
+        assert_eq!(dns::cache_ttl(&query(1, "a.example", 1)), None);
     }
 
     #[test]
