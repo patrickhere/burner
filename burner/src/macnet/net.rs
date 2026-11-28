@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration as StdDuration, Instant as StdInstant};
@@ -47,6 +48,11 @@ const TX_HARD: usize = TX_QUEUE + RX_BATCH;
 
 /// guest port, destination, destination port
 pub(crate) type Key = (u16, Ipv4Addr, u16);
+
+/// the ports --expose's connections come from, on the gateway's address
+const FWD_PORTS: (u16, u16) = (40000, 60000);
+/// --expose's connections at once, past that burner run's is closed
+const MAX_FWDS: usize = 64;
 
 struct Dev {
     rx: VecDeque<Vec<u8>>,
@@ -95,9 +101,27 @@ impl Device for Dev {
     }
 }
 
-struct Conn {
+/// the host's end of a connection: a real socket for one the guest made,
+/// burner run's end of a stream pair for one --expose made into the guest
+trait HostEnd: Read + Write + AsRawFd {
+    fn shut_write(&self);
+}
+
+impl HostEnd for TcpStream {
+    fn shut_write(&self) {
+        let _ = self.shutdown(Shutdown::Write);
+    }
+}
+
+impl HostEnd for UnixStream {
+    fn shut_write(&self) {
+        let _ = self.shutdown(Shutdown::Write);
+    }
+}
+
+struct Conn<H = TcpStream> {
     handle: SocketHandle,
-    host: TcpStream,
+    host: H,
     to_host: Vec<u8>,
     host_eof: bool,
     shut: bool,
@@ -426,6 +450,9 @@ pub(crate) enum Verdict {
 
 enum Who {
     Vm,
+    /// run --expose's socket: a connection to make into the guest
+    Expose,
+    Fwd(Key),
     // dns_in tries every resolver socket, this only wakes the loop
     Dns,
     Pending(Key),
@@ -441,6 +468,14 @@ struct Gw<'a> {
     sockets: SocketSet<'static>,
     udp53: SocketHandle,
     conns: HashMap<Key, Conn>,
+    /// run --expose: connections the host made into the guest, keyed as
+    /// the guest's packets for them read (its port, the gateway, ours).
+    /// whether burner run has been told it's open yet
+    fwds: HashMap<Key, (Conn<UnixStream>, bool)>,
+    /// the port the next one goes out from
+    fwd_port: u16,
+    /// burner run's end of the --expose socket is gone: no more come
+    expose_closed: bool,
     pending: HashMap<Key, Pending>,
     locals: HashMap<Key, Local>,
     dns: Vec<Dns>,
@@ -534,6 +569,9 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
         sockets,
         udp53,
         conns: HashMap::new(),
+        fwds: HashMap::new(),
+        fwd_port: FWD_PORTS.0,
+        expose_closed: false,
         pending: HashMap::new(),
         locals: HashMap::new(),
         dns: Vec::new(),
@@ -585,7 +623,12 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
                 continue;
             }
             match w {
-                Who::Vm | Who::Dns => {}
+                Who::Vm | Who::Dns | Who::Expose => {}
+                Who::Fwd(k) => {
+                    if let Some((c, _)) = gw.fwds.get_mut(k) {
+                        c.readable = true;
+                    }
+                }
                 Who::Pending(k) => {
                     if let Some(p) = gw.pending.get_mut(k) {
                         p.ready = true;
@@ -608,6 +651,7 @@ pub fn run(args: &Link, pol: Policy) -> io::Result<()> {
             return Ok(());
         }
         gw.poll();
+        gw.expose_in();
         gw.resolve_pending();
         gw.pump();
         gw.dns_out();
@@ -749,6 +793,24 @@ impl Gw<'_> {
                 who.push(Who::Conn(*k));
             }
         }
+        for (k, (c, _)) in &self.fwds {
+            let s = self.sockets.get::<tcp::Socket>(c.handle);
+            let mut ev = 0;
+            if down && !c.host_eof && s.may_send() && s.send_queue() < s.send_capacity() {
+                ev |= libc::POLLIN;
+            }
+            if !c.to_host.is_empty() {
+                ev |= libc::POLLOUT;
+            }
+            if ev != 0 {
+                fds.push(pfd(c.host.as_raw_fd(), ev));
+                who.push(Who::Fwd(*k));
+            }
+        }
+        if let Some((fd, _)) = self.args.expose.filter(|_| !self.expose_closed) {
+            fds.push(pfd(fd, libc::POLLIN));
+            who.push(Who::Expose);
+        }
         for d in &self.dns {
             fds.push(pfd(d.host.as_raw_fd(), libc::POLLIN));
             who.push(Who::Dns);
@@ -840,7 +902,7 @@ impl Gw<'_> {
 
     fn ingress(&mut self, frame: &[u8]) {
         match classify(frame, self.args.guest, |k| {
-            self.conns.contains_key(k) || self.locals.contains_key(k)
+            self.conns.contains_key(k) || self.locals.contains_key(k) || self.fwds.contains_key(k)
         }) {
             Verdict::Pass => self.dev.rx.push_back(frame.to_vec()),
             Verdict::Arp if self.arp_rate.take() => self.dev.rx.push_back(frame.to_vec()),
@@ -1194,6 +1256,108 @@ impl Gw<'_> {
             let s = sockets.get_mut::<tcp::Socket>(c.handle);
             pump(c, s, up, down);
         }
+        let Gw {
+            fwds,
+            sockets,
+            up,
+            down,
+            ..
+        } = self;
+        for (c, said) in fwds.values_mut() {
+            let s = sockets.get_mut::<tcp::Socket>(c.handle);
+            // burner run waits for one byte before it passes anything on:
+            // + once the guest took the connection
+            if !*said {
+                if s.state() != tcp::State::Established {
+                    continue;
+                }
+                *said = true;
+                if c.host.write(b"+").is_err() {
+                    s.abort();
+                    continue;
+                }
+                c.readable = true;
+            }
+            pump(c, s, up, down);
+        }
+    }
+
+    /// what burner run sent down the --expose socket: one stream pair end
+    /// per connection, each made into a connection from the gateway to the
+    /// guest's port. a socket whose other end went stops taking more
+    fn expose_in(&mut self) {
+        let Some((ctl, port)) = self.args.expose.filter(|_| !self.expose_closed) else {
+            return;
+        };
+        loop {
+            let fd = match super::recv_fd(ctl) {
+                Ok(Some(fd)) => fd,
+                Ok(None) => return,
+                Err(_) => {
+                    self.expose_closed = true;
+                    return;
+                }
+            };
+            let host = UnixStream::from(fd);
+            if self.fwds.len() >= MAX_FWDS || host.set_nonblocking(true).is_err() {
+                continue;
+            }
+            let Some(local) = self.fwd_port() else {
+                continue;
+            };
+            let mut s = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; TCP_BUF]),
+                tcp::SocketBuffer::new(vec![0; TCP_BUF]),
+            );
+            s.set_nagle_enabled(false);
+            s.set_timeout(Some(GUEST_TIMEOUT));
+            let to = IpEndpoint::new(IpAddress::Ipv4(self.args.guest), port);
+            let from = IpListenEndpoint {
+                addr: Some(IpAddress::Ipv4(self.args.gateway)),
+                port: local,
+            };
+            if s.connect(self.iface.context(), to, from).is_err() {
+                continue;
+            }
+            let handle = self.sockets.add(s);
+            self.log(format_args!(
+                "expose: tcp {}:{port} from :{local}",
+                self.args.guest
+            ));
+            self.fwds.insert(
+                (port, self.args.gateway, local),
+                (
+                    Conn {
+                        handle,
+                        host,
+                        to_host: Vec::new(),
+                        host_eof: false,
+                        shut: false,
+                        readable: false,
+                        up: 0,
+                        down: 0,
+                    },
+                    false,
+                ),
+            );
+        }
+    }
+
+    /// a port on the gateway no --expose connection has
+    fn fwd_port(&mut self) -> Option<u16> {
+        let port = self.args.expose?.1;
+        for _ in FWD_PORTS.0..FWD_PORTS.1 {
+            let p = self.fwd_port;
+            self.fwd_port = if p + 1 >= FWD_PORTS.1 {
+                FWD_PORTS.0
+            } else {
+                p + 1
+            };
+            if !self.fwds.contains_key(&(port, self.args.gateway, p)) {
+                return Some(p);
+            }
+        }
+        None
     }
 
     /// forget connections smoltcp has finished with. runs after a poll, so a
@@ -1219,6 +1383,20 @@ impl Gw<'_> {
                     up: c.up,
                     down: c.down,
                 });
+                sockets.remove(c.handle);
+                false
+            } else {
+                true
+            }
+        });
+        let Gw { fwds, sockets, .. } = self;
+        fwds.retain(|_, (c, said)| {
+            let s = sockets.get::<tcp::Socket>(c.handle);
+            if matches!(s.state(), tcp::State::Closed | tcp::State::TimeWait) {
+                // never taken: burner run tells its caller nothing answered
+                if !*said {
+                    let _ = c.host.write(b"-");
+                }
                 sockets.remove(c.handle);
                 false
             } else {
@@ -1488,7 +1666,7 @@ fn guest_closed(st: tcp::State) -> bool {
     matches!(st, CloseWait | LastAck | Closing | TimeWait | Closed)
 }
 
-fn pump(c: &mut Conn, s: &mut tcp::Socket, up: &mut Rate, down: &mut Rate) {
+fn pump<H: HostEnd>(c: &mut Conn<H>, s: &mut tcp::Socket, up: &mut Rate, down: &mut Rate) {
     // guest to host. at most one chunk held here, the rest waits in smoltcp,
     // which shrinks the guest's window
     loop {
@@ -1520,7 +1698,7 @@ fn pump(c: &mut Conn, s: &mut tcp::Socket, up: &mut Rate, down: &mut Rate) {
         }
     }
     if !c.shut && c.to_host.is_empty() && !s.can_recv() && guest_closed(s.state()) {
-        let _ = c.host.shutdown(Shutdown::Write);
+        c.host.shut_write();
         c.shut = true;
     }
     // host to guest, only as much as smoltcp has room for and the rate allows

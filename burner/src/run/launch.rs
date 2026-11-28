@@ -615,6 +615,19 @@ fn run_vm(
             net: _net,
     } = launch(cfg, p, id, &job, net_slot, uid, size)?;
     record::mark(Mark::Launched);
+    // --expose: open while the VM runs, closed with the run however it ends
+    let forward = match (p.expose, net_slot) {
+        (Some(port), Some(i)) => Some(open_forward(cfg, id, i, port)?),
+        _ => None,
+    };
+    if let Some(f) = &forward {
+        // on stderr even with --json, since it's how to use the forward
+        if quiet() {
+            eprint!("{}", f.lines());
+        } else {
+            diag.put(f.lines().as_bytes(), None);
+        }
+    }
     // an image built with another guest init doesn't say when its shell is
     // ready for keys, and never writes result/fail or result/ended itself.
     // from the init copy as plan read it, the read the protocol came from
@@ -780,6 +793,8 @@ fn run_vm(
         outcome = supervise(&mut child, deadline, cfg, id);
     }
     record::mark(Mark::Ended);
+    // the VM has stopped or is being stopped: the forward goes first
+    drop(forward);
     #[cfg(target_os = "linux")]
     if let Some(c) = capped {
         record::set_net_capped(c.finish());
@@ -1546,6 +1561,17 @@ fn launch(
             // the VMM holds its end now. ours has to go, or macnet would never
             // see it close when the VM stops
             drop(vm_end);
+            // --expose: macnet's end of the socket connections come down,
+            // ours kept for the forward
+            let expose = match p.expose {
+                Some(port) => {
+                    let (ours, theirs) =
+                        crate::macnet::expose_pair().context("the --expose socket")?;
+                    crate::expose::hold_mac(ours);
+                    Some((theirs, port))
+                }
+                None => None,
+            };
             let started = crate::macnet::spawn(
                 cfg,
                 p.net,
@@ -1555,6 +1581,7 @@ fn launch(
                 child.id(),
                 net_log,
                 Some(ev_write),
+                expose,
             )
             .and_then(|n| cgroup::record_net(id, n.id()).map(|()| n));
             match started {
@@ -1785,6 +1812,56 @@ fn free_uid(cfg: &Config, vms: &[Vm]) -> Option<u32> {
 
 /// wait for room, then write the VM's ledger entry with its network slot (if
 /// it has a network) and its uid
+/// --expose's forward for a VM on network slot `i`, in the ledger for
+/// burner ls while it's open
+fn open_forward(cfg: &Config, id: &str, i: u32, port: u16) -> Result<OpenForward> {
+    let s = net::slot(cfg, i)?;
+    #[cfg(target_os = "linux")]
+    net::expose_add(cfg, &s, port).context("--expose")?;
+    #[cfg(target_os = "linux")]
+    let connect = crate::expose::linux_connect(s.guest, port);
+    #[cfg(target_os = "macos")]
+    let connect = crate::expose::mac_connect().context("--expose")?;
+    let f = crate::expose::start(port, connect).context("--expose")?;
+    let local = f.local;
+    let _ = Ledger::open(&cfg.paths.state)?.update(id, |v| {
+        v.expose = Some(crate::ledger::Expose { local, vm: port })
+    });
+    Ok(OpenForward {
+        f,
+        state: cfg.paths.state.clone(),
+        id: id.into(),
+        slot: s,
+    })
+}
+
+/// a forward that, when it goes, takes its ledger entry and (on linux) its
+/// filter element with it
+struct OpenForward {
+    f: crate::expose::Forward,
+    state: PathBuf,
+    id: String,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    slot: net::Slot,
+}
+
+impl std::ops::Deref for OpenForward {
+    type Target = crate::expose::Forward;
+    fn deref(&self) -> &crate::expose::Forward {
+        &self.f
+    }
+}
+
+impl Drop for OpenForward {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        let _ = net::expose_del(&self.slot, self.f.vm);
+        if let Ok(l) = Ledger::open(&self.state) {
+            let _ = l.update(&self.id, |v| v.expose = None);
+        }
+    }
+}
+
 fn take_slot(cfg: &Config, p: &Plan, id: &str, diag: &Out) -> Result<(Option<u32>, u32)> {
     let l = &cfg.limits;
     let vm = Vm {

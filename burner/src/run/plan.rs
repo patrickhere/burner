@@ -90,6 +90,11 @@ pub struct RunArgs {
     /// marked line, and a closed stdout or stderr stops the run
     #[arg(long, hide = true, value_name = "PROTO:NONCE", value_parser = remote_nonce)]
     pub(super) remote: Option<String>,
+    /// forward a port on 127.0.0.1 here to PORT in the VM while the run
+    /// lives, to look at a web ui in a browser. needs --net web, open or
+    /// fake; prints the address to open, which carries a secret
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+    pub(super) expose: Option<u16>,
     /// one argument runs as a shell string; several are quoted as they are
     #[arg(trailing_var_arg = true, required = true)]
     cmd: Vec<String>,
@@ -400,6 +405,7 @@ impl ShellArgs {
 /// a shell is a run with the caller's terminal and no command
 pub fn shell_run_args(a: &ShellArgs) -> RunArgs {
     RunArgs {
+        expose: None,
         img: a
             .img
             .clone()
@@ -751,6 +757,27 @@ pub(super) struct Plan {
     pub(super) no_wait: bool,
     /// how long to queue for a slot
     pub(super) wait_secs: u32,
+    /// --expose: the VM's port to forward to
+    pub(super) expose: Option<u16>,
+}
+
+/// --expose takes a network to reach the VM's port by, and this machine's
+/// loopback, so not -H
+fn expose_ok(a: &RunArgs, net: net::Mode) -> Result<()> {
+    if a.expose.is_none() {
+        return Ok(());
+    }
+    if a.remote.is_some() {
+        return Err(usage(
+            "--expose doesn't work over -H: the port would open on the far end's loopback",
+        ));
+    }
+    if net == net::Mode::None {
+        return Err(usage(
+            "--expose needs a network to reach the VM's port: add --net web, open or fake",
+        ));
+    }
+    Ok(())
 }
 
 /// where get.sh keeps this release's tools/build-image
@@ -926,6 +953,7 @@ pub(super) fn plan(cfg: &Config, a: &RunArgs) -> Result<Plan> {
             ));
         }
     }
+    expose_ok(a, net)?;
     let tag = a.tag.clone().unwrap_or_else(|| "-".into());
     if tag != "-" && !valid_name(&tag) {
         return Err(usage(
@@ -980,6 +1008,7 @@ pub(super) fn plan(cfg: &Config, a: &RunArgs) -> Result<Plan> {
         shell: a.shell,
         no_wait: a.no_wait,
         wait_secs,
+        expose: a.expose,
     })
 }
 
@@ -1267,6 +1296,52 @@ mod tests {
         <T as clap::Parser>::try_parse_from(std::iter::once("run").chain(args.iter().copied()))
             .unwrap()
             .a
+    }
+
+    #[test]
+    fn expose_needs_a_network_and_this_machine() {
+        let a = parse(&["--expose", "3000", "--", "true"]);
+        assert_eq!(a.expose, Some(3000));
+        let msg = |r: Result<()>| r.unwrap_err().to_string();
+        assert!(msg(expose_ok(&a, net::Mode::None)).contains("--expose needs a network"));
+        for m in [net::Mode::Web, net::Mode::Open, net::Mode::Fake] {
+            assert!(expose_ok(&a, m).is_ok());
+        }
+        let n = "0123456789abcdef0123456789abcdef";
+        let r = parse(&[
+            "--expose",
+            "3000",
+            "--remote",
+            &format!("2:{n}"),
+            "--",
+            "true",
+        ]);
+        assert!(msg(expose_ok(&r, net::Mode::Web)).contains("-H"));
+        // nothing asked, nothing checked
+        assert!(expose_ok(&parse(&["--", "true"]), net::Mode::None).is_ok());
+        // no port 0, nothing past 65535, and it's a run flag only
+        #[derive(clap::Parser)]
+        struct T {
+            #[command(flatten)]
+            a: RunArgs,
+        }
+        for bad in ["0", "65536", "web"] {
+            assert!(
+                <T as clap::Parser>::try_parse_from(["run", "--expose", bad, "--", "true"])
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        assert!(shell_run_args_for_test().expose.is_none());
+    }
+
+    fn shell_run_args_for_test() -> RunArgs {
+        #[derive(clap::Parser)]
+        struct S {
+            #[command(flatten)]
+            a: ShellArgs,
+        }
+        shell_run_args(&<S as clap::Parser>::try_parse_from(["shell"]).unwrap().a)
     }
 
     #[test]

@@ -36,6 +36,7 @@ that's linux with kvm (x86_64 or arm), or any apple silicon mac (M1 and newer, m
 - `burner run -- cmd` -> boots a VM (~2-3s), runs `cmd` in `sh`, streams the first 64K of output live and prints the rest when it ends (the serial console is slow), returns its exit code, deletes the VM
 - `--in tar` unpacks a tar from stdin into `/work`, `--in stdin` feeds stdin to the command, `--result tar` hands back whatever the command put in `/out`
 - `--net none|web|open` -> no network, http/https plus dns and ping only, or any port but mail. the LAN, the host and other VMs are always blocked
+- `--expose PORT` on run -> a web ui in the VM in your browser, for as long as the run lives, see [a web ui in the VM](#a-web-ui-in-the-vm)
 - after a run with a network, a few lines on stderr say what it tried: connections out, what was blocked and why, dns lookups. `burner log` keeps your recent runs, with their command, exit and connections, see [what a VM tried](#what-a-vm-tried)
 - `burner explain` says what a VM could reach on this host and why the rest is blocked, `burner doctor --probe` boots a VM that tries it for real
 - `burner ls`, `burner kill ID`, `burner images`, `burner doctor`, `burner log`, `burner explain`, `burner version`. `--json` on any of them gives one JSON document instead ([docs/json.md](docs/json.md))
@@ -169,7 +170,7 @@ where to start reading the code:
 
 i run it on a box that's only reachable over a VPN. yours might sit on a home LAN or have a public IP. burner assumes the code in the VM is hostile and the host could be any of those.
 
-- burner has no daemon and listens on no port. it's a command you run as root. if you put it behind a web app, a bot or a shared ssh account, everyone who can reach that can boot VMs, and the limits in `/etc/burner/config.toml` (`max_vms`, memory, disk, time, and `net` for the most network a run may ask for) are the only thing between them and your host. as root, burner only reads a config that root owns in a directory only root can write, and through sudo only one in `/etc/burner`, so a sudo rule for burner can't be used to load some other root-owned file. its state dir and locks are root-only, so other users can't sit on a lock and stall it
+- burner has no daemon, and listens on no port unless a run asks for one with `--expose`: then that run's burner listens on 127.0.0.1 only, on a port the kernel picks, until the run ends however it ends, and takes only connections that name the run's secret (see [a web ui in the VM](#a-web-ui-in-the-vm)). nothing in the config turns that on. it's a command you run as root. if you put it behind a web app, a bot or a shared ssh account, everyone who can reach that can boot VMs, and the limits in `/etc/burner/config.toml` (`max_vms`, memory, disk, time, and `net` for the most network a run may ask for) are the only thing between them and your host. as root, burner only reads a config that root owns in a directory only root can write, and through sudo only one in `/etc/burner`, so a sudo rule for burner can't be used to load some other root-owned file. its state dir and locks are root-only, so other users can't sit on a lock and stall it
 - a VM can't reach the host on any address, its LAN, other VMs, or anything behind a route that isn't the default one (VPNs, docker networks, tailnets). VM traffic has its own routing table with only the uplink's default route in it, so a VPN that comes up later never applies to VMs, unless it replaces the default route itself (see [networks that aren't a home LAN](#networks-that-arent-a-home-lan)). on top of that, a blocked list built from the host's own routes and addresses is refreshed every 30s, and if that refresh fails VMs lose their network instead of keeping a stale filter
 - guest packets are checked before conntrack: wrong source address, fragments and floods are dropped at the tap. connections a VM leaves behind are cleared before its slot is reused
 - no ipv6 in VMs at all
@@ -179,8 +180,10 @@ i run it on a box that's only reachable over a VPN. yours might sit on a home LA
 - everything the guest sends back is treated as hostile: console output going to a terminal is escaped (piped somewhere else, it's the guest's bytes as they are), the shell goes through a filter that strips terminal tricks (window titles, clipboard writes, escape replies), and the result tar is parsed by a separate process with hard limits. on linux that parser, and the reader that turns the filter's log into rows, each run under a uid of their own per VM (from `jail.uid_base`, up to 4096 uids from there) and a syscall allowlist, so a parser bug in one run can't touch another run's helpers or files. the console stream itself is still read inside `burner run`, by byte-level state machines that are fuzzed
 - a VM that hangs, a wrapper that gets killed, a full disk or a crash mid-run all end with the VM stopped and its slot freed by the reaper
 - on 0.4 images guest init keeps what it reports back (the exit code, how the job ended, its own logs) out of the job's mount namespace, so a root job can't rewrite it by path. it can still write the result disk raw or crash the kernel, which is why `outcome` and `rc` stay the guest's word
-- the command's stderr shares stderr with burner's own lines, so a hostile command can print lines that look like burner's. burner's come after the command's last byte (but for the dns rate line, which comes when it happens), and on a terminal they're escaped like everything else, but a script reads the json or `--json-mark`, not the text
+- the command's stderr shares stderr with burner's own lines, so a hostile command can print lines that look like burner's. burner's come after the command's last byte (but for the dns rate line and `--expose`'s address, which come when they happen), and on a terminal they're escaped like everything else, but a script reads the json or `--json-mark`, not the text
 - `--report`'s file list is an inspector VM's and its processes the guest's: what a job wanted to hide from either it may manage to. the network log is still the host's own
+
+- `--expose` opens a way in from your side, never one out from the VM's: burner run makes each connection to the VM's port itself, and the VM can only answer it (on linux the filter lets back in only the replies to those, from that port to that VM's gateway). what's new is on your side: the page is the VM's, untrusted content, opened in your own browser. from `http://TOKEN.localhost:PORT` it's an origin of its own, so it doesn't get the cookies or storage of what you run on `127.0.0.1` or `localhost`, but like any site you visit it can still send requests to other ports on your loopback (a dev server, a database's web ui, anything that trusts "it's from localhost"), and read the answers of any that allow it. open it in a browser profile of its own if that matters. on this host, anyone who can read the run's stderr has the secret, and the VM has it too, since it's in every request
 
 what it doesn't cover: a bug in firecracker or kvm itself (keep the host kernel and burner's pinned firecracker updated), side channels between VMs on the same cpu, and anything you pipe in yourself.
 
@@ -229,15 +232,32 @@ it's recorded on the host, not asked of the guest: on linux the nft table logs e
 
 `sudo burner doctor --probe` boots a VM per mode (web, and open when the config allows it) that tries all of that for real: the gateway, the host, each lan and route, the tailnet, metadata, another VM's address, burner's own dns at the VM's gateway (answered), dns to a server that isn't a resolver, a name that resolves to this host, ipv6, and burnervm.dev on 443 (allowed), 22 and 25. the host decides each row from its own log, and on linux also from counters placed after burner's filter that count anything that got past it. exit 0 is all as expected, 1 is something wasn't, 125 the VM couldn't run. `--target IP:PORT` adds your own, `--internet HOST` tries another host. the only packets that leave the machine are the dns lookup and the connections to that host.
 
+## a web ui in the VM
+
+`--expose PORT` forwards a port on this host's loopback to PORT in the VM, for as long as the run lives. it needs a network (`--net web`, `open` or `fake`), and the app in the VM has to listen on `0.0.0.0`, not `127.0.0.1`:
+
+```
+tar -c app | burner run --img debian --net web --in tar --expose 8000 -- 'cd app && python3 -m http.server 8000'
+burner: forwarding http://127.0.0.1:52817 -> vm:8000
+burner:   open http://3f0c9a1e5b7d2c4a6e8f0b1d.localhost:52817/ (only that address gets through, ...)
+```
+
+- open the second address, the one with the secret in it. a request that names anything else, `127.0.0.1` included, gets a 403 and never reaches the VM, so another program on this machine can't use the port without the secret. browsers and curl take any name under `.localhost` as this machine
+- it's for http and websockets: burner reads the head of each connection's first request for the name and passes everything else through as it is. one port per run, run only (not shell, not `-H`, where the port would open on the far end)
+- `burner ls` shows it while it's open (`FORWARD 127.0.0.1:52817->8000`, `expose` in `--json`), and it closes when the run ends, is killed or times out. the secret is only on the run's stderr, never in `ls` or the run log
+- the connection comes from the VM's gateway address, and on linux it's not in the connection log (it's not something the VM started). on a mac it goes through macnet, at `net.rate` like the rest
+- what it means for your browser and this machine is in [what it protects against](#what-it-protects-against)
+
 ## docker in a VM
 
 the docker image is debian with docker, compose and what they need, sized for a compose app: 2 cpus, 2G of memory, a 12G scratch disk and 30 min, all still capped by your `[limits]` (8G of disk on the default config). `burner setup docker` fetches it. dockerd is already up when the command starts, with overlay2 on plain ext4 (`/var/lib/docker` is on the scratch disk outside the overlay) and cgroup2 mounted, and its log is in `/var/log/dockerd.log`:
 
 ```
 tar -c docker-compose.yml .env | burner run --img docker --net web --in tar -- 'docker compose up -d && sleep 20 && docker compose ps && docker compose logs'
+tar -c docker-compose.yml .env | burner run --img docker --net web --in tar --expose 3000 -- 'docker compose up -d && sleep 600'
 ```
 
-- containers get the VM's network and nothing more: `--net web` means http and https out, so a compose file that pulls images works and one that needs another port out doesn't. nothing new can reach in
+- containers get the VM's network and nothing more: `--net web` means http and https out, so a compose file that pulls images works and one that needs another port out doesn't. nothing new can reach in, `--expose` aside
 - pulls are slow at the 2.5 MB/s `net.rate`, and nothing is kept between runs, so every run pulls again
 - `--report` can't list what's under `/var/lib/docker` (image layers, volumes), it says `not inspected: /var/lib/docker`. what the containers do counts as processes in the VM, as the VM reported them
 - on alpine and debian docker isn't installed, but cgroup2 is mounted on every image, so after `apt-get install docker.io docker-cli` dockerd starts by hand: `dockerd --exec-opt native.cgroupdriver=cgroupfs --storage-driver vfs &` (the systemctl stand-in's `/run/systemd/system` makes it look for systemd otherwise, and overlay2 can't stack on the root's overlay there, so vfs, slowly, or `fuse-overlayfs`)

@@ -241,6 +241,14 @@ pub struct LsVm {
     pub age_secs: u64,
     pub ttl_secs: u32,
     pub ttl_left_secs: Option<u64>,
+    /// run --expose while its forward is open: 127.0.0.1's port, the VM's
+    pub expose: Option<LsExpose>,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
+pub struct LsExpose {
+    pub local_port: u16,
+    pub vm_port: u16,
 }
 
 impl LsVm {
@@ -259,6 +267,10 @@ impl LsVm {
             age_secs: unix.saturating_sub(v.started),
             ttl_secs: v.ttl_secs,
             ttl_left_secs: v.deadline_boot.map(|d| (d - now).max(0.0) as u64),
+            expose: v.expose.map(|x| LsExpose {
+                local_port: x.local,
+                vm_port: x.vm,
+            }),
         }
     }
 }
@@ -301,11 +313,12 @@ fn short_mib(m: u32) -> String {
 }
 
 /// the text table: a header, then one row per VM, columns as wide as
-/// their widest cell
+/// their widest cell. a FORWARD column only when a VM has one
 fn ls_table(vms: &[LsVm]) -> String {
+    let fwd = vms.iter().any(|v| v.expose.is_some());
     let mut rows = vec![
         [
-            "ID", "TAG", "IMG", "CPU", "MEM", "DISK", "NET", "STATUS", "AGE", "LEFT",
+            "ID", "TAG", "IMG", "CPU", "MEM", "DISK", "NET", "STATUS", "AGE", "LEFT", "FORWARD",
         ]
         .map(String::from),
     ];
@@ -321,9 +334,17 @@ fn ls_table(vms: &[LsVm]) -> String {
             v.status.into(),
             short_secs(v.age_secs),
             v.ttl_left_secs.map_or("-".into(), short_secs),
+            v.expose
+                .map(|x| format!("127.0.0.1:{}->{}", x.local_port, x.vm_port))
+                .unwrap_or_default(),
         ]);
     }
-    let mut width = [0; 10];
+    if !fwd {
+        for r in &mut rows {
+            r[10].clear();
+        }
+    }
+    let mut width = [0; 11];
     for r in &rows {
         for (w, c) in width.iter_mut().zip(r) {
             *w = (*w).max(c.len());
@@ -807,7 +828,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
-            r#"{"vms":[{"id":"burner-3f9a1c2b7d10","tag":null,"img":"alpine","vcpus":1,"mem_mib":512,"disk_gib":2,"net":"web","status":"running","owner":1000,"started_unix":1795000000,"age_secs":42,"ttl_secs":600,"ttl_left_secs":558}],"max_vms":2,"total_mem_mib":3072,"used_mem_mib":512}"#
+            r#"{"vms":[{"id":"burner-3f9a1c2b7d10","tag":null,"img":"alpine","vcpus":1,"mem_mib":512,"disk_gib":2,"net":"web","status":"running","owner":1000,"started_unix":1795000000,"age_secs":42,"ttl_secs":600,"ttl_left_secs":558,"expose":null}],"max_vms":2,"total_mem_mib":3072,"used_mem_mib":512}"#
         );
     }
 
@@ -838,6 +859,7 @@ mod tests {
             age_secs: 252,
             ttl_secs: 600,
             ttl_left_secs: left,
+            expose: None,
         };
         let t = ls_table(&[
             vm("burner-3f9a1c2b7d10", Some("tests"), Some(348)),
@@ -853,6 +875,17 @@ mod tests {
         let row = t.lines().nth(1).unwrap();
         assert!(row.starts_with("burner-") && row.contains(" tests "));
         assert_eq!(row.split_whitespace().nth(1), Some("tests"));
+        // a forward, while it's open: its own column, only then
+        let mut f = vm("burner-0123456789ab", None, Some(60));
+        f.expose = Some(LsExpose {
+            local_port: 51234,
+            vm_port: 3000,
+        });
+        let t = ls_table(&[vm("burner-3f9a1c2b7d10", Some("tests"), Some(348)), f]);
+        let lines: Vec<&str> = t.lines().collect();
+        assert!(lines[0].ends_with("LEFT   FORWARD"), "{t}");
+        assert!(lines[2].ends_with("1m00s  127.0.0.1:51234->3000"), "{t}");
+        assert!(lines[1].ends_with("5m48s"), "{t}");
     }
 
     #[test]

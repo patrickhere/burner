@@ -87,6 +87,19 @@ mod tests {
             // home is read before entering, the way macnet has its config by
             // then, and the log's pipe is open before it too
             let (_r, w) = super::super::events_pipe().unwrap();
+            // --expose's socket, made before the sandbox like macnet's, and
+            // a stream pair end sent down it from outside after
+            let (ours, theirs) = super::super::expose_pair().unwrap();
+            let sender = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+                use std::os::fd::AsRawFd;
+                super::super::send_fd(ours.as_raw_fd(), b.as_raw_fd()).unwrap();
+                drop(b);
+                let mut got = [0u8; 1];
+                use std::io::Read;
+                (&a).read_exact(&mut got).map(|()| got[0])
+            });
             // fake mode's macnet has no network at all
             if which == "fake" {
                 super::apply(super::NOTHING).unwrap();
@@ -103,6 +116,31 @@ mod tests {
                     Err(std::io::Error::last_os_error())
                 }
             });
+            let passed = {
+                use std::os::fd::AsRawFd;
+                let mut got = None;
+                for _ in 0..100 {
+                    match super::super::recv_fd(theirs.as_raw_fd()) {
+                        Ok(Some(fd)) => {
+                            got = Some(fd);
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                        Err(_) => break,
+                    }
+                }
+                match got {
+                    Some(fd) => {
+                        let mut s = std::os::unix::net::UnixStream::from(fd);
+                        s.write_all(b"+").and_then(|()| match sender.join() {
+                            Ok(Ok(b'+')) => Ok(()),
+                            _ => Err(std::io::Error::other("the other end read nothing")),
+                        })
+                    }
+                    None => Err(std::io::Error::other("no fd came")),
+                }
+            };
+            attempt(&mut o, "an fd down the expose socket", passed);
             attempt(
                 &mut o,
                 "list ~/.ssh",
@@ -204,6 +242,10 @@ mod tests {
             );
         }
         assert!(fake.contains("write to an inherited pipe: allowed"));
+        assert!(
+            fake.contains("an fd down the expose socket: allowed"),
+            "{fake}"
+        );
         let text = run("1");
         eprintln!("{text}");
         for denied in [
@@ -222,6 +264,7 @@ mod tests {
             "interface list",
             "udp to 9.9.9.9:53",
             "write to an inherited pipe",
+            "an fd down the expose socket",
         ] {
             assert!(text.contains(&format!("{allowed}: allowed")), "{allowed}");
         }

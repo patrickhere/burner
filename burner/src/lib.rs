@@ -18,6 +18,8 @@ pub mod exit;
 #[doc(hidden)]
 pub mod explain;
 #[doc(hidden)]
+pub mod expose;
+#[doc(hidden)]
 pub mod fakenet;
 #[doc(hidden)]
 #[cfg(any(test, fuzzing))]

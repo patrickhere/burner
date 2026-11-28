@@ -69,6 +69,13 @@ pub struct MacnetArgs {
     /// and closed before the sandbox
     #[arg(long)]
     ca_key_fd: Option<i32>,
+    /// run --expose: a unixgram socket burner run sends one end of a stream
+    /// pair down for each connection to the VM's exposed port
+    #[arg(long, requires = "expose_port")]
+    expose_fd: Option<i32>,
+    /// the VM's port those go to
+    #[arg(long, requires = "expose_fd", value_parser = clap::value_parser!(u16).range(1..))]
+    expose_port: Option<u16>,
 }
 
 pub struct Link {
@@ -82,6 +89,8 @@ pub struct Link {
     pub events: Option<i32>,
     /// fake mode: the run's CA, for the guest's tls
     pub ca: Option<std::sync::Arc<crate::fakenet::ca::Ca>>,
+    /// run --expose: the socket connections come down, and the VM's port
+    pub expose: Option<(i32, u16)>,
 }
 
 pub fn main(a: MacnetArgs) -> ExitCode {
@@ -149,6 +158,7 @@ fn start(a: MacnetArgs) -> io::Result<()> {
         verbose: a.v,
         events: a.events,
         ca,
+        expose: a.expose_fd.zip(a.expose_port),
     };
     net::run(&args, pol)
 }
@@ -221,9 +231,11 @@ pub fn spawn(
     group: u32,
     log: std::fs::File,
     events: Option<OwnedFd>,
+    expose: Option<(OwnedFd, u16)>,
 ) -> io::Result<Proc> {
     let raw = fd.as_raw_fd();
     let ev = events.as_ref().map(|e| e.as_raw_fd());
+    let xfd = expose.as_ref().map(|(f, _)| f.as_raw_fd());
     let mut cmd = Command::new(sys::self_exe());
     cmd.arg("macnet")
         .args(["--fd", &raw.to_string(), "--mode", mode.name()])
@@ -238,6 +250,10 @@ pub fn spawn(
     }
     if let Some(e) = ev {
         cmd.args(["--events", &e.to_string()]);
+    }
+    if let Some((f, port)) = &expose {
+        cmd.args(["--expose-fd", &f.as_raw_fd().to_string()])
+            .args(["--expose-port", &port.to_string()]);
     }
     // the run's CA: its key down a pipe once, and burner run's copy gone
     let key = match mode {
@@ -268,10 +284,15 @@ pub fn spawn(
     // SAFETY: close_strays and inherit only call fcntl and close
     unsafe {
         cmd.pre_exec(move || {
-            let keep: Vec<RawFd> = std::iter::once(raw).chain(ev).chain(kfd).collect();
+            let keep: Vec<RawFd> = std::iter::once(raw)
+                .chain(ev)
+                .chain(kfd)
+                .chain(xfd)
+                .collect();
             sys::close_strays(&fds, &keep);
             inherit(raw)?;
             kfd.map_or(Ok(()), inherit)?;
+            xfd.map_or(Ok(()), inherit)?;
             ev.map_or(Ok(()), inherit)
         });
     }
@@ -287,6 +308,7 @@ pub fn spawn(
     drop(key);
     // macnet holds the write end now: the reader sees it close when macnet goes
     drop(events);
+    drop(expose);
     Ok(Proc(child))
 }
 
@@ -407,6 +429,108 @@ pub fn events_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     // SAFETY: fcntl on an fd we own
     unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
     Ok((r, w))
+}
+
+/// run --expose's socket: (burner run's end, macnet's), unix datagrams,
+/// close-on-exec
+pub fn expose_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut sv = [-1; 2];
+    // SAFETY: socketpair fills two fds, owned right after
+    let (a, b) = unsafe {
+        if libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, sv.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1]))
+    };
+    for fd in [&a, &b] {
+        // SAFETY: fcntl on an fd we own
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // SAFETY: fcntl on an fd we own
+    unsafe { libc::fcntl(a.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
+    Ok((a, b))
+}
+
+/// one fd down a unix socket, with a byte so the datagram isn't empty
+pub fn send_fd(sock: RawFd, fd: RawFd) -> io::Result<()> {
+    let mut byte = *b"c";
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    // SAFETY: CMSG_SPACE only does arithmetic
+    let space = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) } as usize;
+    let mut ctl = vec![0u8; space];
+    // SAFETY: a msghdr over live buffers, the cmsg header written inside ctl
+    unsafe {
+        let mut m: libc::msghdr = std::mem::zeroed();
+        m.msg_iov = &mut iov;
+        m.msg_iovlen = 1;
+        m.msg_control = ctl.as_mut_ptr().cast();
+        m.msg_controllen = space as _;
+        let c = libc::CMSG_FIRSTHDR(&m);
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_RIGHTS;
+        (*c).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<RawFd>(), fd);
+        if libc::sendmsg(sock, &m, 0) != 1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// the fd one datagram from send_fd carried, never waiting. Ok(None) when
+/// there's nothing to read, Err when the socket's other end is gone. a
+/// datagram with anything but one fd closes what it had and is skipped
+pub fn recv_fd(sock: RawFd) -> io::Result<Option<OwnedFd>> {
+    let mut byte = [0u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    // room for a few, so extra ones are seen and closed, never left open
+    // SAFETY: CMSG_SPACE only does arithmetic
+    let space = unsafe { libc::CMSG_SPACE(4 * size_of::<RawFd>() as u32) } as usize;
+    let mut ctl = vec![0u8; space];
+    // SAFETY: a msghdr over live buffers; the cmsgs read are the kernel's
+    unsafe {
+        let mut m: libc::msghdr = std::mem::zeroed();
+        m.msg_iov = &mut iov;
+        m.msg_iovlen = 1;
+        m.msg_control = ctl.as_mut_ptr().cast();
+        m.msg_controllen = space as _;
+        let n = libc::recvmsg(sock, &mut m, libc::MSG_DONTWAIT);
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(libc::EAGAIN | libc::EINTR) => Ok(None),
+                _ => Err(e),
+            };
+        }
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        let mut got: Vec<OwnedFd> = Vec::new();
+        let mut c = libc::CMSG_FIRSTHDR(&m);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                let data = libc::CMSG_DATA(c).cast::<RawFd>();
+                let len = (*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                for i in 0..len / size_of::<RawFd>() {
+                    got.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i))));
+                }
+            }
+            c = libc::CMSG_NXTHDR(&m, c);
+        }
+        let cut = m.msg_flags & libc::MSG_CTRUNC != 0;
+        if got.len() == 1 && !cut {
+            return Ok(got.pop());
+        }
+        Ok(None)
+    }
 }
 
 /// for pre_exec: let exactly this fd through to the exec'd child

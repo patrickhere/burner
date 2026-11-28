@@ -218,9 +218,12 @@ each of `runs` is a `run` above without `result`. `this_machine` is false when t
 ## the other commands
 
 ```json
-// ls: through sudo only the caller's VMs, root sees every one. max_vms and the mem totals are the machine's
+// ls: through sudo only the caller's VMs, root sees every one. max_vms and the mem totals are the machine's.
+// expose is run --expose's forward while it's open (127.0.0.1's port, the VM's), null otherwise. the
+// secret the address needs isn't here
 {"vms":[{"id":"burner-3f9a1c2b7d10","tag":null,"img":"alpine","vcpus":1,"mem_mib":512,"disk_gib":2,"net":"web",
-         "status":"running","owner":1000,"started_unix":1795000000,"age_secs":42,"ttl_secs":600,"ttl_left_secs":558}],
+         "status":"running","owner":1000,"started_unix":1795000000,"age_secs":42,"ttl_secs":600,"ttl_left_secs":558,
+         "expose":{"local_port":52817,"vm_port":8000}}],
  "max_vms":2,"total_mem_mib":3072,"used_mem_mib":512}
 
 // kill: gone, or stopping with exit 1 and kind still_stopping
