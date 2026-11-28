@@ -890,7 +890,7 @@ fi
 # the forward reaches the VM's port with the printed name and nothing else,
 # shows in burner ls while it's open, and is gone with the run: the port,
 # the ls column and the filter's element. a server on 0.0.0.0:8000 in the VM
-srv='echo "guest-ip $(ip -4 -o addr show scope global | awk "{print \$4; exit}")"; echo exposed-ok > /tmp/index.html; cd /tmp; if command -v python3 >/dev/null; then python3 -m http.server 8000 >/dev/null 2>&1 & else busybox httpd -f -p 8000 -h /tmp & fi; sleep 40'
+srv='echo "guest-ip $(ip -4 -o addr show scope global | awk "{print \$4; exit}")"; echo "guest-gw $(ip -4 route show default | awk "{print \$3; exit}")"; echo exposed-ok > /tmp/index.html; cd /tmp; if command -v python3 >/dev/null; then python3 -m http.server 8000 >/dev/null 2>&1 & else busybox httpd -f -p 8000 -h /tmp & fi; sleep 40'
 sudo burner run --img "$IMG" --net web --ttl 90s --expose 8000 -- "$srv" </dev/null > "$T/ex.out" 2> "$T/ex.err" &
 expid=$!
 for _ in $(seq 60); do grep -q '^burner: forwarding ' "$T/ex.err" && break; sleep 1; done
@@ -920,6 +920,18 @@ else
     [ -n "$gip" ] && [ "$direct" = 000 ] && [ "$drc" = 28 ] && [ "$again" = exposed-ok ] \
       && ok "--expose: a local user's own connection to the VM's port gets nothing, the printed name still gets through" \
       || bad "--expose direct" "gip=$gip direct=$direct rc=$drc again=$(printf %s "$again" | head -c 80)"
+    # nor from the gateway's own address and a port the filter's gateway
+    # rules name: the VM's answer to it is a reply, which only --expose's
+    # marked sockets get. 29217 is free outside fake mode, so a local user
+    # can bind it; the gateway holds 53 on the tap, so there root can't
+    # bind it either (curl's 45) and gets nothing all the same
+    ggw=$(sed -n 's/^guest-gw \([0-9.]*\)$/\1/p' "$T/ex.out")
+    bound=$(as_me curl -s -m 5 -o /dev/null -w '%{http_code}' --interface "${ggw:-0.0.0.0}" --local-port 29217 "http://$gip:8000/" 2>/dev/null); brc=$?
+    bound53=$(curl -s -m 5 -o /dev/null -w '%{http_code}' --interface "${ggw:-0.0.0.0}" --local-port 53 "http://$gip:8000/" 2>/dev/null); b53rc=$?
+    again=$(curl -s -m 5 -H "Host: $ehost" "http://127.0.0.1:$eport/" 2>/dev/null)
+    [ -n "$ggw" ] && [ "$bound" = 000 ] && [ "$brc" = 28 ] && [ "$bound53" = 000 ] && { [ "$b53rc" = 28 ] || [ "$b53rc" = 45 ]; } && [ "$again" = exposed-ok ] \
+      && ok "--expose: a local user bound to the gateway's port 29217 (or root on 53) dialing the VM's port gets nothing, the printed name still gets through" \
+      || bad "--expose from the gateway's port" "ggw=$ggw bound=$bound rc=$brc bound53=$bound53 rc53=$b53rc again=$(printf %s "$again" | head -c 80)"
 fi
 wait "$expid"
 gone=$(sudo nft list set inet burner expose | grep -c ' \. 8000')

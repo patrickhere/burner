@@ -565,20 +565,23 @@ table inet {TABLE} {{
     chain input {{
         # burner's own dns, at a VM's own gateway address from its own tap
         # only, before the log's jump: the gateway process logs what it
-        # serves, and what the filter decides keeps its message
-        iifname "{t}*" iifname . ip daddr @tap_gw tcp dport {{ 53, {FAKE_PORT} }} ct state established accept
+        # serves, and what the filter decides keeps its message. every
+        # accept to a gateway port wants the original direction: the VM's
+        # own packets of a connection it started, never a reply to a local
+        # process that bound the gateway address and that port and dialed in
+        iifname "{t}*" iifname . ip daddr @tap_gw tcp dport {{ 53, {FAKE_PORT} }} ct direction original ct state established accept
         # --expose: replies to the connections burner run made itself to the
         # VM's exposed port, from it, to that tap's gateway. the reply
         # direction of a connection the host started with burner's mark,
         # nothing new from the VM and nothing another local process started
         iifname "{t}*" iifname . ip daddr . tcp sport @expose ct direction reply ct state established ct mark {mark:#x} accept
-        iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_fake {{ iifname limit rate 20/second burst 50 packets }} accept
+        iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 ct direction original update @{TABLE}_gwdns_fake {{ iifname limit rate 20/second burst 50 packets }} accept
         # --net fake: every tcp connection from a fake tap was redirected
         # here. only a redirected one: past the redirect's rate limit, a
         # connection straight to this port is logged and dropped like the rest
-        iifname @mode_fake iifname . ip daddr @tap_gw tcp dport {FAKE_PORT} ct status dnat accept
-        iifname @mode_web iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_web {{ iifname limit rate 20/second burst 50 packets }} accept
-        iifname @mode_open iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_open {{ iifname limit rate 20/second burst 50 packets }} accept
+        iifname @mode_fake iifname . ip daddr @tap_gw tcp dport {FAKE_PORT} ct direction original ct status dnat accept
+        iifname @mode_web iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 ct direction original update @{TABLE}_gwdns_web {{ iifname limit rate 20/second burst 50 packets }} accept
+        iifname @mode_open iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 ct direction original update @{TABLE}_gwdns_open {{ iifname limit rate 20/second burst 50 packets }} accept
         iifname "{t}*" ct state new iifname vmap @log_try
         iifname "{t}*" drop
         # a VM's gateway address answers on its own tap and nowhere else:
@@ -1522,9 +1525,14 @@ fn expose_element(s: &Slot, port: u16) -> String {
 /// burner's layout: an older one has no expose set
 pub fn expose_add(cfg: &Config, s: &Slot, port: u16) -> Result<()> {
     let _lock = net_lock_for(cfg, std::time::Duration::from_secs(60))?;
-    // the output chain came with the mark: a table without it would let
-    // replies to anyone's connection in
-    if run("nft", &["list", "chain", "inet", TABLE, "output"]).is_err() {
+    // the output chain came with the mark, and the gateway rules with the
+    // original direction: a table without either lets replies to another
+    // local process's connection in
+    let input = helper("nft", &["list", "chain", "inet", TABLE, "input"], None)?;
+    if run("nft", &["list", "chain", "inet", TABLE, "output"]).is_err()
+        || !input.status.success()
+        || !input_takes_expose(&String::from_utf8_lossy(&input.stdout))
+    {
         bail!("the VM network was set up by a burner without --expose, run burner net up again");
     }
     run(
@@ -1538,6 +1546,18 @@ pub fn expose_add(cfg: &Config, s: &Slot, port: u16) -> Result<()> {
             &expose_element(s, port),
         ],
     )
+}
+
+/// a loaded input chain whose gateway accepts all want the VM's own
+/// direction, from nft list chain's text. an older one's took a reply to a
+/// connection from the gateway's own port 53 or 29217 too
+fn input_takes_expose(listing: &str) -> bool {
+    let gw: Vec<&str> = listing
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("@tap_gw") && l.ends_with(" accept"))
+        .collect();
+    !gw.is_empty() && gw.iter().all(|l| l.contains(" ct direction original "))
 }
 
 /// and that taken away again
@@ -2187,6 +2207,26 @@ pub(crate) mod tests {
         assert_eq!(log_group(1023), 30240);
     }
 
+    #[test]
+    fn expose_wants_a_current_input_chain() {
+        let cfg = Config::default();
+        let r = ruleset_for(&cfg, "eth0", &[], Load::Fresh);
+        let input = format!(
+            "table inet burner {{\n\tchain input {{\n\t\t{}\n\t}}\n}}\n",
+            chain(&r, "input").join("\n\t\t")
+        );
+        assert!(input_takes_expose(&input));
+        // an older table: the gateway's tcp accept took either direction
+        let old = input.replacen(
+            "tcp dport { 53, 29217 } ct direction original ct state established",
+            "tcp dport { 53, 29217 } ct state established",
+            1,
+        );
+        assert_ne!(old, input);
+        assert!(!input_takes_expose(&old));
+        assert!(!input_takes_expose(""));
+    }
+
     /// the rules of one chain in a ruleset, trimmed: its last block, after
     /// the declaration with its hook
     fn chain<'a>(rules: &'a str, name: &str) -> Vec<&'a str> {
@@ -2353,23 +2393,27 @@ pub(crate) mod tests {
         assert_eq!(
             input,
             [
-                "iifname \"bn*\" iifname . ip daddr @tap_gw tcp dport { 53, 29217 } ct state established accept",
+                "iifname \"bn*\" iifname . ip daddr @tap_gw tcp dport { 53, 29217 } ct direction original ct state established accept",
                 "iifname \"bn*\" iifname . ip daddr . tcp sport @expose ct direction reply ct state established ct mark 0x2062 accept",
-                "iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_fake { iifname limit rate 20/second burst 50 packets } accept",
-                "iifname @mode_fake iifname . ip daddr @tap_gw tcp dport 29217 ct status dnat accept",
-                "iifname @mode_web iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_web { iifname limit rate 20/second burst 50 packets } accept",
-                "iifname @mode_open iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_open { iifname limit rate 20/second burst 50 packets } accept",
+                "iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 ct direction original update @burner_gwdns_fake { iifname limit rate 20/second burst 50 packets } accept",
+                "iifname @mode_fake iifname . ip daddr @tap_gw tcp dport 29217 ct direction original ct status dnat accept",
+                "iifname @mode_web iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 ct direction original update @burner_gwdns_web { iifname limit rate 20/second burst 50 packets } accept",
+                "iifname @mode_open iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 ct direction original update @burner_gwdns_open { iifname limit rate 20/second burst 50 packets } accept",
                 "iifname \"bn*\" ct state new iifname vmap @log_try",
                 "iifname \"bn*\" drop",
                 "ip daddr 172.29.217.0/24 drop",
             ]
         );
         // every accept in it names the VM's own gateway on its own tap: the
-        // dns and fake ones by tap_gw, --expose's by its own set, whose
-        // elements are tap . gateway . port, and only for replies
+        // dns and fake ones by tap_gw and only for what the VM started (a
+        // local process that binds the gateway and port 53 or 29217 and
+        // dials the guest gets no reply in), --expose's by its own set,
+        // whose elements are tap . gateway . port, and only for replies
         for l in input.iter().filter(|l| l.ends_with(" accept")) {
             let gw = l.contains("iifname . ip daddr @tap_gw")
-                && (l.contains("dport 53") || l.contains("29217"));
+                && (l.contains("dport 53") || l.contains("29217"))
+                && l.contains(" ct direction original ")
+                && !l.contains("ct direction reply");
             let expose = l.contains("iifname . ip daddr . tcp sport @expose")
                 && l.contains("ct direction reply ct state established")
                 && l.contains(&format!(" ct mark {EXPOSE_MARK:#x} "));
