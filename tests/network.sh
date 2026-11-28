@@ -926,6 +926,12 @@ gone=$(sudo nft list set inet burner expose | grep -c ' \. 8000')
 ! (exec 3<>"/dev/tcp/127.0.0.1/$eport") 2>/dev/null && [ "$gone" = 0 ] && ! sudo burner ls | grep -q "127.0.0.1:$eport" \
   && ok "--expose: closed with the run, its filter element and ls column gone" \
   || bad "--expose closed" "elements=$gone"
+# the forward's connections had the VM as their destination: the slot's
+# teardown clears those too, so the next VM there gets none of their replies
+left=$(sudo conntrack -L -d "${gip:-0.0.0.0}" 2>/dev/null | grep -c 'dport=8000')
+[ -n "$gip" ] && [ "$left" = 0 ] \
+  && ok "--expose: no tracked connections to the VM's address left for the slot's next VM" \
+  || bad "--expose conntrack" "gip=$gip left=$left"
 # the VM can't use the forward's way in to start anything: a connection
 # from its port 8000 to its gateway is dropped (a timeout, never a reset,
 # which would mean it reached the host). python3 images only

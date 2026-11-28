@@ -1642,16 +1642,26 @@ fn tap_down_locked(cfg: &Config, i: u32) -> bool {
     !dev.exists() && cleared
 }
 
-/// drop every tracked connection from a VM address, so whoever gets the slot
-/// next can't receive replies meant for the last VM
+/// drop every tracked connection from a VM address, and every one the host
+/// made to it (run --expose's), so whoever gets the slot next can't receive
+/// replies meant for the last VM
 fn clear_conntrack(ip: Ipv4Addr) -> Result<()> {
-    let out = helper("conntrack", &["-D", "-s", &ip.to_string()], None)?;
-    // exit 1 with "0 flow entries" just means there was nothing to delete
-    let err = String::from_utf8_lossy(&out.stderr);
-    if out.status.success() || err.contains(" 0 flow entries") {
-        return Ok(());
+    for args in conntrack_clears(ip) {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = helper("conntrack", &args, None)?;
+        // exit 1 with "0 flow entries" just means there was nothing to delete
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() && !err.contains(" 0 flow entries") {
+            bail!("conntrack {}: {}", args.join(" "), err.trim());
+        }
     }
-    bail!("conntrack -D -s {ip}: {}", err.trim())
+    Ok(())
+}
+
+/// conntrack's deletes for a VM address: with it as the original source,
+/// then as the original destination
+fn conntrack_clears(ip: Ipv4Addr) -> [[String; 3]; 2] {
+    ["-s", "-d"].map(|by| ["-D".into(), by.into(), ip.to_string()])
 }
 
 /// before each VM had its own uid, every tap belonged to this user
@@ -2401,6 +2411,17 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(after.len(), 6);
+    }
+
+    #[test]
+    fn a_slot_clears_both_ways_of_conntrack() {
+        // the VM's own connections have it as the source, the host's to it
+        // (run --expose's) as the destination: both go before reuse
+        let ip = Ipv4Addr::new(172, 29, 217, 14);
+        assert_eq!(
+            conntrack_clears(ip).map(|a| a.join(" ")),
+            ["-D -s 172.29.217.14", "-D -d 172.29.217.14"]
+        );
     }
 
     #[test]
