@@ -63,11 +63,12 @@ pub enum Out {
     Upstream { upstream: usize, bytes: Vec<u8> },
 }
 
-/// a cached answer: upstream's bytes as they came, under the ticket they
-/// came with, until `until`
+/// a cached answer: upstream's bytes as they came at `got`, under the
+/// ticket they came with, until `until`
 struct Cached {
     bytes: Vec<u8>,
     ticket: u16,
+    got: Instant,
     until: Instant,
 }
 
@@ -337,8 +338,10 @@ impl Resolver {
         (out, lines)
     }
 
-    /// the cached answer to `q` for a guest that takes `max`, its id put
-    /// back. an expired one goes
+    /// the cached answer to `q` for a guest that takes `max`: its id and
+    /// its question's case put back, and the ttls aged by the time it was
+    /// kept, rounded up, so the guest never keeps it past what upstream
+    /// said. an expired one goes
     fn cached(&mut self, q: &Question, max: usize, now: Instant) -> Option<Vec<u8>> {
         let k = cache_key(q);
         let c = self.cache.get(&k)?;
@@ -346,7 +349,10 @@ impl Resolver {
             self.cache.remove(&k);
             return None;
         }
-        dns::answer_for_guest(&c.bytes, c.ticket, q, max)
+        let kept = now.saturating_duration_since(c.got);
+        let secs = kept.as_secs() + u64::from(kept.subsec_nanos() > 0);
+        let aged = dns::aged(&c.bytes, u32::try_from(secs).unwrap_or(u32::MAX))?;
+        dns::answer_for_guest(&aged, c.ticket, q, max)
     }
 
     /// an upstream's answer to `q`, kept for its ttl (CACHE_TTL at most)
@@ -381,6 +387,7 @@ impl Resolver {
             Cached {
                 bytes: b.to_vec(),
                 ticket,
+                got: now,
                 until: now + ttl,
             },
         );
@@ -759,10 +766,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn negative_answers_keep_the_soa_minimum() {
-        // NXDOMAIN with a SOA in authority: ttl 3600, minimum 30
-        let mut a = query(1, "nope.example", 1);
+    /// NXDOMAIN with a SOA in authority: ttl 3600, minimum 30
+    fn nxdomain(id: u16, name: &str) -> Vec<u8> {
+        let mut a = query(id, name, 1);
         a[2] = 0x81;
         a[3] = 0x83;
         a[9] = 1;
@@ -773,6 +779,95 @@ mod tests {
         a.extend(900u32.to_be_bytes());
         a.extend(86400u32.to_be_bytes());
         a.extend(30u32.to_be_bytes());
+        a
+    }
+
+    /// a guest that caches what it gets for its ttl: until when it would
+    /// keep this answer, got at `at`
+    fn kept_until(bytes: &[u8], at: Instant) -> Instant {
+        let negative = bytes[3] & 0xf == 3;
+        let t = dns::tests::ttls(bytes);
+        // rfc 2308: a negative answer lives for min(SOA ttl, SOA minimum)
+        let secs = if negative {
+            *t.iter().min().unwrap()
+        } else {
+            *t.iter().max().unwrap()
+        };
+        at + Duration::from_secs(u64::from(secs))
+    }
+
+    #[test]
+    fn hits_say_what_is_left_of_the_ttl() {
+        let mut r = fwd(1);
+        let t0 = Instant::now();
+        answered(&mut r, U, 1, "a.example", t0);
+        let hit = |r: &mut Resolver, at| match &r.guest_query(U, &query(2, "a.example", 1), at).0[..]
+        {
+            [Out::Guest { bytes, .. }] => bytes.clone(),
+            o => panic!("{o:?}"),
+        };
+        // both records said 60 at t0
+        for (after, left) in [(0, 60), (20_000, 40), (59_000, 1), (59_500, 0)] {
+            let at = t0 + Duration::from_millis(after);
+            let b = hit(&mut r, at);
+            assert_eq!(dns::tests::ttls(&b), [left, left], "{after}ms");
+            assert!(kept_until(&b, at) <= t0 + Duration::from_secs(60));
+        }
+        // a negative answer: the SOA's ttl and its minimum both aged, so a
+        // guest keeps it no longer than upstream's 30 s
+        let (out, _) = r.guest_query(U, &query(3, "nope.example", 1), t0);
+        let (_, _, t) = asked(&out);
+        r.upstream_answer(0, &nxdomain(t, "nope.example"), t0)
+            .unwrap();
+        let (out, _) = r.guest_query(
+            U,
+            &query(4, "nope.example", 1),
+            t0 + Duration::from_secs(29),
+        );
+        let [Out::Guest { bytes, .. }] = &out[..] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(dns::tests::ttls(bytes), [3600 - 29, 1]);
+        assert!(kept_until(bytes, t0 + Duration::from_secs(29)) <= t0 + Duration::from_secs(30));
+    }
+
+    #[test]
+    fn answers_carry_each_guests_own_case() {
+        let mut r = fwd(1);
+        let t0 = Instant::now();
+        // upstream answers in its own case: the guest still gets its own
+        let (out, _) = r.guest_query(U, &query(1, "Registry-1.Docker.io", 1), t0);
+        let (_, _, t) = asked(&out);
+        let (o, _) = r
+            .upstream_answer(0, &response(t, "registry-1.docker.io", &[[1, 2, 3, 4]]), t0)
+            .unwrap();
+        let Out::Guest { bytes, .. } = o else {
+            panic!()
+        };
+        let q = query(1, "Registry-1.Docker.io", 1);
+        assert_eq!(&bytes[12..q.len()], &q[12..]);
+        // and from the cache, each 0x20 guest its own question back
+        for (i, name) in [
+            "rEgIsTrY-1.dOcKeR.Io",
+            "REGISTRY-1.DOCKER.IO",
+            "registry-1.docker.io",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let q = query(10 + i as u16, name, 1);
+            let (out, _) = r.guest_query(U, &q, t0);
+            let [Out::Guest { bytes, .. }] = &out[..] else {
+                panic!("{out:?}")
+            };
+            assert_eq!(&bytes[12..q.len()], &q[12..], "{name}");
+            assert_eq!(dns::parse_response(bytes).unwrap().records.len(), 2);
+        }
+    }
+
+    #[test]
+    fn negative_answers_keep_the_soa_minimum() {
+        let a = nxdomain(1, "nope.example");
         assert_eq!(dns::cache_ttl(&a), Some(30));
         // a query is no answer
         assert_eq!(dns::cache_ttl(&query(1, "a.example", 1)), None);

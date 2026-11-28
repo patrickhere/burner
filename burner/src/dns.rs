@@ -411,7 +411,48 @@ pub fn answer_for_guest(b: &[u8], ticket: u16, q: &Question, max: usize) -> Opti
         b.to_vec()
     };
     v[..2].copy_from_slice(&q.id.to_be_bytes());
+    // and the question in the guest's own case: a resolver doing 0x20
+    // checks it against what it sent. the same lengths, so nothing moves
+    let mut l = HEADER;
+    for want in &q.labels {
+        v[l + 1..l + 1 + want.len()].copy_from_slice(want);
+        l += 1 + want.len();
+    }
     Some(v)
+}
+
+/// a kept answer served `secs` after it came: each record's ttl less
+/// `secs`, never under 0, and an authority SOA's minimum too, since a
+/// negative answer lives for the lower of the two. OPT's ttl field is its
+/// flags and stays. None when it doesn't walk whole
+pub fn aged(b: &[u8], secs: u32) -> Option<Vec<u8>> {
+    let (_, _, _, mut at) = question(b, true).ok()?;
+    let an = u16_at(b, 6).ok()? as usize;
+    let ns = u16_at(b, 8).ok()? as usize;
+    let ar = u16_at(b, 10).ok()? as usize;
+    let mut v = b.to_vec();
+    for i in 0..an + ns + ar {
+        let (_, n) = name(b, at).ok()?;
+        let rtype = u16_at(b, at + n).ok()?;
+        let rdlen = u16_at(b, at + n + 8).ok()? as usize;
+        let rd = at + n + 10;
+        b.get(rd..rd + rdlen)?;
+        if rtype != 41 {
+            less(&mut v, at + n + 4, secs);
+            if rtype == 6 && (an..an + ns).contains(&i) && rdlen >= 20 {
+                less(&mut v, rd + rdlen - 4, secs);
+            }
+        }
+        at = rd + rdlen;
+    }
+    Some(v)
+}
+
+/// the u32 ttl at `at`, `secs` less. one with the top bit set reads as 0
+fn less(v: &mut [u8], at: usize, secs: u32) {
+    let t = u32::from_be_bytes([v[at], v[at + 1], v[at + 2], v[at + 3]]);
+    let t = if t > i32::MAX as u32 { 0 } else { t };
+    v[at..at + 4].copy_from_slice(&t.saturating_sub(secs).to_be_bytes());
 }
 
 /// how long an upstream's answer may be served again from a cache: the
@@ -755,7 +796,11 @@ pub(crate) mod tests {
         let mut up = response(0x0101, "GitHub.com", &[[140, 82, 112, 3]]);
         let a = answer_for_guest(&up, 0x0101, &g, 512).unwrap();
         assert_eq!(&a[..2], &[0x42, 0x42]);
-        assert_eq!(&a[2..], &up[2..]);
+        // the question as the guest asked it, the rest as upstream sent it
+        let qend = query(0, "github.com", 1).len();
+        assert_eq!(&a[12..qend], &query(0x4242, "github.com", 1)[12..]);
+        assert_eq!(&a[2..12], &up[2..12]);
+        assert_eq!(&a[qend..], &up[qend..]);
         assert_eq!(parse_response(&a).unwrap().records.len(), 2);
         // another ticket, another name, another type: not ours
         assert!(answer_for_guest(&up, 0x0102, &g, 512).is_none());
@@ -774,6 +819,51 @@ pub(crate) mod tests {
             answer_for_guest(&big, 9, &g, 4096).unwrap().len(),
             big.len()
         );
+    }
+
+    /// each record's ttl, in order, OPT's left out, and right after an
+    /// authority SOA's its minimum
+    pub(crate) fn ttls(b: &[u8]) -> Vec<u32> {
+        let (_, _, _, mut at) = question(b, true).unwrap();
+        let an = u16_at(b, 6).unwrap() as usize;
+        let ns = u16_at(b, 8).unwrap() as usize;
+        let ar = u16_at(b, 10).unwrap() as usize;
+        let u32_at = |at: usize| u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        let mut out = Vec::new();
+        for i in 0..an + ns + ar {
+            let (_, n) = name(b, at).unwrap();
+            let rtype = u16_at(b, at + n).unwrap();
+            let rdlen = u16_at(b, at + n + 8).unwrap() as usize;
+            let rd = at + n + 10;
+            if rtype != 41 {
+                out.push(u32_at(at + n + 4));
+                if rtype == 6 && (an..an + ns).contains(&i) {
+                    out.push(u32_at(rd + rdlen - 4));
+                }
+            }
+            at = rd + rdlen;
+        }
+        out
+    }
+
+    #[test]
+    fn aged_answers() {
+        let mut a = response(1, "a.example", &[[1, 2, 3, 4]]);
+        // an OPT record after: its ttl field is flags (DO set), never aged
+        a[11] = 1;
+        a.extend([0, 0, 41, 0x04, 0xd0, 0, 0, 0x80, 0, 0, 0]);
+        assert_eq!(ttls(&a), [60, 60]);
+        let v = aged(&a, 59).unwrap();
+        assert_eq!(ttls(&v), [1, 1]);
+        assert_eq!(&v[v.len() - 11..], &a[a.len() - 11..]);
+        // never under 0, and a ttl with the top bit set reads as 0
+        assert_eq!(ttls(&aged(&a, 61).unwrap()), [0, 0]);
+        let n = a.len() - 11;
+        a[n - 10..n - 6].copy_from_slice(&0x8000_0001u32.to_be_bytes());
+        assert_eq!(ttls(&aged(&a, 0).unwrap()), [60, 0]);
+        // one it can't walk whole isn't served
+        assert!(aged(&a[..a.len() - 3], 1).is_none());
+        assert!(aged(&query(1, "a.example", 1), 1).is_none());
     }
 
     #[test]
