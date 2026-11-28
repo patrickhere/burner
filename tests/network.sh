@@ -885,6 +885,63 @@ if [ "$IMG" = debian-systemd ]; then
       || bad "service network" "rc=$rc out=$(head -c 100 "$T/sd.out") $(tail -c 200 "$T/sd.err")"
 fi
 
+# ---- 0.4: run --expose
+
+# the forward reaches the VM's port with the printed name and nothing else,
+# shows in burner ls while it's open, and is gone with the run: the port,
+# the ls column and the filter's element. a server on 0.0.0.0:8000 in the VM
+srv='echo exposed-ok > /tmp/index.html; cd /tmp; if command -v python3 >/dev/null; then python3 -m http.server 8000 >/dev/null 2>&1 & else busybox httpd -f -p 8000 -h /tmp & fi; sleep 40'
+sudo burner run --img "$IMG" --net web --ttl 90s --expose 8000 -- "$srv" </dev/null > "$T/ex.out" 2> "$T/ex.err" &
+expid=$!
+for _ in $(seq 60); do grep -q '^burner: forwarding ' "$T/ex.err" && break; sleep 1; done
+eport=$(sed -n 's/^burner: forwarding http:\/\/127\.0\.0\.1:\([0-9]*\) -> vm:8000$/\1/p' "$T/ex.err")
+eurl=$(sed -n 's/^burner:   open \(http:\/\/[0-9a-f]*\.localhost:[0-9]*\/\) .*/\1/p' "$T/ex.err")
+ehost=${eurl#http://}; ehost=${ehost%/}
+got=""
+for _ in $(seq 20); do
+    got=$(curl -s -m 5 -H "Host: $ehost" "http://127.0.0.1:$eport/" 2>/dev/null) && [ "$got" = exposed-ok ] && break
+    sleep 1
+done
+wrong=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$eport/" 2>/dev/null)
+ls_has=$(sudo burner ls | grep -c "127.0.0.1:$eport->8000")
+listen=$(ss -Htln "sport = :$eport" | awk '{print $4}')
+[ -n "$eport" ] && [ "$got" = exposed-ok ] && [ "$wrong" = 403 ] && [ "$ls_has" = 1 ] && [ "$listen" = "127.0.0.1:$eport" ] \
+  && ok "--expose: the printed name gets to the VM's port, 127.0.0.1 gets a 403, burner ls shows it, it listens on loopback only" \
+  || bad "--expose" "port=$eport got=$(printf %s "$got" | head -c 80) wrong=$wrong ls=$ls_has listen=$listen $(head -c 300 "$T/ex.err")"
+wait "$expid"
+gone=$(sudo nft list set inet burner expose | grep -c ' \. 8000')
+! (exec 3<>"/dev/tcp/127.0.0.1/$eport") 2>/dev/null && [ "$gone" = 0 ] && ! sudo burner ls | grep -q "127.0.0.1:$eport" \
+  && ok "--expose: closed with the run, its filter element and ls column gone" \
+  || bad "--expose closed" "elements=$gone"
+# the VM can't use the forward's way in to start anything: a connection
+# from its port 8000 to its gateway is dropped (a timeout, never a reset,
+# which would mean it reached the host). python3 images only
+if [ "$IMG" != alpine ]; then
+    sudo burner run --img "$IMG" --net web --ttl 60s --expose 8000 -- 'python3 -c "
+import socket, subprocess
+gw = subprocess.run([\"ip\", \"-4\", \"route\", \"show\", \"default\"], capture_output=True, text=True).stdout.split()[2]
+for port in (22, 80, 3000):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((\"0.0.0.0\", 8000))
+    s.settimeout(3)
+    try:
+        s.connect((gw, port))
+        print(port, \"open\")
+    except socket.timeout:
+        print(port, \"dropped\")
+    except OSError as e:
+        print(port, \"reset\", e)
+    s.close()
+"' </dev/null > "$T/ex3.out" 2> "$T/ex3.err"
+    [ "$(grep -c ' dropped$' "$T/ex3.out")" = 3 ] \
+      && ok "--expose: the VM's own connections from the exposed port to its gateway are dropped" \
+      || bad "--expose from the VM" "$(tr '\n' ' ' < "$T/ex3.out") $(tail -c 200 "$T/ex3.err")"
+fi
+sudo burner run --img "$IMG" --expose 8000 -- true </dev/null > /dev/null 2> "$T/ex2.err"; rc=$?
+[ "$rc" = 2 ] && grep -q 'needs a network' "$T/ex2.err"
+check $? "--expose: refused without a network" "rc=$rc $(head -c 200 "$T/ex2.err")"
+
 # cleanup: no taps, set elements or state left
 sleep 1
 taps=$(ip -br link | grep -c '^bn')
