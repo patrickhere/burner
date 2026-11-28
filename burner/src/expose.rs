@@ -522,9 +522,21 @@ mod tests {
     #[test]
     fn the_token_is_the_way_in() {
         let (vm_port, vm) = echo_vm();
-        let connect: Connect = Arc::new(move || {
-            Ok(Box::new(TcpStream::connect(("127.0.0.1", vm_port))?) as Box<dyn Duplex>)
-        });
+        // the stand-in VM's port is only dialed while it's up: once it's
+        // closed the connector refuses itself, so the 502 step never
+        // depends on what else on this machine took the freed port
+        let up = Arc::new(AtomicBool::new(true));
+        let dialed = Arc::new(AtomicUsize::new(0));
+        let connect: Connect = {
+            let (up, dialed) = (up.clone(), dialed.clone());
+            Arc::new(move || {
+                dialed.fetch_add(1, Ordering::SeqCst);
+                if !up.load(Ordering::SeqCst) {
+                    return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
+                }
+                Ok(Box::new(TcpStream::connect(("127.0.0.1", vm_port))?) as Box<dyn Duplex>)
+            })
+        };
         let f = start(3000, connect).unwrap();
         assert!(f.local > 1024 && f.local != vm_port);
         assert!(f.lines().starts_with(&format!(
@@ -544,6 +556,7 @@ mod tests {
             assert!(r.starts_with("HTTP/1.1 403"), "{r}");
             assert!(!r.contains(&f.token), "{r}");
         }
+        assert_eq!(dialed.load(Ordering::SeqCst), 0);
         // the printed name: through to the VM and its answer back
         let r = ask(f.local, &f.host());
         assert!(
@@ -551,9 +564,12 @@ mod tests {
             "{r}"
         );
         vm.join().unwrap();
+        assert_eq!(dialed.load(Ordering::SeqCst), 1);
         // nothing listening in the VM: a 502 that says why
+        up.store(false, Ordering::SeqCst);
         let r = ask(f.local, &f.host());
         assert!(r.starts_with("HTTP/1.1 502"), "{r}");
+        assert_eq!(dialed.load(Ordering::SeqCst), 2);
         // only loopback
         let addr = TcpStream::connect(("127.0.0.1", f.local))
             .unwrap()
