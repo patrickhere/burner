@@ -322,6 +322,12 @@ if [ -f "$img/scratch-dirs" ]; then
         [ -d "$r$d" ] || sudo install -d -m 0710 "$r$d"
     done
 fi
+# images/NAME/start: the image's start hook, which guest init runs as root
+# before the job or the login shell (the docker image's dockerd)
+if [ -f "$img/start" ]; then
+    sudo install -d -m 0755 "$r/usr/lib/burner"
+    sudo install -m 0755 "$img/start" "$r/usr/lib/burner/start"
+fi
 # an image that would boot and then fail in guest init fails here instead
 sudo chroot "$r" /bin/sh /sbin/burner-init selftest || { echo "$name can't run burner's guest init" >&2; exit 1; }
 # every package in the image and its version, kept next to it. debian's

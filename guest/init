@@ -104,6 +104,16 @@ stand_in_setup() {
     export PATH APT_CONFIG
 }
 
+# images/NAME/start, the image's own start hook (the docker image's
+# dockerd): as root before the job or the login shell, and for a run in the
+# job's own namespaces, so what it starts is in the report and ends with
+# the job. it gets stderr, so a hook that fails can say so, and no other of
+# the job's fds
+image_start() {
+    [ -x /usr/lib/burner/start ] || return 0
+    /usr/lib/burner/start < /dev/null > /dev/null 3>&- 4>&- 5>&-
+}
+
 # $1 as lowercase hex, = when empty: how guest text goes to burner
 hexof() {
     if [ -z "$1" ]; then printf '='; else printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; fi
@@ -278,6 +288,7 @@ if [ "${1:-}" = jobns ]; then
         # init's stays), and the exit code goes out on the fd init opened
         # for it. the job doesn't get that fd
         umount -l /result 2>/dev/null || echo shared > /result/ctl
+        image_start
         if [ "${3:-}" = burner ]; then
             run_as burner job 4>&- 5>&-
         else
@@ -289,6 +300,7 @@ if [ "${1:-}" = jobns ]; then
         # unit_strays notes what it stops instead
         [ -n "${4:-}" ] && [ "$$" = 1 ] && left_running >&5 2>/dev/null
     else
+        image_start
         /bin/sh /job/run.sh
         echo $? > /result/jobrc
     fi
@@ -298,6 +310,7 @@ fi
 # the job as the burner user (--user) where there are no namespaces for it.
 # jobns does this itself
 if [ "${1:-}" = runas ]; then
+    image_start
     run_as burner job
     exit $?
 fi
@@ -471,6 +484,9 @@ shell_mode() {
     # reach a console that isn't set up yet, and ctrl-c until then stops the VM
     st=/run/burner-shell
     rm -rf "$st"; mkdir -p "$st"
+    # the image's start hook, before the shell: in init's own namespaces
+    # here, the VM ends with the shell anyway
+    image_start
     if ! command -v setsid >/dev/null 2>&1; then
         # nothing here can give the shell a controlling tty
         echo "burner: this image has no setsid, so the shell gets no job control and ctrl-c can't stop what runs in it. ~. after enter still leaves"
@@ -835,10 +851,10 @@ run_job() {
             capture_err < /result/err.fifo &
             err_pid=$!
             # shellcheck disable=SC2016
-            { setsid /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; exec /bin/sh /job/run.sh' sh "$user" < "$stdin" 2>/result/err.fifo; echo $? > /result/rc; strays; } 2>&1 | capture
+            { setsid /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; [ ! -x /usr/lib/burner/start ] || /usr/lib/burner/start < /dev/null > /dev/null; exec /bin/sh /job/run.sh' sh "$user" < "$stdin" 2>/result/err.fifo; echo $? > /result/rc; strays; } 2>&1 | capture
         else
             # shellcheck disable=SC2016
-            { setsid /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; exec /bin/sh /job/run.sh' sh "$user" < "$stdin"; echo $? > /result/rc; strays; } 2>&1 | capture
+            { setsid /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; [ ! -x /usr/lib/burner/start ] || /usr/lib/burner/start < /dev/null > /dev/null; exec /bin/sh /job/run.sh' sh "$user" < "$stdin"; echo $? > /result/rc; strays; } 2>&1 | capture
         fi
         [ -n "${watchdog:-}" ] && kill "$watchdog" 2>/dev/null
         end_job
