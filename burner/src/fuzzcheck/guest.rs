@@ -63,9 +63,10 @@ pub fn guest_report(data: &[u8]) {
     assert!(r.services.len() <= report::SERVICE_ROWS);
 }
 
-/// the inspector's manifest and its end line, split at the first NUL (no
-/// NUL: no files.end). whatever comes in, the child's files object fits
-/// its cap and the parent takes it back as it was, through json too
+/// the inspector's manifest, its end line and its files.unread, split at
+/// NULs (no NUL: no files.end, one: no files.unread). whatever comes in,
+/// the child's files object fits its cap and the parent takes it back as
+/// it was, through json too
 pub fn inspect_manifest(data: &[u8]) {
     use crate::run::record::Files;
     use crate::run::records;
@@ -73,7 +74,12 @@ pub fn inspect_manifest(data: &[u8]) {
         Some(i) => (&data[..i], Some(&data[i + 1..])),
         None => (data, None),
     };
-    let f = records::files(manifest, end);
+    // a second NUL starts files.unread
+    let (end, unread) = match end.and_then(|e| e.iter().position(|&b| b == 0).map(|i| (e, i))) {
+        Some((e, i)) => (Some(&e[..i]), Some(&e[i + 1..])),
+        None => (end, None),
+    };
+    let f = records::files_in(manifest, end, unread);
     let b = serde_json::to_vec(&f).unwrap();
     assert!(b.len() < records::FILES_JSON, "{}", b.len());
     let back: Files = serde_json::from_slice(&b).unwrap();

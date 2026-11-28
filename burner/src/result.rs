@@ -593,6 +593,7 @@ struct Guest {
     user: Option<String>,
     files: Option<Vec<u8>>,
     files_end: Option<Vec<u8>>,
+    files_unread: Option<Vec<u8>>,
 }
 
 impl Guest {
@@ -622,9 +623,10 @@ impl Guest {
             ));
         }
         if self.files.is_some() || self.files_end.is_some() {
-            r.files = Some(records::files(
+            r.files = Some(records::files_in(
                 self.files.as_deref().unwrap_or_default(),
                 self.files_end.as_deref(),
+                self.files_unread.as_deref(),
             ));
         }
         r
@@ -647,7 +649,11 @@ fn read_capped(e: &mut impl Read, size: u64, cap: u64) -> io::Result<(Vec<u8>, b
 fn inspect_name(name: &str, dir: bool) -> bool {
     match name {
         "result" => dir,
-        "result/rc" | "result/proto" | "result/files" | "result/files.end" => !dir,
+        "result/rc"
+        | "result/proto"
+        | "result/files"
+        | "result/files.end"
+        | "result/files.unread" => !dir,
         _ => false,
     }
 }
@@ -785,6 +791,10 @@ fn walk_guest<W: Write>(
             }
             "result/files.end" if layout == Layout::Inspect => {
                 guest.files_end = Some(read_capped(&mut e, size, FILES_END_CAP)?.0)
+            }
+            // the image's scratch dirs, which the list can't see
+            "result/files.unread" if layout == Layout::Inspect => {
+                guest.files_unread = Some(read_capped(&mut e, size, FILES_END_CAP)?.0)
             }
             "result/services" if layout == Layout::Guest => {
                 let cap = crate::run::report::SERVICES_CAP;

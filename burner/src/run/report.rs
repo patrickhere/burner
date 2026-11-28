@@ -498,11 +498,25 @@ fn files_lines(f: &serde_json::Value, out: &mut Vec<String>, limits: &mut Vec<St
             parts.join(", ")
         ));
     }
+    // the image's scratch dirs: never part of a list that looks whole
+    let unread: Vec<&str> = f
+        .get("not_inspected")
+        .and_then(|d| d.as_array())
+        .map(|d| d.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    if !unread.is_empty() {
+        out.push(format!(
+            "    not inspected: {} (this image keeps it on the scratch disk outside the overlay, so what's in it isn't listed)",
+            unread.join(", ")
+        ));
+    }
     if u(f, "not_listed").unwrap_or(0) > 0 {
         limits.push(format!(
             "the file list was cut: {} entries weren't listed",
             u(f, "not_listed").unwrap_or(0)
         ));
+    } else if !unread.is_empty() {
+        limits.push(format!("the file list doesn't cover {}", unread.join(", ")));
     } else if f.get("complete").and_then(|c| c.as_bool()) == Some(false) {
         limits.push(
             "the file list may be missing some (a cap, the time, or the disk's errors)".into(),
@@ -997,6 +1011,24 @@ mod tests {
             rc: Some(0),
             secs: 48.2,
             net: "none",
+        }
+    }
+
+    #[test]
+    fn scratch_dirs_are_said() {
+        let r = serde_json::json!({
+            "files": {"seen": true, "by": "inspector", "why": null, "complete": false, "created": 0, "changed": 0, "deleted": 0,
+              "written_bytes": 0, "listed": 0, "not_listed": 0, "hashed": 0, "not_hashed": 0, "rows_cut": 0,
+              "dirs": [], "entries": [], "not_inspected": ["/var/lib/docker"]},
+            "processes": {"seen": false, "why": "no_listener"}
+        });
+        let t = lines(&head("exited"), &r, None).join("\n");
+        for want in [
+            "  files: 0 created, 0 changed, 0 deleted",
+            "    not inspected: /var/lib/docker (this image keeps it on the scratch disk outside the overlay",
+            "the file list doesn't cover /var/lib/docker",
+        ] {
+            assert!(t.contains(want), "{want}\n{t}");
         }
     }
 

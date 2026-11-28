@@ -266,6 +266,11 @@ pub struct Files {
     pub rows_cut: Option<u64>,
     pub dirs: Option<Vec<DirRollup>>,
     pub entries: Option<Vec<FileEntry>>,
+    /// dirs the image keeps on the scratch disk outside the overlay
+    /// (images/NAME/scratch-dirs, like /var/lib/docker), which the list
+    /// can't see: complete is false when there are any. left out when none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_inspected: Option<Vec<String>>,
 }
 
 /// the entries under one dir, counted
@@ -857,6 +862,7 @@ mod tests {
             rows_cut: None,
             dirs: None,
             entries: None,
+            not_inspected: None,
         };
         let j = serde_json::to_string(&f).unwrap();
         assert_eq!(

@@ -296,6 +296,32 @@ if [ -f "$src/guest/image-setup" ]; then
     sudo env IMG="$name" PID1="$(cat "$img/pid1" 2>/dev/null || :)" BURNER_GUEST="$guest" \
         sh "$src/guest/image-setup" "$r" || { echo "$name: guest/image-setup failed" >&2; exit 1; }
 fi
+# images/NAME/scratch-dirs: dirs guest init binds from the scratch disk
+# itself, outside the overlay, like /var/lib/docker for overlay2. each one
+# is made in the image, so its mountpoint is in the read-only base and not
+# in what --report lists. the report says they weren't looked at
+if [ -f "$img/scratch-dirs" ]; then
+    dirs=()
+    while read -r d _; do
+        d=${d%%#*}
+        [ -n "$d" ] || continue
+        [[ "$d" =~ ^(/[A-Za-z0-9._-]+)+$ && ! "$d" =~ /\.\.?(/|$) ]] \
+            || { echo "bad dir in $img/scratch-dirs: $d (an absolute path of plain names)" >&2; exit 2; }
+        dirs+=("$d")
+    done < "$img/scratch-dirs"
+    [ ${#dirs[@]} -le 8 ] || { echo "$img/scratch-dirs: 8 dirs at most" >&2; exit 2; }
+    sudo install -d -m 0755 "$r/usr/lib/burner"
+    printf '%s\n' "${dirs[@]}" | sudo tee "$r/usr/lib/burner/scratch-dirs" >/dev/null
+    for d in "${dirs[@]}"; do
+        # through no link in the tree: each part a real dir or made as one
+        p=$r
+        for part in ${d//\// }; do
+            p=$p/$part
+            [ ! -L "$p" ] || { echo "$name: $d goes through a link in the image" >&2; exit 1; }
+        done
+        [ -d "$r$d" ] || sudo install -d -m 0710 "$r$d"
+    done
+fi
 # an image that would boot and then fail in guest init fails here instead
 sudo chroot "$r" /bin/sh /sbin/burner-init selftest || { echo "$name can't run burner's guest init" >&2; exit 1; }
 # every package in the image and its version, kept next to it. debian's

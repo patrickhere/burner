@@ -93,6 +93,7 @@ fn not_seen(why: &str) -> (record::Files, record::Processes) {
             rows_cut: None,
             dirs: None,
             entries: None,
+            not_inspected: None,
         },
         Processes {
             seen: false,

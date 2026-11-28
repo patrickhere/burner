@@ -689,6 +689,7 @@ fn files_not_seen(why: &str) -> Files {
         rows_cut: None,
         dirs: None,
         entries: None,
+        not_inspected: None,
     }
 }
 
@@ -716,7 +717,43 @@ fn inspector_why(end: Option<&[u8]>) -> &'static str {
     }
 }
 
+/// result/files.unread: the image's scratch dirs the inspector couldn't
+/// look in, one hex path a line. what doesn't read as one is skipped, and
+/// a file that held any line at all still makes the list not whole
+const UNREAD_DIRS: usize = 8;
+const UNREAD_CHARS: usize = 256;
+
+fn unread_dirs(raw: &[u8]) -> Vec<String> {
+    let (lines, _) = lines(&raw[..raw.len().min(4096)]);
+    let mut v: Vec<String> = Vec::new();
+    for l in lines {
+        let Some(b) = line_str(l).and_then(unhex) else {
+            continue;
+        };
+        let p = text(&b, UNREAD_CHARS);
+        if p.starts_with('/') && !v.contains(&p) && v.len() < UNREAD_DIRS {
+            v.push(p);
+        }
+    }
+    v
+}
+
+#[cfg(test)]
 pub fn files(manifest: &[u8], end: Option<&[u8]>) -> Files {
+    files_in(manifest, end, None)
+}
+
+/// files, with the inspector's files.unread when it sent one
+pub fn files_in(manifest: &[u8], end: Option<&[u8]>, unread: Option<&[u8]>) -> Files {
+    let unread = unread.map(|u| {
+        let v = unread_dirs(u);
+        // a file that says something but nothing readable: a dir all the same
+        if v.is_empty() {
+            vec!["?".to_string()]
+        } else {
+            v
+        }
+    });
     let end_raw = end;
     let end = end.map(files_end);
     let (lines, cut) = lines(&manifest[..manifest.len().min(FILES_INPUT)]);
@@ -788,11 +825,12 @@ pub fn files(manifest: &[u8], end: Option<&[u8]>) -> Files {
         rows_cut: None,
         dirs: Some(dirs),
         entries: Some(rows),
+        not_inspected: unread,
     };
     fit_files(&mut f);
     let rows_cut = (outer - f.entries.as_ref().map_or(0, Vec::len)) as u64;
     f.rows_cut = Some(rows_cut);
-    f.complete = end_ok && not_listed == 0 && rows_cut == 0;
+    f.complete = end_ok && not_listed == 0 && rows_cut == 0 && f.not_inspected.is_none();
     f
 }
 
@@ -852,6 +890,7 @@ fn ok_files(f: &Files) -> bool {
             f.rows_cut,
         ];
         return f.by.is_none()
+            && f.not_inspected.is_none()
             && f.why.as_deref().is_some_and(|w| WHYS.contains(&w))
             && !f.complete
             && counts.iter().all(Option::is_none)
@@ -912,6 +951,13 @@ fn ok_files(f: &Files) -> bool {
         && (!f.complete || (not_listed == 0 && rows_cut == 0))
         && dirs.len() <= DIR_ROWS
         && entries.len() <= ENTRY_ROWS
+        && f.not_inspected.as_ref().is_none_or(|u| {
+            !f.complete
+                && !u.is_empty()
+                && u.len() <= UNREAD_DIRS
+                && u.iter()
+                    .all(|p| is_text(p, UNREAD_CHARS) && (p.starts_with('/') || p == "?"))
+        })
         && dirs
             .iter()
             .all(|d| ok_dir(d) && paths.insert(d.path.as_str()))
@@ -1911,6 +1957,65 @@ mod tests {
         let f = files(b"", None);
         assert!(f.seen && !f.complete && f.listed == Some(0));
         check(&f);
+    }
+
+    #[test]
+    fn scratch_dirs_are_never_a_whole_list() {
+        let lines = e("created", "file", "0644", 10, b"/etc/y");
+        let whole = files(lines.as_bytes(), Some(&end(1)));
+        assert!(whole.complete && whole.not_inspected.is_none());
+        // the docker image's /var/lib/docker: listed as not inspected, and
+        // the list that's otherwise whole isn't
+        let hex = |p: &str| p.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        let unread = format!("{}\n", hex("/var/lib/docker"));
+        let f = files_in(lines.as_bytes(), Some(&end(1)), Some(unread.as_bytes()));
+        assert!(!f.complete);
+        assert_eq!(
+            f.not_inspected.as_deref(),
+            Some(&["/var/lib/docker".to_string()][..])
+        );
+        check(&f);
+        // json leaves it out when there's none, so older records read the same
+        assert!(
+            !serde_json::to_string(&whole)
+                .unwrap()
+                .contains("not_inspected")
+        );
+        assert!(
+            serde_json::to_string(&f)
+                .unwrap()
+                .contains(r#""not_inspected":["/var/lib/docker"]"#)
+        );
+        // a file that can't be read as dirs still makes it not whole, and
+        // what it says is escaped, cut and capped
+        for raw in [&b"zz\n"[..], b"2f61", b"\n\n\x1b[2J\n"] {
+            let f = files_in(lines.as_bytes(), Some(&end(1)), Some(raw));
+            assert!(!f.complete, "{raw:?}");
+            assert_eq!(f.not_inspected.as_deref(), Some(&["?".to_string()][..]));
+            check(&f);
+        }
+        let many: String = (0..20)
+            .map(|i| format!("{}\n", hex(&format!("/d{i}\x1b"))))
+            .collect();
+        let f = files_in(lines.as_bytes(), Some(&end(1)), Some(many.as_bytes()));
+        let u = f.not_inspected.clone().unwrap();
+        assert_eq!(u.len(), UNREAD_DIRS);
+        assert!(u.iter().all(|p| !p.contains('\x1b')), "{u:?}");
+        check(&f);
+        // a forged copy: a whole list with dirs it didn't inspect, or none
+        let mut forged = f.clone();
+        forged.complete = true;
+        assert!(reread_files(forged).is_none());
+        let mut forged = f.clone();
+        forged.not_inspected = Some(Vec::new());
+        assert!(reread_files(forged).is_none());
+        let mut forged = f;
+        forged.not_inspected = Some(vec!["var/lib".into()]);
+        assert!(reread_files(forged).is_none());
+        // and a list that wasn't seen has none
+        let mut forged = files_not_seen("no_helper");
+        forged.not_inspected = Some(vec!["/var/lib/docker".into()]);
+        assert!(reread_files(forged).is_none());
     }
 
     #[test]

@@ -607,6 +607,7 @@ pub(crate) mod tests {
                 ("result/proto", b"2\n"),
                 ("result/files", b""),
                 ("result/files.end", b"end\n"),
+                ("result/files.unread", b"2f7661722f6c69622f646f636b6572\n"),
             ]),
         )
         .unwrap();
