@@ -82,6 +82,17 @@ pub struct Vm {
     /// the uid and gid its firecracker runs as. taken as long as the entry is,
     /// and cleanup only drops the entry once the VM's processes, jail and tap are gone
     pub uid: Option<u32>,
+    /// run --expose while its forward is open, for burner ls
+    pub expose: Option<Expose>,
+}
+
+/// a forward from the host's loopback into the VM
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Expose {
+    /// the port on 127.0.0.1
+    pub local: u16,
+    /// the port in the VM
+    pub vm: u16,
 }
 
 pub struct Ledger {

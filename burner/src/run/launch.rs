@@ -1808,6 +1808,7 @@ fn take_slot(cfg: &Config, p: &Plan, id: &str, diag: &Out) -> Result<(Option<u32
         deadline_boot: None,
         net_slot: None,
         uid: None,
+        expose: None,
     };
     let start = Instant::now();
     let mut waited = false;

@@ -494,6 +494,9 @@ fn ruleset_for(cfg: &Config, uplink: &str, blocked: &[String], load: Load) -> St
     # each tap's gateway address, its host side. also what says a loaded
     # table has this layout, so a reload can go in place
     set tap_gw {{ type ifname . ipv4_addr; }}
+    # run --expose: a VM port the host connects to from that tap's gateway
+    # address, whose replies come back in. never anything the VM starts
+    set expose {{ type ifname . ipv4_addr . inet_service; }}
 
     # the connection log: per tap, a jump into chains that only log and
     # return. a tap with no element here just isn't logged
@@ -551,6 +554,10 @@ table inet {TABLE} {{
         # only, before the log's jump: the gateway process logs what it
         # serves, and what the filter decides keeps its message
         iifname "{t}*" iifname . ip daddr @tap_gw tcp dport {{ 53, {FAKE_PORT} }} ct state established accept
+        # --expose: replies to the connections burner run made itself to the
+        # VM's exposed port, from it, to that tap's gateway. the reply
+        # direction of a connection the host started, nothing new from the VM
+        iifname "{t}*" iifname . ip daddr . tcp sport @expose ct direction reply ct state established accept
         iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 update @{TABLE}_gwdns_fake {{ iifname limit rate 20/second burst 50 packets }} accept
         # --net fake: every tcp connection from a fake tap was redirected
         # here. only a redirected one: past the redirect's rate limit, a
@@ -781,10 +788,17 @@ pub fn routing_ok(cfg: &Config) -> bool {
 /// ingress chain drops every packet from a VM, so connections that were already
 /// open stop as well, not only new ones
 fn fail_closed_script() -> String {
-    ["tap_ip", "tap_gw", "mode_web", "mode_open", "mode_fake"]
-        .iter()
-        .map(|s| format!("flush set inet {TABLE} {s}\n"))
-        .collect()
+    [
+        "tap_ip",
+        "tap_gw",
+        "mode_web",
+        "mode_open",
+        "mode_fake",
+        "expose",
+    ]
+    .iter()
+    .map(|s| format!("flush set inet {TABLE} {s}\n"))
+    .collect()
 }
 
 /// the filter couldn't be refreshed: VMs lose their network until it can. the
@@ -1039,6 +1053,12 @@ fn readd_running(cfg: &Config) -> Result<()> {
             } else {
                 slot_script(&s, i, mode)
             };
+            if let Some(x) = &v.expose {
+                readd += &format!(
+                    "add element inet {TABLE} expose {}\n",
+                    expose_element(&s, x.vm)
+                );
+            }
         }
     }
     if !readd.is_empty() {
@@ -1471,11 +1491,83 @@ fn net_lock_for(cfg: &Config, wait: std::time::Duration) -> Result<sys::Lock> {
     .context("the network lock stayed busy")
 }
 
+/// the element run --expose adds for a slot's port
+fn expose_element(s: &Slot, port: u16) -> String {
+    format!("{{ {} . {} . {port} }}", s.tap, s.host)
+}
+
+/// run --expose: replies from the VM's `port` to its gateway get back in,
+/// for the connections burner run makes to it. the table has to be this
+/// burner's layout: an older one has no expose set
+pub fn expose_add(cfg: &Config, s: &Slot, port: u16) -> Result<()> {
+    let _lock = net_lock_for(cfg, std::time::Duration::from_secs(60))?;
+    if run("nft", &["list", "set", "inet", TABLE, "expose"]).is_err() {
+        bail!("the VM network was set up by a burner without --expose, run burner net up again");
+    }
+    run(
+        "nft",
+        &[
+            "add",
+            "element",
+            "inet",
+            TABLE,
+            "expose",
+            &expose_element(s, port),
+        ],
+    )
+}
+
+/// and that taken away again
+pub fn expose_del(s: &Slot, port: u16) -> Result<()> {
+    run(
+        "nft",
+        &[
+            "delete",
+            "element",
+            "inet",
+            TABLE,
+            "expose",
+            &expose_element(s, port),
+        ],
+    )
+}
+
+/// the ports the expose set holds for this tap and gateway, from nft list
+/// set's text: `"bn3" . 172.29.217.13 . 3000` in its elements
+fn exposed_on(listing: &str, tap: &str, host: Ipv4Addr) -> Vec<u16> {
+    let Some(at) = listing.find("elements = {") else {
+        return Vec::new();
+    };
+    let body = &listing[at + "elements = {".len()..];
+    let body = &body[..body.find('}').unwrap_or(body.len())];
+    body.split(',')
+        .filter_map(|e| {
+            let parts: Vec<&str> = e.split('.').map(str::trim).collect();
+            // ifname, then the address's four parts, then the port
+            let [name, a, b, c, d, port] = parts[..] else {
+                return None;
+            };
+            let ip: Ipv4Addr = format!("{a}.{b}.{c}.{d}").parse().ok()?;
+            (name.trim_matches('"') == tap && ip == host)
+                .then(|| port.parse().ok())
+                .flatten()
+        })
+        .collect()
+}
+
 fn drop_elements(s: &Slot) {
     // one at a time: a piece that's already gone mustn't keep the others
     for cmd in slot_teardown(&s.tap) {
         let args: Vec<&str> = cmd.split(' ').collect();
         let _ = run("nft", &args);
+    }
+    // what --expose let back in on this tap, whatever port it was
+    if let Ok(o) = helper("nft", &["list", "set", "inet", TABLE, "expose"], None)
+        && o.status.success()
+    {
+        for port in exposed_on(&String::from_utf8_lossy(&o.stdout), &s.tap, s.host) {
+            let _ = expose_del(s, port);
+        }
     }
     for (set, ip) in [("tap_ip", s.guest), ("tap_gw", s.host)] {
         let _ = run(
@@ -1999,7 +2091,7 @@ pub(crate) mod tests {
     #[test]
     fn fail_closed_empties_every_pass_set() {
         let s = fail_closed_script();
-        for set in ["tap_ip", "tap_gw", "mode_web", "mode_open"] {
+        for set in ["tap_ip", "tap_gw", "mode_web", "mode_open", "expose"] {
             assert!(
                 s.contains(&format!("flush set inet {TABLE} {set}\n")),
                 "{set}"
@@ -2107,6 +2199,7 @@ pub(crate) mod tests {
         for kept in [
             "tap_ip",
             "tap_gw",
+            "expose",
             "mode_web",
             "mode_open",
             "log_try",
@@ -2227,6 +2320,7 @@ pub(crate) mod tests {
             input,
             [
                 "iifname \"bn*\" iifname . ip daddr @tap_gw tcp dport { 53, 29217 } ct state established accept",
+                "iifname \"bn*\" iifname . ip daddr . tcp sport @expose ct direction reply ct state established accept",
                 "iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_fake { iifname limit rate 20/second burst 50 packets } accept",
                 "iifname @mode_fake iifname . ip daddr @tap_gw tcp dport 29217 ct status dnat accept",
                 "iifname @mode_web iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 update @burner_gwdns_web { iifname limit rate 20/second burst 50 packets } accept",
@@ -2236,14 +2330,17 @@ pub(crate) mod tests {
                 "ip daddr 172.29.217.0/24 drop",
             ]
         );
-        // every accept in it names the VM's own gateway on its own tap
+        // every accept in it names the VM's own gateway on its own tap: the
+        // dns and fake ones by tap_gw, --expose's by its own set, whose
+        // elements are tap . gateway . port, and only for replies
         for l in input.iter().filter(|l| l.ends_with(" accept")) {
-            assert!(
-                l.contains("iifname . ip daddr @tap_gw")
-                    && (l.contains("dport 53") || l.contains("29217")),
-                "{l}"
-            );
+            let gw = l.contains("iifname . ip daddr @tap_gw")
+                && (l.contains("dport 53") || l.contains("29217"));
+            let expose = l.contains("iifname . ip daddr . tcp sport @expose")
+                && l.contains("ct direction reply ct state established");
+            assert!(gw ^ expose, "{l}");
         }
+        assert!(r.contains("set expose { type ifname . ipv4_addr . inet_service; }"));
         // the redirect, every tcp port but dns, to the gateway's fake port
         let nat = fake_nat_script();
         assert!(nat.contains("iifname @fake_taps tcp dport != 53 ct state new update @burner_fake { iifname limit rate 50/second burst 100 packets } redirect to :29217"));
@@ -2264,6 +2361,17 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(after.len(), 6);
+    }
+
+    #[test]
+    fn exposed_ports_from_the_listing() {
+        let host = Ipv4Addr::new(172, 29, 217, 13);
+        let l = "table inet burner {\n\tset expose {\n\t\ttype ifname . ipv4_addr . inet_service\n\t\telements = { \"bn3\" . 172.29.217.13 . 3000, \"bn30\" . 172.29.217.121 . 80,\n\t\t\t     \"bn3\" . 172.29.217.13 . 8080 }\n\t}\n}\n";
+        assert_eq!(exposed_on(l, "bn3", host), [3000, 8080]);
+        assert!(exposed_on(l, "bn30", host).is_empty());
+        assert!(exposed_on("table inet burner { set expose { } }", "bn3", host).is_empty());
+        let s = slot(&Config::default(), 3).unwrap();
+        assert_eq!(expose_element(&s, 3000), "{ bn3 . 172.29.217.13 . 3000 }");
     }
 
     #[test]
