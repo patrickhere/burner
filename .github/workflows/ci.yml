@@ -150,6 +150,22 @@ jobs:
           missing=$(comm -23 "$RUNNER_TEMP/debian" "$RUNNER_TEMP/systemd")
           [ -z "$missing" ] || { echo "debian-systemd/packages lacks: $missing" >&2; exit 1; }
           [ "$(cat images/debian-systemd/pid1)" = systemd ]
+      # docker is debian plus docker: the same snapshot and keys, every
+      # package debian has, guest init as pid 1, /var/lib/docker off the
+      # overlay and a start hook that's a shell script
+      - name: docker follows debian
+        run: |
+          cmp images/debian/base images/docker/base
+          cmp images/debian/keys.asc images/docker/keys.asc
+          cmp images/debian/keys.fingerprints images/docker/keys.fingerprints
+          strip() { sed 's/#.*//' "$1" | tr -s '[:blank:]' '\n' | sed '/^$/d' | sort -u; }
+          strip images/debian/packages > "$RUNNER_TEMP/debian"
+          strip images/docker/packages > "$RUNNER_TEMP/docker"
+          missing=$(comm -23 "$RUNNER_TEMP/debian" "$RUNNER_TEMP/docker")
+          [ -z "$missing" ] || { echo "docker/packages lacks: $missing" >&2; exit 1; }
+          [ ! -e images/docker/pid1 ]
+          grep -qx /var/lib/docker images/docker/scratch-dirs
+          shellcheck images/docker/start
       # the suites run as a user with sudo and redirect on purpose
       - run: shellcheck -S warning -e SC2024 tests/*.sh tests/install/*
 

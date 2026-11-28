@@ -1,7 +1,8 @@
 # a v* tag builds static binaries for x86_64 and arm, packs each with install.sh
 # and what it needs, and publishes them with SHA256SUMS and build provenance as a
-# github release. the release also carries the alpine, debian and debian-systemd
-# images for both arches, what burner setup fetches, guest init on its own, and
+# github release. the release also carries the alpine, debian, debian-systemd
+# and docker images for both arches, what burner setup fetches, guest init on
+# its own, and
 # for burner on apple silicon a mac build for the homebrew formula and the arm
 # guest kernel. each image comes with the list of packages in it. the tools the
 # images and the mac build are made with are the ones tools/pins names
@@ -113,7 +114,7 @@ jobs:
       fail-fast: true
       matrix:
         arch: [x86_64, aarch64]
-        img: [alpine, debian, debian-systemd]
+        img: [alpine, debian, debian-systemd, docker]
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     env:
@@ -281,17 +282,21 @@ jobs:
           [ "${#tarballs[@]}" = 3 ] || { echo "expected 3 tarballs, got: ${tarballs[*]}" >&2; exit 1; }
           [ -f "burner-$TAG-aarch64-macos.tar.gz" ] || { echo "no mac build" >&2; exit 1; }
           # a missing image fails the release instead of shipping without it
-          for f in vmlinux-aarch64 {alpine,debian,debian-systemd}-{x86_64,aarch64}.{ext4.gz,packages}; do
+          for f in vmlinux-aarch64 {alpine,debian,debian-systemd,docker}-{x86_64,aarch64}.{ext4.gz,packages}; do
             [ -f "$f" ] || { echo "no $f" >&2; exit 1; }
           done
           images=(*.ext4.gz)
-          [ "${#images[@]}" = 6 ] || { echo "expected 6 images, got: ${images[*]}" >&2; exit 1; }
+          [ "${#images[@]}" = 8 ] || { echo "expected 8 images, got: ${images[*]}" >&2; exit 1; }
           # systemd and dbus on top of debian, a few M packed. far more is a
           # package list that pulled in something it shouldn't have
           for a in x86_64 aarch64; do
             d=$(stat -c %s "debian-$a.ext4.gz") y=$(stat -c %s "debian-systemd-$a.ext4.gz")
             echo "$a: debian $d, debian-systemd $y bytes"
             [ "$y" -le $((d + (16 << 20))) ] || { echo "debian-systemd-$a is over 16M bigger than debian" >&2; exit 1; }
+            # docker, containerd, runc, compose and iptables: tens of M
+            k=$(stat -c %s "docker-$a.ext4.gz")
+            echo "$a: docker $k bytes"
+            [ "$k" -le $((d + (160 << 20))) ] || { echo "docker-$a is over 160M bigger than debian" >&2; exit 1; }
           done
           # the guest init the images were built with, which burner setup
           # --from fetches for an image's protocol
@@ -344,7 +349,7 @@ jobs:
       - name: the crate carries install.sh and the image defaults
         run: |
           cargo package --locked --list -p burnervm > "$RUNNER_TEMP/files"
-          for f in install.sh alpine-defaults.toml debian-defaults.toml debian-systemd-defaults.toml; do
+          for f in install.sh alpine-defaults.toml debian-defaults.toml debian-systemd-defaults.toml docker-defaults.toml; do
             grep -qx "$f" "$RUNNER_TEMP/files" || { echo "$f isn't in the burnervm crate" >&2; exit 1; }
           done
           grep -q '^    aarch64)' burner/install.sh

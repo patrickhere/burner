@@ -47,7 +47,7 @@ tar -c file.zip | sudo burner run --in tar --result tar -- 'unzip -q file.zip -d
 
 exit codes and the rest of what a wrapper needs are under [from scripts and agents](#from-scripts-and-agents).
 
-the image is plain alpine with git, curl and bash, so the first example installs node itself. there's a debian 13 image too, `--img debian` or `burner shell debian`, for install scripts and `apt install` steps that expect debian. it has python3, curl, sudo and gpg but no git (`apt-get install -y git` with `--net web`). installers that expect glibc: `--img debian`, alpine has musl. for installers that set up services, `--img debian-systemd` is debian with systemd as pid 1, so `systemctl enable --now` and a package's postinst starting its daemon work as on a real box. it's only fetched when you ask for it: `burner setup debian-systemd`. build your own with a package list in `images/NAME/packages` and `tools/build-image NAME`, see [install details](#install-details).
+the image is plain alpine with git, curl and bash, so the first example installs node itself. there's a debian 13 image too, `--img debian` or `burner shell debian`, for install scripts and `apt install` steps that expect debian. it has python3, curl, sudo and gpg but no git (`apt-get install -y git` with `--net web`). installers that expect glibc: `--img debian`, alpine has musl. for installers that set up services, `--img debian-systemd` is debian with systemd as pid 1, so `systemctl enable --now` and a package's postinst starting its daemon work as on a real box. it's only fetched when you ask for it: `burner setup debian-systemd`. `--img docker` is debian with docker and compose running, for trying a compose app, fetched the same way (`burner setup docker`, see [docker in a VM](#docker-in-a-vm)). build your own with a package list in `images/NAME/packages` and `tools/build-image NAME`, see [install details](#install-details).
 
 defaults, and the most a run can ask for (`[limits]` in `/etc/burner/config.toml`). an image's `defaults.toml` can change the defaults:
 
@@ -55,7 +55,7 @@ defaults, and the most a run can ask for (`[limits]` in `/etc/burner/config.toml
 |---|---|---|
 | cpus | 1 | 2 |
 | memory | 512M | 3072M per VM, 3072M for all VMs together |
-| scratch disk | 2G, 4G on debian and debian-systemd | 8G |
+| scratch disk | 2G, 4G on debian and debian-systemd, 12G on docker (up to the most) | 8G |
 | time | 10 min for run, 60 min for shell | 30 min for run, 60 for shell |
 | network | none for run, web for shell | web, `open` only if you set `net = "open"` |
 | VMs at once | | 2, the rest wait |
@@ -229,6 +229,20 @@ it's recorded on the host, not asked of the guest: on linux the nft table logs e
 
 `sudo burner doctor --probe` boots a VM per mode (web, and open when the config allows it) that tries all of that for real: the gateway, the host, each lan and route, the tailnet, metadata, another VM's address, burner's own dns at the VM's gateway (answered), dns to a server that isn't a resolver, a name that resolves to this host, ipv6, and burnervm.dev on 443 (allowed), 22 and 25. the host decides each row from its own log, and on linux also from counters placed after burner's filter that count anything that got past it. exit 0 is all as expected, 1 is something wasn't, 125 the VM couldn't run. `--target IP:PORT` adds your own, `--internet HOST` tries another host. the only packets that leave the machine are the dns lookup and the connections to that host.
 
+## docker in a VM
+
+the docker image is debian with docker, compose and what they need, sized for a compose app: 2 cpus, 2G of memory, a 12G scratch disk and 30 min, all still capped by your `[limits]` (8G of disk on the default config). `burner setup docker` fetches it. dockerd is already up when the command starts, with overlay2 on plain ext4 (`/var/lib/docker` is on the scratch disk outside the overlay) and cgroup2 mounted, and its log is in `/var/log/dockerd.log`:
+
+```
+tar -c docker-compose.yml .env | burner run --img docker --net web --in tar -- 'docker compose up -d && sleep 20 && docker compose ps && docker compose logs'
+```
+
+- containers get the VM's network and nothing more: `--net web` means http and https out, so a compose file that pulls images works and one that needs another port out doesn't. nothing new can reach in
+- pulls are slow at the 2.5 MB/s `net.rate`, and nothing is kept between runs, so every run pulls again
+- `--report` can't list what's under `/var/lib/docker` (image layers, volumes), it says `not inspected: /var/lib/docker`. what the containers do counts as processes in the VM, as the VM reported them
+- on alpine and debian docker isn't installed, but cgroup2 is mounted on every image, so after `apt-get install docker.io docker-cli` dockerd starts by hand: `dockerd --exec-opt native.cgroupdriver=cgroupfs --storage-driver vfs &` (the systemctl stand-in's `/run/systemd/system` makes it look for systemd otherwise, and overlay2 can't stack on the root's overlay there, so vfs, slowly, or `fuse-overlayfs`)
+- no ipv6 in VMs, so no ipv6 for containers. the guest kernel has no nf_tables for ipv6 and no ip_vs, so swarm and its overlay networks don't work
+
 ## networks that aren't a home LAN
 
 a VM gets the internet through the host's default route and nothing else, everywhere. on some networks that has effects worth knowing, and `burner doctor` and `burner explain` say which of these applies to the machine they run on.
@@ -256,6 +270,7 @@ sudo ./install.sh                # firecracker, jailer, guest kernel (pinned + c
 sudo burner setup                # the alpine image from the release, checked against that SHA256SUMS
 sudo burner setup debian         # if you want debian too
 sudo burner setup debian-systemd # debian with systemd as pid 1, for installers that start services
+sudo burner setup docker         # debian with docker and compose, for compose apps
 sudo burner doctor
 ```
 
@@ -270,6 +285,7 @@ brew install burnervm/tap/burner
 burner setup                     # the guest kernel and alpine image homebrew fetched with it
 burner setup debian              # if you want debian too, fetched from the release
 burner setup debian-systemd      # debian with systemd as pid 1, the same way
+burner setup docker              # debian with docker and compose, the same way
 burner doctor
 burner run -- 'uname -m'         # no sudo, VMs run as you
 ```

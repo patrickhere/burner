@@ -1,0 +1,2 @@
+# overlay2 needs a plain fs under it, not the VM's overlay root
+/var/lib/docker

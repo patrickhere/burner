@@ -1,0 +1,17 @@
+#!/bin/sh
+# the docker image's start hook. guest init runs it as root before the job
+# or the login shell: dockerd in the background, overlay2 on the scratch
+# dir guest init bound at /var/lib/docker, its socket for root and the
+# burner user (--user), its log in /var/log/dockerd.log. back once docker
+# answers, or after 20s with a line saying it didn't. cgroupfs, since the
+# systemctl stand-in's /run/systemd/system would have runc ask a systemd
+# that isn't there
+dockerd --group burner --storage-driver overlay2 --exec-opt native.cgroupdriver=cgroupfs \
+    < /dev/null > /var/log/dockerd.log 2>&1 &
+i=0
+while [ "$i" -lt 100 ]; do
+    [ -S /run/docker.sock ] && docker version > /dev/null 2>&1 && exit 0
+    sleep 0.2
+    i=$((i + 1))
+done
+echo "burner: dockerd didn't answer in 20s, its log is /var/log/dockerd.log" >&2

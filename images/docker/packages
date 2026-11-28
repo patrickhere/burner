@@ -1,0 +1,22 @@
+# one debian package per line, on top of debian's Essential set and apt.
+# debian's own list, then docker
+mount               # not Essential, guest init needs mount and umount
+mawk                # awk, Required but not Essential
+busybox             # only for poweroff, halt and reboot
+netbase             # /etc/services, /etc/protocols
+procps              # ps, top, kill, free
+less
+ca-certificates
+curl
+iproute2            # ip, dockerd sets up its bridge with it
+iputils-ping        # ping
+xz-utils
+debian-archive-keyring  # what apt in a VM checks debian's mirrors against
+sudo                # install scripts call it even as root
+gpg                 # install scripts that add an apt key (gpg --dearmor)
+python3
+docker.io           # dockerd, with containerd and runc
+docker-cli          # the docker command, debian ships it apart
+docker-compose      # compose v2, docker compose
+iptables            # dockerd's nat and filter rules, the nft backend
+git                 # compose files that build from a git url

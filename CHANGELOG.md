@@ -22,6 +22,7 @@
 - burner's dns keeps the answers it got, per VM, for their ttl (5 min at most, 256 names), and a name asked again in that time doesn't count against the rate limit. the limit is the same 20 lookups a second, 50 at once. the first lookup it refuses prints `burner: dns rate limited (20/s), lookups are being refused` on stderr when it happens (#3)
 - guest init mounts cgroup2 at `/sys/fs/cgroup` on every image, so dockerd and runc start (#2). it's the VM's own, the host's limits sit outside it
 - `images/NAME/scratch-dirs`: dirs an image keeps on the scratch disk outside the overlay, bound there by guest init, like `/var/lib/docker` so docker's overlay2 works. `--report` says they weren't looked at (`not inspected: /var/lib/docker`, `files.not_inspected` in the json) and never calls that list whole
+- a docker image: debian with docker.io, compose and iptables, dockerd started before the command (from `images/NAME/start`, a start hook guest init runs as root), overlay2 on `/var/lib/docker` from the scratch disk, 2 cpus, 2G, a 12G disk and 30 min by default, capped by the limits. `burner setup docker` fetches it, and get.sh brings it along on an upgrade when it's there (#4)
 things to know:
 
 - 0.3.x images keep working, as guest protocol 1: one merged stream, `--user` refused, and `--report` gets the network part with a line saying the rest wasn't looked at. `burner setup` on a mac, or `sudo burner setup alpine` (and `debian`) on linux, gets this release's. get.sh brings them up on an upgrade
@@ -34,7 +35,7 @@ things to know:
 - `jail.uid_base` needs 4096 free uids above it now (1024 before) and has to stay under 2^31, and doctor fails when an account or a subuid range has one of them. the parser no longer runs as the `burner-parse` user; install.sh keeps it for this release
 - on a mac `--report` doesn't say how long the network ran at `net.rate`: `timing_secs.net_capped` is null there, since macnet doesn't count it yet. that's for 0.4.1
 - on a mac burner's dns asks the primary resolvers only, not a VPN's scoped ones
-- on a mac, run `burner setup` again after `brew upgrade burner`, and `burner setup debian` or `debian-systemd` for the ones you have
+- on a mac, run `burner setup` again after `brew upgrade burner`, and `burner setup debian`, `debian-systemd` or `docker` for the ones you have
 
 ## 0.3.1
 

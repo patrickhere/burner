@@ -774,7 +774,7 @@ fn build_image_here() -> bool {
 }
 
 /// the images burner setup fetches and tools/build-image builds
-const STOCK: [&str; 3] = ["alpine", "debian", "debian-systemd"];
+const STOCK: [&str; 4] = ["alpine", "debian", "debian-systemd", "docker"];
 
 /// what to say for an image that isn't here: how to get one of the stock
 /// images, or where to look for the rest
@@ -791,7 +791,7 @@ fn missing_image(img: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn missing_how(img: &str, installed: bool) -> String {
-    let needs = if img.starts_with("debian") {
+    let needs = if img.starts_with("debian") || img == "docker" {
         " (it needs mmdebstrap)"
     } else {
         ""

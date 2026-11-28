@@ -69,11 +69,14 @@ class Burner < Formula
     resource("alpine-image").stage { pkgshare.install "alpine-aarch64.ext4.gz" }
     # the debian images aren't fetched here, so brew install doesn't download
     # them for everyone. they're pinned all the same: burner setup debian (or
-    # debian-systemd) fetches one from the release and checks it against this
+    # debian-systemd, or docker) fetches one from the release and checks it
+    # against this
     (pkgshare/"pins").write "fe80f8060075006c33b48b757d9e7efd4971b39581aab5a39da385362825d0a7  " \
                             "debian-aarch64.ext4.gz\n" \
                             "0000000000000000000000000000000000000000000000000000000000000000  " \
-                            "debian-systemd-aarch64.ext4.gz\n"
+                            "debian-systemd-aarch64.ext4.gz\n" \
+                            "0000000000000000000000000000000000000000000000000000000000000000  " \
+                            "docker-aarch64.ext4.gz\n"
   end
 
   def caveats
@@ -83,10 +86,11 @@ class Burner < Formula
         burner setup
       burner setup debian fetches the debian image too, and
       burner setup debian-systemd debian with systemd as pid 1, for installers
-      that need real systemd.
+      that need real systemd, and burner setup docker debian with docker and
+      compose, for trying a compose app.
       then burner doctor checks the rest. VMs run as you, no sudo.
       after every brew upgrade burner, run burner setup again (and burner
-      setup debian or debian-systemd for the ones you have): the images go
+      setup debian, debian-systemd or docker for the ones you have): the images go
       with the burner they came with.
       to remove it all: burner setup --remove, then brew uninstall burner.
     EOS
@@ -104,7 +108,8 @@ class Burner < Formula
     assert_path_exists pkgshare/"vmlinux-aarch64"
     assert_path_exists pkgshare/"alpine-aarch64.ext4.gz"
     pins = (pkgshare/"pins").read
-    assert_match(/\A\h{64}  debian-aarch64\.ext4\.gz\n\h{64}  debian-systemd-aarch64\.ext4\.gz\n\z/, pins)
+    assert_match(/\A\h{64}  debian-aarch64\.ext4\.gz\n\h{64}  debian-systemd-aarch64\.ext4\.gz\n\h{64}  docker-aarch64\.ext4\.gz\n\z/,
+                 pins)
     # all zeros is the placeholder until a release fills the pin in: burner
     # takes it as no pin and says so, before it fetches anything
     pins.each_line do |l|

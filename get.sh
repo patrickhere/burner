@@ -163,6 +163,11 @@ mac() {
         run "updating the debian-systemd image" burner setup debian-systemd
         ok "debian-systemd image" "updated"
     fi
+    # the docker image the same way: only by name, then along on upgrades
+    if burner images 2>/dev/null | grep -qx docker; then
+        run "updating the docker image" burner setup docker
+        ok "docker image" "updated"
+    fi
     if command -v limactl >/dev/null 2>&1 && limactl list -q 2>/dev/null | grep -qx burnervm; then
         printf '  %sthe lima VM from burner 0.1.x is still there: limactl delete burnervm%s\n' "$D" "$R"
     fi
@@ -511,6 +516,15 @@ main() {
                 image debian-systemd
             elif grep -q 'rebuild debian-systemd' "$LOG"; then
                 warn "the debian-systemd image needs a rebuild for the new guest init: $SHARE/current/tools/build-image debian-systemd"
+            fi
+        fi
+        # docker too: never fetched new, brought along when it's here
+        if as_root /usr/local/bin/burner images 2>/dev/null | grep -qx docker \
+            && { grep -q 'rebuild docker' "$LOG" || [ -n "$upgraded" ]; }; then
+            if in_release docker; then
+                image docker
+            elif grep -q 'rebuild docker' "$LOG"; then
+                warn "the docker image needs a rebuild for the new guest init: $SHARE/current/tools/build-image docker"
             fi
         fi
 

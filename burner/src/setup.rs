@@ -54,9 +54,9 @@ const MAX_UNPACKED: u64 = 4 << 30;
 const STAGE_PREFIX: &str = ".setup-";
 /// the images burner's own release publishes, for each arch. setup with no
 /// names fetches alpine, every other one only when it's named
-const IMAGES: [&str; 3] = ["alpine", "debian", "debian-systemd"];
+const IMAGES: [&str; 4] = ["alpine", "debian", "debian-systemd", "docker"];
 /// what setup takes as an image name: those, and the ones not built yet
-const NAMES: [&str; 3] = ["alpine", "debian", "debian-systemd"];
+const NAMES: [&str; 4] = ["alpine", "debian", "debian-systemd", "docker"];
 
 /// what setup can't do yet, checked before the config loads
 pub fn not_yet(a: &SetupArgs) -> Option<String> {
@@ -72,6 +72,7 @@ fn unbuilt(images: &[String]) -> Option<String> {
 const ALPINE_DEFAULTS: &str = include_str!("../alpine-defaults.toml");
 const DEBIAN_DEFAULTS: &str = include_str!("../debian-defaults.toml");
 const DEBIAN_SYSTEMD_DEFAULTS: &str = include_str!("../debian-systemd-defaults.toml");
+const DOCKER_DEFAULTS: &str = include_str!("../docker-defaults.toml");
 /// the kernel install.sh pins for aarch64, read from it by build.rs
 #[cfg(target_os = "macos")]
 const KERNEL_SHA256: &str = env!("BURNER_KERNEL_SHA256");
@@ -80,10 +81,10 @@ const MAX_SUMS: u64 = 64 << 10;
 /// where an image the release doesn't have comes from instead
 #[cfg(target_os = "macos")]
 const NOT_IN_RELEASE: &str = "releases before the macOS port have no images, before 0.3.0 no debian, \
-     and before 0.4.0 no debian-systemd";
+     and before 0.4.0 no debian-systemd or docker";
 #[cfg(target_os = "linux")]
 const NOT_IN_RELEASE: &str = "releases before 0.3.1 have no alpine image and no linux setup, \
-     and before 0.4.0 no debian-systemd. tools/build-image builds it here instead";
+     and before 0.4.0 no debian-systemd or docker. tools/build-image builds it here instead";
 
 #[cfg(target_os = "macos")]
 #[derive(Args)]
@@ -159,6 +160,7 @@ fn defaults(img: &str) -> &'static str {
     match img {
         "debian" => DEBIAN_DEFAULTS,
         "debian-systemd" => DEBIAN_SYSTEMD_DEFAULTS,
+        "docker" => DOCKER_DEFAULTS,
         _ => ALPINE_DEFAULTS,
     }
 }
@@ -1028,6 +1030,13 @@ mod tests {
         );
         // debian-systemd is debian with systemd as pid 1: the same defaults
         assert_eq!(defaults("debian-systemd"), defaults("debian"));
+        // docker is sized for a compose app, and the limits still cap it
+        let d: toml::Table = toml::from_str(defaults("docker")).unwrap();
+        assert_eq!(d["vcpus"].as_integer(), Some(2));
+        assert_eq!(d["mem_mib"].as_integer(), Some(2048));
+        assert_eq!(d["disk_gib"].as_integer(), Some(12));
+        assert_eq!(d["ttl_secs"].as_integer(), Some(1800));
+        assert_eq!(asset("docker"), format!("docker-{arch}.ext4.gz"));
         assert_eq!(wanted(&[]), ["alpine"]);
         assert_eq!(
             wanted(&["debian".into(), "alpine".into(), "debian".into()]),
