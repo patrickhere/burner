@@ -20,6 +20,7 @@
 - the images have a small static helper, `burner-guest`, for the exec events, the file walk and `--user`, and the release has `guest-init`. `THIRD-PARTY-NOTICES` is in the release tarballs, with the licence of every crate in the release builds
 
 - burner's dns keeps the answers it got, per VM, for their ttl (5 min at most, 256 names), and a name asked again in that time doesn't count against the rate limit. the limit is the same 20 lookups a second, 50 at once. the first lookup it refuses prints `burner: dns rate limited (20/s), lookups are being refused` on stderr when it happens (#3)
+- guest init mounts cgroup2 at `/sys/fs/cgroup` on every image, so dockerd and runc start (#2). it's the VM's own, the host's limits sit outside it
 things to know:
 
 - 0.3.x images keep working, as guest protocol 1: one merged stream, `--user` refused, and `--report` gets the network part with a line saying the rest wasn't looked at. `burner setup` on a mac, or `sudo burner setup alpine` (and `debian`) on linux, gets this release's. get.sh brings them up on an upgrade

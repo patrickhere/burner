@@ -322,6 +322,9 @@ fi
 mount_stage2() {
     mount -t proc proc /proc 2>/dev/null
     mount -t sysfs sys /sys 2>/dev/null
+    # cgroup2, for what wants it (dockerd, runc, systemd-run --user). it's
+    # the VM's own: the host's limits are outside it either way
+    mount -t cgroup2 -o nsdelegate cgroup2 /sys/fs/cgroup 2>/dev/null
     mount -t devtmpfs dev /dev 2>/dev/null
     exec < /dev/console > /dev/console 2>&1
     mkdir -p /dev/pts /tmp /run; mount -t devpts devpts /dev/pts 2>/dev/null
