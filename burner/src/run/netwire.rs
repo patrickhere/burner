@@ -92,6 +92,21 @@ struct Live {
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 
+/// whether the run prints netlog::RATE_NOTICE as it happens: not with
+/// --log none, which asks for none of burner's lines about the network
+static NOTICES: AtomicBool = AtomicBool::new(true);
+
+pub(super) fn notices(on: bool) {
+    NOTICES.store(on, Ordering::SeqCst);
+}
+
+/// the rate notice, once, when the collector has one to give
+fn notice(c: &mut Collector) {
+    if c.rate_notice() && NOTICES.load(Ordering::SeqCst) {
+        eprintln!("{}", crate::netlog::RATE_NOTICE);
+    }
+}
+
 /// `--net fake` for a run: the run's own CA (stream-x.md 2.7), held here
 /// for the process that answers the guest's tls, and its cert for the job.
 /// a shell gets it on its job disk, which only a protocol 2 init reads, so
@@ -202,9 +217,11 @@ fn pump_as(
                 let lost = c.lost;
                 if gateway {
                     c.take_gateway(s, now);
+                    notice(c);
                     continue;
                 }
                 c.take(s, now);
+                notice(c);
                 // what the producer says itself was lost, kept apart from
                 // the gaps in nflog's numbering, under the collector's lock
                 if s.starts_with(LOST_LINE) {

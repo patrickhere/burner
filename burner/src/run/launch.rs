@@ -426,6 +426,9 @@ fn run(cfg: &Config, a: &RunArgs) -> Result<u8> {
     // nothing else has been written to stderr yet, so this can't land in
     // the middle of another line
     to_client(a, "start", &serde_json::json!({ "id": id }).to_string());
+    // the dns rate notice goes out as it happens, unless the caller asked
+    // for none of burner's lines about the network, or for json
+    super::netwire::notices(a.log != super::plan::LogMode::None && !quiet());
     let mut vm = None;
     let mut res = run_vm(cfg, a, &p, &id, &run_dir, &mut vm);
     if vm.is_some() {

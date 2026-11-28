@@ -505,7 +505,16 @@ pub struct Collector {
     caught: HashMap<(u16, Ipv4Addr, u16), Option<usize>>,
     seq: Option<u32>,
     summary: Summary,
+    /// a dns query was refused for the rate limit, and whether that's been
+    /// said yet: see rate_notice
+    dns_rated: bool,
+    rate_said: bool,
 }
+
+/// what a run prints on stderr the first time a dns lookup is refused for
+/// the rate limit, as it happens: a tool on the other end (docker) often
+/// turns that into an error that doesn't look like dns at all
+pub const RATE_NOTICE: &str = "burner: dns rate limited (20/s), lookups are being refused";
 
 fn secs(d: Duration) -> f64 {
     (d.as_secs_f64() * 1000.0).round() / 1000.0
@@ -540,7 +549,18 @@ impl Collector {
             gateway_end: false,
             seq: None,
             summary: Summary::default(),
+            dns_rated: false,
+            rate_said: false,
         }
+    }
+
+    /// true once, the first time a dns query was refused for the rate limit
+    pub fn rate_notice(&mut self) -> bool {
+        if self.dns_rated && !self.rate_said {
+            self.rate_said = true;
+            return true;
+        }
+        false
     }
 
     /// a raw line from a producer
@@ -960,6 +980,9 @@ impl Collector {
         now: Instant,
     ) {
         self.summary.dns += 1;
+        if verdict == Verdict::Blocked && reason == Some(Reason::Rate) {
+            self.dns_rated = true;
+        }
         let qtype = d.qtype.map(dns::qtype_name);
         let i = self.row(
             Kind::Dns,
@@ -1917,6 +1940,50 @@ mod tests {
             .unwrap();
         assert_eq!(host.reason, Some(Reason::Host));
         assert!(log.complete);
+    }
+
+    #[test]
+    fn the_rate_notice_comes_once() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        let mut c = Collector::new(model(Mode::Web).with_gateway(gw), GUEST, t0);
+        let q = dns::tests::query(1, "registry-1.docker.io", 1);
+        let dns_line = |verdict, reason| Line::Dns {
+            dst: gw,
+            sport: 4000,
+            verdict,
+            reason,
+            dns: DnsInfo::query(&q, 0),
+        };
+        // allowed lookups, and other refusals, say nothing
+        c.line(dns_line(Verdict::Allowed, None), t0);
+        c.line(dns_line(Verdict::Blocked, Some(Reason::Proto)), t0);
+        assert!(!c.rate_notice());
+        // the first rate refusal: once, then never again in the run
+        c.take_gateway(
+            r#"{"k":"dns","dst":"172.29.217.1","sport":4001,"verdict":"blocked","reason":"rate","dns":{"id":2,"name":"a","qtype":1,"rcode":null}}"#,
+            t0,
+        );
+        assert!(c.rate_notice());
+        assert!(!c.rate_notice());
+        for _ in 0..5 {
+            c.line(dns_line(Verdict::Blocked, Some(Reason::Rate)), t0);
+        }
+        assert!(!c.rate_notice());
+        // a resolver's own dns the filter dropped past its meter counts too
+        let mut c = Collector::new(model(Mode::Web), GUEST, t0);
+        c.line(
+            Line::Dns {
+                dst: Ipv4Addr::new(9, 9, 9, 9),
+                sport: 4002,
+                verdict: Verdict::Blocked,
+                reason: Some(Reason::Rate),
+                dns: DnsInfo::query(&q, 0),
+            },
+            t0,
+        );
+        assert!(c.rate_notice());
+        assert!(RATE_NOTICE.starts_with("burner: dns rate limited (20/s)"));
     }
 
     #[test]
