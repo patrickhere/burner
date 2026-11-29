@@ -113,7 +113,7 @@ burner:   limits: this is what it did in this VM, not a sign that it's safe. ...
 ```
 
 - the files come from a second VM, an inspector, that boots the same image after the run with the job's scratch disk attached read-only and lists what the job left there. the host never mounts the disk: the list comes back on the inspector's own result disk and gets the same hostile parse as a run's. it's as good as the guest kernel's ext4 driver against a disk the job wrote, so a job that breaks that gets a list that lies, from a VM with no network and 90 seconds to live. files in `/dev/shm`, and ones deleted before the end, don't show. `/tmp` stays on the scratch disk with `--report`, so files left there do
-- processes come from the VM's own exec listener, so they're the guest's word, as the report says. a fork flood shows up as lost events, never as a short clean list
+- processes come from the VM's own exec listener, so they're the guest's word, as the report says. a fork flood shows up as lost events, never as a short clean list. an exec the listener can't tie to what it read in /proc is shown as `?`, not under another program's name (one narrow race left, see [json.md](docs/json.md))
 - a report costs a second VM boot (about 0.2s under firecracker, about 1s on a mac) and the walk, usually a second or two, 90s at most. without `--report` a run costs what it did before. it never changes the exit code: what it couldn't see is a warning
 - an image from before 0.4 gets the network part and a line saying the rest wasn't looked at (`sudo burner setup alpine` gets one that can)
 

@@ -5,9 +5,10 @@
 //!
 //! - `X T PID PPID UID EXE ARG...` for an exec
 //! - `Q PID CODE` when a listed process exits
-//! - `U PID N` before that Q when the last N X lines of PID since its last
-//!   exit may not be of it: the pid exited before /proc was read, so what
-//!   was read may be the next process's. the host shows those as unread
+//! - `U PID N` when the last N X lines of PID since its last exit may not
+//!   be of the exec they're for: the pid exited or exec'd again before
+//!   /proc was read, or the kernel dropped events. the host shows those as
+//!   unread
 //!
 //! and at the end OUT.end with `END started=N listed=N not_listed=N lost=N
 //! secs=S`. names and args are hex, so no byte the job picks can break a
@@ -203,10 +204,12 @@ pub fn split_cmdline(b: &[u8]) -> Vec<&[u8]> {
     b.split(|c| *c == 0).collect()
 }
 
-/// PPid and the real uid from /proc/PID/status
-pub fn parse_status(b: &[u8]) -> (Option<i32>, Option<u32>) {
+/// PPid, the real uid, and whether TracerPid says it's traced (or doesn't
+/// say), from /proc/PID/status
+pub fn parse_status(b: &[u8]) -> (Option<i32>, Option<u32>, bool) {
     let mut ppid = None;
     let mut uid = None;
+    let mut traced = true;
     for l in b.split(|c| *c == b'\n') {
         let Ok(l) = std::str::from_utf8(l) else {
             continue;
@@ -215,9 +218,11 @@ pub fn parse_status(b: &[u8]) -> (Option<i32>, Option<u32>) {
             ppid = v.split_whitespace().next().and_then(|n| n.parse().ok());
         } else if let Some(v) = l.strip_prefix("Uid:") {
             uid = v.split_whitespace().next().and_then(|n| n.parse().ok());
+        } else if let Some(v) = l.strip_prefix("TracerPid:") {
+            traced = v.trim() != "0";
         }
     }
-    (ppid, uid)
+    (ppid, uid, traced)
 }
 
 /// NSpid from /proc/PID/status: its pid in each pid namespace from the one
@@ -397,6 +402,8 @@ pub struct Exec {
     pub uid: Option<u32>,
     pub exe: Option<Vec<u8>>,
     pub cmdline: Vec<u8>,
+    /// a tracer was attached when status was read, last
+    pub traced: bool,
 }
 
 fn dash<T: ToString>(v: Option<T>) -> String {
@@ -468,8 +475,8 @@ pub trait ProcView {
     /// whether PID's pid namespace, as read now, is the listener's own.
     /// false when it can't be read
     fn in_own_ns(&self, pid: i32) -> bool;
-    /// what's there on PID now, and its NSpid. a process already gone gives
-    /// what's left, down to nothing
+    /// what's there on PID now, and its NSpid, status read last. a process
+    /// already gone gives what's left, down to nothing
     fn look(&self, pid: i32) -> (Exec, Vec<i32>);
     /// /proc/PID/status as read now
     fn status(&self, pid: i32) -> Result<Vec<u8>, std::io::ErrorKind>;
@@ -546,13 +553,23 @@ impl<W: Write> Out<W> {
     }
 }
 
+/// one X line's read
+#[derive(Debug, Clone, Copy)]
+struct Read {
+    /// monotonic ns, taken after the last /proc read
+    at: u64,
+    traced: bool,
+    /// written as unread, or a U line has covered it
+    unread: bool,
+}
+
 /// the listener's state, fed one event at a time in the kernel's order
 pub struct State<W: Write, P: ProcView> {
     pub out: Out<W>,
     pub counts: Counts,
-    /// pids with an X line, so only their exits get a Q line, with when
-    /// /proc was read for each X line since the pid's last exit
-    listed: HashMap<i32, Vec<u64>>,
+    /// pids with an X line, so only their exits get a Q line, with the read
+    /// of each X line since the pid's last exit, oldest first
+    listed: HashMap<i32, Vec<Read>>,
     /// when the kernel last said it dropped events. an exec from before
     /// then may have lost its exit, so /proc can't vouch for it
     overflow_ns: Option<u64>,
@@ -583,7 +600,11 @@ impl<W: Write, P: ProcView> State<W, P> {
 
     pub fn event(&mut self, e: Event) {
         match e {
-            Event::Exec(pid, _) | Event::Exit(pid, ..) if pid == self.me => {}
+            Event::Exec(pid, _) | Event::Exit(pid, ..) if pid == self.me => return,
+            Event::Exec(pid, ts) => self.next_exec(pid, ts),
+            _ => {}
+        }
+        match e {
             Event::Exec(..) if self.job.over() => {}
             Event::Exec(pid, ts) if self.job_ns && self.proc.in_own_ns(pid) => {
                 // before the job's pid 1 nothing is the job's anyway. after
@@ -635,7 +656,11 @@ impl<W: Write, P: ProcView> State<W, P> {
                 if self.out.line(&line) {
                     self.counts.listed += 1;
                     if self.listed.len() < LISTED_MAX || self.listed.contains_key(&pid) {
-                        self.listed.entry(pid).or_default().push(read);
+                        self.listed.entry(pid).or_default().push(Read {
+                            at: read,
+                            traced: e.traced,
+                            unread: read == u64::MAX,
+                        });
                     }
                 } else {
                     self.counts.not_listed += 1;
@@ -644,15 +669,12 @@ impl<W: Write, P: ProcView> State<W, P> {
             Event::Exit(pid, status, ts) => {
                 self.counts.lost += self.left_out.exit(pid, ts);
                 self.job_exit(pid, pid);
-                if let Some(reads) = self.listed.remove(&pid) {
-                    // the first exit of a pid after its exec is that
-                    // process's own, and comes before its pid is free. so a
-                    // read at or after it may have been of the next one.
-                    // reads only go up, so those are the last ones
-                    let n = reads.iter().rev().take_while(|&&r| ts <= r).count();
-                    if n > 0 && !self.out.u_line(&u_line(pid, n)) {
-                        self.counts.lost += 1;
-                    }
+                // the first exit of a pid after its exec is that process's
+                // own, and comes before its pid is free. so a read at or
+                // after it may have been of the next one
+                let n = self.read_since(pid, ts);
+                self.unread_last(pid, n);
+                if self.listed.remove(&pid).is_some() {
                     self.out.line(&q_line(pid, status));
                 }
             }
@@ -664,10 +686,67 @@ impl<W: Write, P: ProcView> State<W, P> {
     /// the kernel said it dropped events: counted, and execs from before
     /// now can't be vouched for by /proc. by the time an exit is dropped the
     /// kernel has the error waiting, and a read gets it before any event
-    /// still queued, so an exec whose exit went is one from before this
+    /// still queued, so an exec whose exit went is one from before this.
+    /// a line already out may be one too: its read can have come after a
+    /// dropped exit or exec of its pid, the one just read as much as any.
+    /// which can't be told, so every line whose pid has no exit yet is
+    /// unread
     pub fn overflow(&mut self) {
         self.counts.lost += 1;
         self.overflow_ns = Some(self.proc.now_ns());
+        let mut open: Vec<(i32, usize)> = self.listed.iter().map(|(&p, r)| (p, r.len())).collect();
+        open.sort_unstable();
+        for (pid, n) in open {
+            self.unread_last(pid, n);
+        }
+    }
+
+    /// an exec of PID at TS. the kernel shows a new program in /proc before
+    /// it stamps the exec, so a read of the one before it that ended at or
+    /// after TS may have been of this one. and one traced when it was read
+    /// may have been read while this one sat in the tracer's exec stop,
+    /// which can last any time before the stamp
+    fn next_exec(&mut self, pid: i32, ts: u64) {
+        let mut n = self.read_since(pid, ts);
+        let last = self.listed.get(&pid).and_then(|r| r.last());
+        if last.is_some_and(|r| r.traced && !r.unread) {
+            n = n.max(1);
+        }
+        self.unread_last(pid, n);
+    }
+
+    /// how many of PID's last lines were read at or after TS. reads only go
+    /// up, so those are the last ones. ones already unread don't stop it
+    fn read_since(&self, pid: i32, ts: u64) -> usize {
+        self.listed.get(&pid).map_or(0, |reads| {
+            reads
+                .iter()
+                .rev()
+                .take_while(|r| r.unread || ts <= r.at)
+                .count()
+        })
+    }
+
+    /// a U line for PID's last N lines, unless they're all unread already.
+    /// so each U line takes at least one X line's word back, and there are
+    /// never more U lines than X lines
+    fn unread_last(&mut self, pid: i32, n: usize) {
+        let Some(reads) = self.listed.get_mut(&pid) else {
+            return;
+        };
+        let mut at = reads.len() - n.min(reads.len());
+        while reads.get(at).is_some_and(|r| r.unread) {
+            at += 1;
+        }
+        if at == reads.len() {
+            return;
+        }
+        for r in &mut reads[at..] {
+            r.unread = true;
+        }
+        if !self.out.u_line(&u_line(pid, reads.len() - at)) {
+            self.counts.lost += 1;
+        }
     }
 
     fn overflowed(&self, ts: u64) -> bool {
@@ -901,12 +980,13 @@ pub(crate) mod linux {
             let cmdline =
                 read_capped(&format!("/proc/{pid}/cmdline"), CMDLINE_MAX).unwrap_or_default();
             let status = read_capped(&format!("/proc/{pid}/status"), 16 << 10).unwrap_or_default();
-            let (ppid, uid) = parse_status(&status);
+            let (ppid, uid, traced) = parse_status(&status);
             let e = Exec {
                 ppid,
                 uid,
                 exe,
                 cmdline,
+                traced,
             };
             (e, parse_nspid(&status))
         }
@@ -1164,9 +1244,13 @@ mod tests {
     fn status() {
         let s = b"Name:\tsh\nUmask:\t0022\nState:\tS\nTgid:\t7\nPid:\t7\nPPid:\t1\n\
             Uid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\n";
-        assert_eq!(parse_status(s), (Some(1), Some(1000)));
-        assert_eq!(parse_status(b"Name:\tx\xff\n"), (None, None));
-        assert_eq!(parse_status(b"PPid:\tzz\nUid:\n"), (None, None));
+        assert_eq!(parse_status(s), (Some(1), Some(1000), true));
+        let t = |s: &str| parse_status(format!("PPid:\t1\nTracerPid:\t{s}\n").as_bytes()).2;
+        assert!(!t("0"));
+        assert!(t("412"));
+        assert!(t("x"));
+        assert_eq!(parse_status(b"Name:\tx\xff\n"), (None, None, true));
+        assert_eq!(parse_status(b"PPid:\tzz\nUid:\n"), (None, None, true));
     }
 
     #[test]
@@ -1331,6 +1415,7 @@ mod tests {
             uid: Some(0),
             exe: Some(b"/bin/busybox".to_vec()),
             cmdline: b"ls\0\0a b\0".to_vec(),
+            traced: false,
         };
         assert_eq!(
             x_line(Duration::from_millis(1_005), 7, &e),
@@ -1364,6 +1449,7 @@ mod tests {
             uid: Some(u32::MAX),
             exe: Some(vec![b'a'; EXE_MAX]),
             cmdline: vec![0; CMDLINE_MAX as usize],
+            traced: false,
         };
         assert!(x_line(Duration::from_secs(99_999), i32::MAX, &e).len() < 20 << 10);
         let e = Exec {
@@ -1380,6 +1466,8 @@ mod tests {
         procs: std::collections::HashMap<i32, (bool, Vec<i32>)>,
         /// what /proc/PID/exe says now
         exes: std::collections::HashMap<i32, Vec<u8>>,
+        /// pids whose status has a TracerPid now
+        traced: std::collections::HashSet<i32>,
         /// when the listener reads, monotonic ns
         now: u64,
     }
@@ -1396,6 +1484,7 @@ mod tests {
                 .unwrap_or_default();
             let e = Exec {
                 exe: self.exes.get(&pid).cloned(),
+                traced: self.traced.contains(&pid),
                 ..Exec::default()
             };
             (e, nspid)
@@ -1584,8 +1673,9 @@ mod tests {
         st.event(Event::Exit(380, 0, 100));
         assert!(out(&mut st).contains("\nU 380 1\nQ 380 0\n"));
 
-        // one process that execs twice and exits between the two reads: only
-        // the second read may be another's, and it's the last line
+        // one process that execs twice and exits between the two reads: the
+        // first read came after the second exec, the second after the exit,
+        // so each is unread once, when what shows it comes
         let mut st = listener();
         st.proc.procs.insert(380, (false, vec![380, 5]));
         st.proc.now = 100;
@@ -1598,8 +1688,11 @@ mod tests {
         st.event(Event::Exec(380, 350));
         st.event(Event::Exit(380, 0, 500));
         let o = out(&mut st);
-        assert!(o.contains("\nU 380 1\nQ 380 0\n"), "{o}");
-        assert_eq!(o.matches("U ").count(), 1, "{o}");
+        assert!(
+            o.contains("X 0.000 380 - - -\nU 380 1\nX 0.000 380 - - -\nU 380 1\nQ 380 0\n"),
+            "{o}"
+        );
+        assert_eq!(o.matches("U ").count(), 2, "{o}");
 
         // without --job-ns the same
         let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, false);
@@ -1623,18 +1716,18 @@ mod tests {
         // one from after it is read as ever
         st.event(Event::Exec(381, 550));
         let o = out(&mut st);
+        // the job's pid 1, still open at the drop, is unread too
         assert_eq!(
             o,
             format!(
-                "X 0.000 373 - - -\nX 0.000 380 - - -\nX 0.000 381 - - {}\n",
+                "X 0.000 373 - - -\nU 373 1\nX 0.000 380 - - -\nX 0.000 381 - - {}\n",
                 hex(b"/bin/sh")
             )
         );
         assert_eq!(st.counts.lost, 1);
-        // its exit lines up a U with the one unread line, which the host
-        // doesn't count twice
+        // it was written unread, so its exit has nothing to add
         st.event(Event::Exit(380, 0, 700));
-        assert!(out(&mut st).ends_with("U 380 1\nQ 380 0\n"));
+        assert!(out(&mut st).ends_with("X 0.000 381 - - 2f62696e2f7368\nQ 380 0\n"));
 
         // one left out as init's from before it can't be held either
         let mut st = listener();
@@ -1658,5 +1751,118 @@ mod tests {
             assert!(o.u_line(&u_line(i32::MAX, LISTED_MAX)));
         }
         assert!(o.bytes <= FILE_MAX);
+    }
+
+    #[test]
+    fn a_read_after_the_same_pids_next_exec_is_unread() {
+        // 380 execs a, then b, both before the listener reads a's exec at
+        // 100: the read is b's, with no exit to show it. b's exec is
+        // stamped before the read, so a's line is unread before b's
+        let b = hex(b"/bin/b");
+        let mut st = listener();
+        st.proc.procs.insert(380, (false, vec![380, 5]));
+        st.proc.exes.insert(380, b"/bin/b".to_vec());
+        st.proc.now = 100;
+        st.event(Event::Exec(380, 20));
+        st.event(Event::Exec(380, 50));
+        st.event(Event::Exit(380, 0, 200));
+        assert_eq!(
+            out(&mut st),
+            format!(
+                "X 0.000 373 - - -\nX 0.000 380 - - {b}\nU 380 1\nX 0.000 380 - - {b}\nQ 380 0\n"
+            )
+        );
+
+        // the next exec stamped after the read: the read was of the first
+        // one's program (sh -c exec'ing its command)
+        let mut st = listener();
+        st.proc.procs.insert(380, (false, vec![380, 5]));
+        st.proc.now = 100;
+        st.event(Event::Exec(380, 20));
+        st.proc.now = 300;
+        st.event(Event::Exec(380, 150));
+        st.event(Event::Exit(380, 0, 400));
+        assert!(!out(&mut st).contains("U "));
+
+        // a, b and c before the first read: both earlier lines, once each,
+        // and c's own exit after its read leaves it named
+        let mut st = listener();
+        st.proc.procs.insert(380, (false, vec![380, 5]));
+        st.proc.now = 100;
+        st.event(Event::Exec(380, 20));
+        st.event(Event::Exec(380, 30));
+        st.event(Event::Exec(380, 40));
+        st.event(Event::Exit(380, 0, 200));
+        let o = out(&mut st);
+        assert!(o.ends_with("X 0.000 380 - - -\nU 380 1\nX 0.000 380 - - -\nU 380 1\nX 0.000 380 - - -\nQ 380 0\n"), "{o}");
+
+        // a read that straddles the next exec: that exec is stamped before
+        // the read's end, which is when the read is taken to be
+        let mut st = listener();
+        st.proc.procs.insert(380, (false, vec![380, 5]));
+        st.proc.now = 100;
+        st.event(Event::Exec(380, 20));
+        st.event(Event::Exec(380, 100));
+        assert!(out(&mut st).ends_with("U 380 1\nX 0.000 380 - - -\n"));
+
+        // traced at the read: the next exec may have sat in its tracer's
+        // exec stop, shown in /proc and not yet stamped, so the stamp after
+        // the read doesn't clear it. an exit after the read does, as ever
+        let mut st = listener();
+        st.proc.procs.insert(380, (false, vec![380, 5]));
+        st.proc.traced.insert(380);
+        st.proc.now = 100;
+        st.event(Event::Exec(380, 20));
+        st.proc.now = 300;
+        st.event(Event::Exec(380, 150));
+        st.event(Event::Exit(380, 0, 400));
+        let o = out(&mut st);
+        assert!(
+            o.ends_with("X 0.000 380 - - -\nU 380 1\nX 0.000 380 - - -\nQ 380 0\n"),
+            "{o}"
+        );
+
+        // a next exec of a pid whose line went past the cap writes nothing
+        let mut st = listener();
+        st.counts.listed = LISTED_MAX as u64;
+        st.proc.now = 100;
+        st.event(Event::Exec(380, 20));
+        st.event(Event::Exec(380, 50));
+        assert!(!out(&mut st).contains("U "));
+    }
+
+    #[test]
+    fn a_drop_makes_every_open_line_unread() {
+        // 380's exec is received and read at 100, by when its exit at 90 had
+        // been dropped and the pid gone to /bin/sh. the drop is reported
+        // after the read: that line, and every other one still open, is
+        // unread then. one whose exit came already isn't touched
+        let mut st = listener();
+        st.proc.exes.insert(370, b"/bin/x".to_vec());
+        st.proc.now = 5;
+        st.event(Event::Exec(370, 1));
+        st.event(Event::Exec(371, 2));
+        st.event(Event::Exit(371, 0, 10));
+        st.proc.exes.insert(380, b"/bin/sh".to_vec());
+        st.proc.now = 100;
+        st.event(Event::Exec(380, 20));
+        st.proc.now = 110;
+        st.overflow();
+        let o = out(&mut st);
+        assert!(
+            o.ends_with(&format!(
+                "X 0.000 380 - - {}\nU 370 1\nU 373 1\nU 380 1\n",
+                hex(b"/bin/sh")
+            )),
+            "{o}"
+        );
+        assert_eq!(o.matches("U 371").count(), 0, "{o}");
+        // the next process on 380 exits: nothing more to say about it
+        st.event(Event::Exit(380, 0, 300));
+        assert!(out(&mut st).ends_with("U 380 1\nQ 380 0\n"));
+        // a second drop with nothing new open writes nothing
+        st.overflow();
+        assert_eq!(out(&mut st).matches("U ").count(), 3);
+        assert_eq!(st.counts.lost, 2);
     }
 }

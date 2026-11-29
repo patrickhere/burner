@@ -2326,6 +2326,29 @@ mod tests {
         assert_eq!(ex[1].count, 3);
         assert_eq!((p.lost, p.not_listed), (Some(3), Some(0)));
 
+        // a U between two X lines of one pid, as the guest writes when the
+        // pid's next exec shows the first read may have been of it: only
+        // the first is unread
+        let raw = [
+            x("0.1", 40, "0", "/bin/b", &["b"]),
+            "U 40 1\n".into(),
+            x("0.2", 40, "0", "/bin/b", &["b"]),
+            "Q 40 0\n".into(),
+        ]
+        .concat();
+        let p = processes(
+            raw.as_bytes(),
+            Some(&pend(2, 2, 0, 0)),
+            None,
+            &no_services(),
+            0,
+        );
+        pcheck(&p);
+        let ex = p.execs.as_ref().unwrap();
+        let rows: Vec<(&str, u64)> = ex.iter().map(|e| (e.exe.as_str(), e.count)).collect();
+        assert_eq!(rows, [("?", 1), ("/bin/b", 1)]);
+        assert_eq!((p.lost, p.complete), (Some(1), false));
+
         let raw = x("0.5", 7, "0", "/bin/x", &[]).repeat(X_LINES + 1) + "U 7 1\n";
         let n = (X_LINES + 1) as u64;
         let p = processes(
