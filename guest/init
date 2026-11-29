@@ -310,6 +310,21 @@ fi
 # the watchdog's TERM at the time limit say, and those words aren't the
 # job's. the job gets fd 3 as its stderr in a subshell that execs it
 if [ "${1:-}" = jobns ]; then
+    # unshare's --mount-proc stacks this namespace's proc on top of init's,
+    # and a root job that unmounts it sees init's processes, their argv and
+    # through /proc/PID/root init's files, /result too. every proc on
+    # /proc goes, init's with it (this namespace's copy only, they're
+    # private here), then one of this namespace's own. one that won't is
+    # no job: init's would still be under it
+    mount --make-rprivate /proc 2>/dev/null
+    n=0
+    while umount -l /proc 2>/dev/null && [ "$n" -lt 8 ]; do n=$((n + 1)); done
+    if ! mount -t proc proc /proc 2>/dev/null \
+        || [ "$(readlink /proc/1/ns/pid)" != "$(readlink /proc/self/ns/pid)" ]; then
+        echo "burner-init: the job's /proc couldn't be set up" >&3
+        [ "${2:-}" != 2 ] || echo job > /result/fail
+        exit 125
+    fi
     if [ "${2:-}" = 2 ]; then
         image_start 2>&3
         # protocol 2: the control state is init's alone. this namespace's
