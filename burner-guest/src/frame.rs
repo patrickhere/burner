@@ -10,6 +10,16 @@
 //! too: only the newline ends a frame), and an open line as an FD2N: frame,
 //! which says no newline follows, so a prompt or a progress bar shows as
 //! it's written. the host puts the pieces back together
+//!
+//! with `--rest DIR SIZE KEEP TOTAL` it goes on after the N bytes: the
+//! rest of stdin into DIR/0, DIR/1, ... of SIZE bytes each, only the
+//! newest KEEP kept, then "BYTES CHUNKS" in TOTAL, all it read and how many
+//! chunks there were. guest init's capture runs it so nothing of its own
+//! is exec'd while the job runs: in unit mode the job shares init's pid
+//! namespace, and any exec there is counted as the job's. a chunk that
+//! can't be written ends the chunks and the rest is read and dropped, so
+//! the job never gets SIGPIPE. exit 1 when the head failed, 3 when only
+//! the rest did
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -100,24 +110,116 @@ impl Head {
     }
 }
 
+/// `--rest`'s chunks
+pub struct Rest {
+    pub dir: std::path::PathBuf,
+    pub size: u64,
+    pub keep: u64,
+    pub total: std::path::PathBuf,
+}
+
+/// the rest of `input` in chunks of `r.size` after the head's `read`
+/// bytes, as [`Rest`] says, and the total in `r.total`. false when a chunk
+/// or the total couldn't be written; the input is still read to its end
+pub fn rest(input: &mut impl Read, r: &Rest, read: u64) -> bool {
+    let mut buf = vec![0u8; 64 << 10];
+    let (mut total, mut n, mut ok) = (read, 0u64, true);
+    'chunks: loop {
+        let mut file: Option<File> = None;
+        let mut got = 0u64;
+        while got < r.size {
+            let want = buf
+                .len()
+                .min(usize::try_from(r.size - got).unwrap_or(usize::MAX));
+            let k = match input.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(k) => k,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    ok = false;
+                    break 'chunks;
+                }
+            };
+            if file.is_none() {
+                file = File::create(r.dir.join(n.to_string())).ok();
+            }
+            if !file
+                .as_mut()
+                .is_some_and(|f| f.write_all(&buf[..k]).is_ok())
+            {
+                ok = false;
+                drain(input, &mut buf);
+                break 'chunks;
+            }
+            got += k as u64;
+        }
+        if got == 0 {
+            break;
+        }
+        if n >= r.keep {
+            let _ = std::fs::remove_file(r.dir.join((n - r.keep).to_string()));
+        }
+        total += got;
+        n += 1;
+        if got < r.size {
+            break;
+        }
+    }
+    std::fs::write(&r.total, format!("{total} {n}\n")).is_ok() && ok
+}
+
+fn drain(input: &mut impl Read, buf: &mut [u8]) {
+    loop {
+        match input.read(buf) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
 pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
     let usage = || {
-        eprintln!("usage: burner-guest head N FILE [--frames TOKEN]");
+        eprintln!("usage: burner-guest head N FILE [--frames TOKEN] [--rest DIR SIZE KEEP TOTAL]");
         ExitCode::from(2)
     };
-    let (n, file, frames) = match args {
-        [n, f] => (n, f, None),
-        [n, f, o, t] if o == "--frames" => (n, f, t.to_str().filter(|t| token_ok(t))),
-        _ => return usage(),
-    };
-    let Some(mut left) = n.to_str().and_then(|n| n.parse::<u64>().ok()) else {
+    let [n, file, more @ ..] = args else {
         return usage();
     };
-    if args.len() == 4 && frames.is_none() {
-        return usage();
+    let num = |a: &std::ffi::OsString| a.to_str().and_then(|n| n.parse::<u64>().ok());
+    let (mut frames, mut rest_to) = (None, None);
+    let mut more = more;
+    loop {
+        match more {
+            [] => break,
+            [o, t, tail @ ..] if o == "--frames" && frames.is_none() => {
+                let Some(t) = t.to_str().filter(|t| token_ok(t)) else {
+                    return usage();
+                };
+                frames = Some(t.to_string());
+                more = tail;
+            }
+            [o, d, size, keep, total, tail @ ..] if o == "--rest" && rest_to.is_none() => {
+                let (Some(size), Some(keep)) = (num(size).filter(|&s| s > 0), num(keep)) else {
+                    return usage();
+                };
+                rest_to = Some(Rest {
+                    dir: d.into(),
+                    size,
+                    keep,
+                    total: total.into(),
+                });
+                more = tail;
+            }
+            _ => return usage(),
+        }
     }
+    let Some(mut left) = num(n) else {
+        return usage();
+    };
     let mut h = Head {
-        frames: frames.map(str::to_string),
+        frames,
         file: File::create(file).ok(),
         live: true,
     };
@@ -132,6 +234,7 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
     let mut input =
         std::mem::ManuallyDrop::new(unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(0) });
     let (mut buf, mut chunk) = (Vec::new(), vec![0u8; CHUNK]);
+    let mut read = 0u64;
     while left > 0 {
         if !buf.is_empty() && !readable(QUIET_MS) {
             for p in pieces(&mut buf, true) {
@@ -150,6 +253,7 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
             }
         };
         left -= got as u64;
+        read += got as u64;
         buf.extend_from_slice(&chunk[..got]);
         for p in pieces(&mut buf, false) {
             h.put(&mut *out, &p);
@@ -158,10 +262,11 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
     for p in pieces(&mut buf, true) {
         h.put(&mut *out, &p);
     }
-    if h.ok() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
+    let rest_ok = rest_to.is_none_or(|r| rest(&mut *input, &r, read));
+    match (h.ok(), rest_ok) {
+        (true, true) => ExitCode::SUCCESS,
+        (false, _) => ExitCode::from(1),
+        (true, false) => ExitCode::from(3),
     }
 }
 
@@ -261,6 +366,23 @@ mod tests {
         drop(h);
         assert_eq!(con, b"out\n");
         assert_eq!(std::fs::read(&path).unwrap(), b"out\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_chunk_that_cant_be_written_still_drains() {
+        let dir = std::env::temp_dir().join(format!("burner-rest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = Rest {
+            dir: dir.join("none"),
+            size: 100,
+            keep: 2,
+            total: dir.join("total"),
+        };
+        let mut input = io::Cursor::new(vec![b'x'; 1000]);
+        assert!(!rest(&mut input, &r, 10));
+        assert_eq!(input.position(), 1000, "the rest is read to its end");
+        assert_eq!(std::fs::read_to_string(&r.total).unwrap(), "10 0\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

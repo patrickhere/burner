@@ -67,3 +67,80 @@ fn nothing_past_the_count_is_lost_to_the_next_reader() {
     let (head, rest) = capture(std::slice::from_ref(&all));
     assert_eq!((head, rest.len()), (all, 0));
 }
+
+/// what a run with --rest left: whether it exited 0, the head, the chunks
+/// left by name, and the total line
+type Rested = (bool, Vec<u8>, Vec<(String, Vec<u8>)>, String);
+
+/// head with --rest, as capture runs it: the head, then the rest of the
+/// pipe in chunks of 1000 with the newest 3 kept, and the total
+fn with_rest(all: &[u8]) -> Rested {
+    let dir = std::env::temp_dir().join(format!("burner-head-rest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let chunks = dir.join("chunks");
+    std::fs::create_dir_all(&chunks).unwrap();
+    let (head, total) = (dir.join("head"), dir.join("total"));
+    let mut sh = Command::new(env!("CARGO_BIN_EXE_burner-guest"))
+        .arg("head")
+        .arg("65536")
+        .arg(&head)
+        .arg("--rest")
+        .arg(&chunks)
+        .args(["1000", "3"])
+        .arg(&total)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut w = sh.stdin.take().unwrap();
+    // in pieces that don't line up with the head or a chunk
+    for p in all.chunks(7777) {
+        w.write_all(p).unwrap();
+    }
+    drop(w);
+    let ok = sh.wait().unwrap().success();
+    let mut kept: Vec<(String, Vec<u8>)> = std::fs::read_dir(&chunks)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    kept.sort_by_key(|(n, _)| n.parse::<u32>().unwrap());
+    let got = (
+        ok,
+        std::fs::read(&head).unwrap(),
+        kept,
+        std::fs::read_to_string(&total).unwrap_or_default(),
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    got
+}
+
+#[test]
+fn the_rest_goes_in_chunks_with_the_newest_kept() {
+    let all = bytes(N + 5500, 1);
+    let (ok, head, kept, total) = with_rest(&all);
+    assert!(ok);
+    assert!(head == all[..N]);
+    let names: Vec<&str> = kept.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["3", "4", "5"]);
+    assert!(kept[0].1 == all[N + 3000..N + 4000]);
+    assert!(kept[2].1 == all[N + 5000..]);
+    assert_eq!(total, format!("{} 6\n", N + 5500));
+    // a whole number of chunks: no empty one after
+    let all = bytes(N + 2000, 2);
+    let (ok, _, kept, total) = with_rest(&all);
+    assert!(ok && kept.len() == 2 && kept[1].1 == all[N + 1000..]);
+    assert_eq!(total, format!("{} 2\n", N + 2000));
+    // nothing past the head, and under it
+    let (ok, _, kept, total) = with_rest(&bytes(N, 3));
+    assert!(ok && kept.is_empty());
+    assert_eq!(total, format!("{N} 0\n"));
+    let (ok, head, kept, total) = with_rest(&bytes(100, 4));
+    assert!(ok && kept.is_empty() && head.len() == 100);
+    assert_eq!(total, "100 0\n");
+}

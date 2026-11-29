@@ -4,8 +4,9 @@
 //!
 //! - `as-user NAME [--home] -- CMD...`: run CMD as NAME from the image's
 //!   /etc/passwd and /etc/group, with HOME, USER and LOGNAME set
-//! - `head N FILE [--frames TOKEN]`: the first N bytes of the job's stdout
-//!   (or as frames its stderr) onto the console a line at a time, and FILE
+//! - `head N FILE [--frames TOKEN] [--rest DIR SIZE KEEP TOTAL]`: the
+//!   first N bytes of the job's stdout (or as frames its stderr) onto the
+//!   console a line at a time, and FILE, and the rest in rolling chunks
 //! - `procs [--job-ns] [--mark SOCK [--end SOCK]] OUT`: the exec listener
 //!   for --report
 //! - `procs-mark SOCK [DIR]`: guest init's mark that its own setup is done,
@@ -32,7 +33,7 @@ mod user;
 fn usage() -> ExitCode {
     eprintln!(
         "usage: burner-guest as-user NAME [--home] -- CMD...
-       burner-guest head N FILE [--frames TOKEN]
+       burner-guest head N FILE [--frames TOKEN] [--rest DIR SIZE KEEP TOTAL]
        burner-guest procs [--job-ns] [--mark SOCK [--end SOCK]] OUT
        burner-guest procs-mark SOCK [DIR]
        burner-guest procs-end SOCK
