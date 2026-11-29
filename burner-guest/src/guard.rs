@@ -11,9 +11,20 @@
 //! process already running on another vcpu right then can still get bytes
 //! out until its kill gets to it
 //!
+//! the filter has WAIT_KILLABLE_RECV: once the helper has received the
+//! call, a signal with a handler can't make it return EINTR while the
+//! helper decides, only a fatal one ends the wait. one that comes before
+//! the helper has it makes the call return or restart as on any kernel,
+//! and the helper never acts on it. a fatal signal the job sends the
+//! caller between the helper's check and its kill ends the caller there,
+//! which wakes whatever waited on it as early as the kernel's own kill
+//! would have
+//!
 //! a call that wouldn't end the namespace (a container's own pid namespace,
 //! no CAP_SYS_BOOT, bad arguments) goes on to the kernel as it was. when the
-//! filter can't be set up, CMD runs without it and FILE.off says so
+//! filter can't be set up, CMD runs without it and FILE.off says so. on a
+//! kernel before 5.19, which has no WAIT_KILLABLE_RECV, the filter goes on
+//! without it and FILE.off says that too
 
 // the filter and what the watcher reads are plain code tested everywhere,
 // the seccomp calls are linux only
@@ -235,40 +246,67 @@ mod linux {
         ExitCode::from(127)
     }
 
-    fn off(file: &OsString) {
+    /// FILE.off: the guard isn't on (unguarded), or a received call can
+    /// still be interrupted (interruptible). burner warns on either
+    fn off(file: &OsString, why: &str) {
         let mut p = file.clone();
         p.push(".off");
-        let _ = std::fs::write(p, b"unguarded\n");
+        let _ = std::fs::write(p, format!("{why}\n"));
     }
 
-    /// the filter on this process, and the notification fd
-    fn install() -> Option<i32> {
-        let prog: Vec<libc::sock_filter> = this_program()?
-            .into_iter()
+    pub(super) fn filter(prog: Vec<Ins>) -> Vec<libc::sock_filter> {
+        prog.into_iter()
             .map(|(code, jt, jf, k)| libc::sock_filter { code, jt, jf, k })
-            .collect();
+            .collect()
+    }
+
+    /// the filter on this process: the notification fd, and whether a call
+    /// the watcher has received waits killable. with WAIT_KILLABLE_RECV
+    /// only a fatal signal ends the caller's wait once the watcher has the
+    /// call, so a signal with a handler can't make the call return while
+    /// the watcher decides. a kernel before 5.19 doesn't have it: the
+    /// filter goes on without it, and that's said
+    pub(super) fn install(prog: &[libc::sock_filter]) -> Option<(i32, bool)> {
         let fprog = libc::sock_fprog {
             len: u16::try_from(prog.len()).ok()?,
             filter: prog.as_ptr() as *mut libc::sock_filter,
         };
-        // SAFETY: the program outlives the call, which copies it. no
-        // NO_NEW_PRIVS: guest init is root, and the job's sudo has to work
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_seccomp,
-                libc::SECCOMP_SET_MODE_FILTER,
-                libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
-                &fprog as *const libc::sock_fprog,
-            )
-        };
-        i32::try_from(fd).ok().filter(|fd| *fd >= 0)
+        let listener = libc::SECCOMP_FILTER_FLAG_NEW_LISTENER;
+        for (flags, killable) in [
+            (
+                listener | libc::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV,
+                true,
+            ),
+            (listener, false),
+        ] {
+            // SAFETY: the program outlives the call, which copies it. no
+            // NO_NEW_PRIVS: guest init is root, and the job's sudo has to work
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    libc::SECCOMP_SET_MODE_FILTER,
+                    flags,
+                    &fprog as *const libc::sock_fprog,
+                )
+            };
+            if let Some(fd) = i32::try_from(fd).ok().filter(|fd| *fd >= 0) {
+                return Some((fd, killable));
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL) {
+                return None;
+            }
+        }
+        None
     }
 
     pub fn guard(file: &OsString, cmd: &[OsString]) -> ExitCode {
-        let Some(notif) = install() else {
-            off(file);
+        let Some((notif, killable)) = this_program().and_then(|p| install(&filter(p))) else {
+            off(file, "unguarded");
             return exec(cmd);
         };
+        if !killable {
+            off(file, "interruptible");
+        }
         // SAFETY: getpid can't fail
         let me = unsafe { libc::getpid() };
         // SAFETY: this process has one thread, so the child can go on in
@@ -282,7 +320,7 @@ mod linux {
             -1 => {
                 // no one to answer: a reboot(2) that ends the namespace
                 // fails with ENOSYS instead
-                off(file);
+                off(file, "unguarded");
                 exec(cmd)
             }
             _ => {
@@ -405,6 +443,9 @@ mod linux {
             let pid = req.pid as i32;
             let init = pid_1(cmd);
             let ends = init.is_some_and(|i| ends_the_namespace(pid, i));
+            // the caller is still in the call, so pid was its. received,
+            // it waits killable: from here only a fatal signal ends it,
+            // and nothing of the caller's runs again before the kill
             if !ends || !still_valid(notif, req.id) {
                 go_on(notif, req.id);
                 continue;
@@ -517,6 +558,132 @@ mod tests {
         );
         assert!(
             this_program().is_some() || !cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+        );
+    }
+
+    /// a call the watcher has received stays in the kernel through
+    /// signals with a handler and no SA_RESTART, which would have made it
+    /// return EINTR, and goes on once it's answered
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_received_call_waits_through_signals() {
+        use std::time::{Duration, Instant};
+        extern "C" fn nothing(_: libc::c_int) {}
+        // every getppid to the watcher
+        let nr = libc::SYS_getppid as u32;
+        let prog = linux::filter(assemble(&[
+            Op::Ld(NR),
+            Op::Jeq(nr, "", "allow"),
+            Op::Ret(RET_USER_NOTIF),
+            Op::Label("allow"),
+            Op::Ret(RET_ALLOW),
+        ]));
+        let (mut tell, mut res) = ([0i32; 2], [0i32; 2]);
+        // SAFETY: two pipes for this test
+        assert!(unsafe { libc::pipe(tell.as_mut_ptr()) == 0 && libc::pipe(res.as_mut_ptr()) == 0 });
+        let byte = |fd: i32, b: u8| {
+            // SAFETY: one byte to a pipe of ours
+            unsafe { libc::write(fd, (&b as *const u8).cast(), 1) };
+        };
+        // the next byte on fd, or 0 after 5s
+        let next = |fd: i32| {
+            let mut p = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let mut b = 0u8;
+            // SAFETY: a pollfd and a byte we own
+            unsafe {
+                if libc::poll(&mut p, 1, 5000) == 1 {
+                    libc::read(fd, (&mut b as *mut u8).cast(), 1);
+                }
+            }
+            b
+        };
+        // SAFETY: the child sticks to syscalls, no allocation
+        let caller = unsafe { libc::fork() };
+        if caller == 0 {
+            // SAFETY: the caller's own setup, then the watcher's fork
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = nothing as *const () as usize;
+                libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+                let Some((notif, killable)) = linux::install(&prog) else {
+                    libc::_exit(2)
+                };
+                if !killable {
+                    byte(tell[1], b'k');
+                    libc::_exit(3)
+                }
+                let w = libc::fork();
+                if w == 0 {
+                    let mut p = libc::pollfd {
+                        fd: notif,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    libc::poll(&mut p, 1, 5000);
+                    let mut req: libc::seccomp_notif = std::mem::zeroed();
+                    if libc::ioctl(notif, libc::SECCOMP_IOCTL_NOTIF_RECV, &mut req) != 0 {
+                        libc::_exit(4)
+                    }
+                    byte(tell[1], b'r');
+                    // the test signals the caller meanwhile
+                    libc::usleep(400_000);
+                    let mut id = req.id;
+                    let valid =
+                        libc::ioctl(notif, libc::SECCOMP_IOCTL_NOTIF_ID_VALID, &mut id) == 0;
+                    byte(tell[1], if valid { b'v' } else { b'i' });
+                    let mut r = libc::seccomp_notif_resp {
+                        id: req.id,
+                        val: 0,
+                        error: 0,
+                        flags: libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32,
+                    };
+                    libc::ioctl(notif, libc::SECCOMP_IOCTL_NOTIF_SEND, &mut r);
+                    libc::_exit(0)
+                }
+                libc::close(notif);
+                let r = libc::syscall(libc::SYS_getppid);
+                let e = std::io::Error::last_os_error().raw_os_error();
+                byte(
+                    res[1],
+                    match (r >= 0, e) {
+                        (true, _) => b'o',
+                        (false, Some(libc::EINTR)) => b'e',
+                        _ => b'x',
+                    },
+                );
+                libc::waitpid(w, std::ptr::null_mut(), 0);
+                libc::_exit(0)
+            }
+        }
+        let got = next(tell[0]);
+        if got == b'r' {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(300) {
+                // SAFETY: a signal to our own child
+                unsafe { libc::kill(caller, libc::SIGUSR1) };
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        }
+        let (verdict, answer) = (next(tell[0]), next(res[0]));
+        // SAFETY: our child
+        unsafe {
+            libc::kill(caller, libc::SIGKILL);
+            libc::waitpid(caller, std::ptr::null_mut(), 0);
+        }
+        assert_eq!(
+            got, b'r',
+            "the watcher never got the call ({})",
+            got as char
+        );
+        assert_eq!(
+            (verdict as char, answer as char),
+            ('v', 'o'),
+            "the call left the kernel while the watcher had it"
         );
     }
 

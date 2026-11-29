@@ -71,9 +71,10 @@ pub struct Meta {
     /// stderr's live view didn't get out whole (result/err_partial)
     #[serde(default)]
     pub err_partial: bool,
-    /// guest init couldn't put its reboot guard on the job's namespace
-    /// (result/reboot.off): a poweroff -f or reboot -f there may have let
-    /// the job's next command run on another vcpu
+    /// guest init couldn't put its reboot guard on the job's namespace, or
+    /// the guest kernel lets a signal end the held call (result/reboot.off):
+    /// a poweroff -f or reboot -f there may have let the job's next command
+    /// run on another vcpu
     #[serde(default)]
     pub unguarded: bool,
 }

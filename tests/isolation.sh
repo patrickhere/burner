@@ -497,6 +497,50 @@ else
       || bad "run poweroff" "off=$r1:$(st "$T/off.err") halt=$r2:$(st "$T/halt.err") reboot=$r3:$(st "$T/rb.err"):$o3 own=$r4:$(st "$T/own.err") secs=$((e - s)) smp:${after:- ok} $(tr '\n' ' ' < "$T/off.err" | head -c 200)"
 fi
 
+# 25c a signal can't make a held poweroff(2) return: the caller has a handler
+# without SA_RESTART, and a child signals it nonstop from a moment after the
+# call is in the kernel. a call that comes back (the signal came before guest
+# init had it) prints after and is no poweroff. a poweroff has before only.
+# 20 runs on 2 vcpus, on an image with python3
+sigjob='command -v python3 >/dev/null || exit 77; echo before; python3 -I -c "
+import ctypes, os, random, signal, sys, time
+libc = ctypes.CDLL(None, use_errno=True)
+signal.signal(signal.SIGUSR1, lambda *a: None)
+signal.siginterrupt(signal.SIGUSR1, True)
+nr = {\"x86_64\": 169, \"aarch64\": 142}[os.uname().machine]
+me = os.getpid()
+if os.fork() == 0:
+    while not open(\"/proc/%d/syscall\" % me).read().startswith(\"%d \" % nr):
+        pass
+    time.sleep(random.random() * 0.003)
+    while True:
+        os.kill(me, signal.SIGUSR1)
+L = ctypes.c_long
+r = libc.syscall(L(nr), L(0xfee1dead), L(672274793), L(0x4321fedc), L(0))
+print(\"after\", r, ctypes.get_errno(), flush=True)
+sys.exit(3)
+" 2>/dev/null; echo shell-after'
+if [ "$IMG" != debian-systemd ]; then
+    sig="" held=0 none=0
+    for i in $(seq 20); do
+        o=$(sudo burner run --img "$IMG" --cpus 2 --ttl 60s --status-fd 2 -- "$sigjob" </dev/null 2>"$T/sig.err"); r=$?
+        got=$(tail -n 1 "$T/sig.err" | grep -o '"outcome":"[a-z_]*"' | cut -d'"' -f4)
+        if [ "$r" = 77 ]; then none=1; break; fi
+        if [ "$got" = poweroff ]; then
+            { [ "$r" = 125 ] && [ "$o" = before ]; } && held=$((held + 1)) || sig="$sig $i=$r:$(printf '%s' "$o" | tr '\n' '|')"
+        else
+            case $o in before*after*shell-after) ;; *) sig="$sig $i=$r:$got:$(printf '%s' "$o" | tr '\n' '|')" ;; esac
+        fi
+    done
+    if [ "$none" = 1 ]; then
+        ok "a signal can't end a held poweroff(2): no python3 on $IMG, not tried"
+    else
+        [ -z "$sig" ] && [ "$held" -gt 0 ] \
+          && ok "a signal can't end a held poweroff(2): $held of 20 powered off with nothing after, the rest came back before it was held" \
+          || bad "signalled poweroff" "held=$held${sig:- none held}"
+    fi
+fi
+
 # 26 ctrl-c while a shell's VM is set up or boots stops it, instead of reaching
 # a guest console with nothing on it yet. early: a fast box boots in under 1s
 ( sleep 0.3; printf '\003'; sleep 6 ) | script -qfec "sudo burner shell --net none --tag bootcc $IMG" "$T/cc.out" >/dev/null 2>&1; rc=$?
