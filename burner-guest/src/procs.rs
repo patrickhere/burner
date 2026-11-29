@@ -17,7 +17,20 @@
 //! guest init's first connection there counts: `procs-mark SOCK`, which guest
 //! init runs once its own setup and the image's start hook are done and
 //! before the job's first exec, returns when the listener has fed every event
-//! queued before it. names and args are hex, so no byte the job picks can break a
+//! queued before it.
+//!
+//! with `--end SOCK` too (unit mode, where the job shares guest init's pid
+//! namespace) the count also ends at a mark of guest init's: `procs-end
+//! SOCK`, which guest init starts before the job, so its own exec isn't
+//! counted, connects at once, and on SIGUSR1 asks for the end and returns
+//! once it's taken. the listener holds the start mark until it's connected.
+//! the end is only taken once the shell that ran the job (the start mark's
+//! sender's parent) has exited and every event queued before the ask has
+//! been fed, so the job can't end its own count early. no exec after it is
+//! counted, guest init's cleanup and a background process's alike. one that
+//! never comes is 1 lost.
+//!
+//! names and args are hex, so no byte the job picks can break a
 //! line. none of it is trusted on the host: a root job can exec anything
 //! with any argv, so this is only the guest's word
 
@@ -596,7 +609,19 @@ pub struct State<W: Write, P: ProcView> {
     left_out: LeftOut,
     /// --mark: None without it, else whether guest init's mark has come
     mark: Option<bool>,
+    /// --end: None without it
+    end: Option<EndMark>,
     proc: P,
+}
+
+/// guest init's end mark, unit mode's
+#[derive(Debug, Default)]
+struct EndMark {
+    /// the shell that ran the job: the start mark's sender's parent
+    wrapper: Option<i32>,
+    /// its exit has been fed
+    wrapper_gone: bool,
+    taken: bool,
 }
 
 impl<W: Write, P: ProcView> State<W, P> {
@@ -612,8 +637,42 @@ impl<W: Write, P: ProcView> State<W, P> {
             job: JobNs::default(),
             left_out: LeftOut::default(),
             mark: None,
+            end: None,
             proc,
         }
+    }
+
+    /// --end: the count ends at [`Self::take_end`], and is incomplete
+    /// without it
+    pub fn wait_for_end(&mut self) {
+        self.end = Some(EndMark::default());
+    }
+
+    /// the shell that runs the job, from the start mark: the end waits
+    /// for its exit
+    pub fn wrapper(&mut self, pid: i32) {
+        if let Some(e) = &mut self.end {
+            e.wrapper = Some(pid);
+        }
+    }
+
+    /// guest init asked for the end: whether it can be taken now. only
+    /// once the job's shell has exited, by the events fed so far
+    pub fn end_ready(&self) -> bool {
+        self.end
+            .as_ref()
+            .is_some_and(|e| e.wrapper.is_some() && e.wrapper_gone && !e.taken)
+    }
+
+    /// the end, after [`Self::end_ready`]: no exec from here on counts
+    pub fn take_end(&mut self) {
+        if let Some(e) = &mut self.end {
+            e.taken = true;
+        }
+    }
+
+    fn after_end(&self) -> bool {
+        self.end.as_ref().is_some_and(|e| e.taken)
     }
 
     /// --mark: nothing counts until [`Self::mark`]
@@ -638,13 +697,21 @@ impl<W: Write, P: ProcView> State<W, P> {
             self.before_job(e);
             return;
         }
+        if let (Event::Exit(pid, ..), Some(end)) = (&e, &mut self.end)
+            && end.wrapper == Some(*pid)
+        {
+            end.wrapper_gone = true;
+        }
         match e {
             Event::Exec(pid, _) | Event::Exit(pid, ..) if pid == self.me => return,
             Event::Exec(pid, ts) => self.next_exec(pid, ts),
             _ => {}
         }
         match e {
-            Event::Exec(..) if self.job.over() => {}
+            // past the end an exec of a listed pid can still take a line's
+            // word back (above), and exits still go on as ever: they can
+            // show a line from before the end was misread
+            Event::Exec(..) if self.job.over() || self.after_end() => {}
             Event::Exec(pid, ts) if self.job_ns && self.proc.in_own_ns(pid) => {
                 // before the job's pid 1 nothing is the job's anyway. after
                 // it, the word is only good if the pid hadn't changed hands
@@ -847,6 +914,11 @@ impl<W: Write, P: ProcView> State<W, P> {
         if self.before_mark() {
             self.counts.lost += 1;
         }
+        // the end mark never came: what ran after the job and what's
+        // guest init's can't be told apart
+        if self.end.as_ref().is_some_and(|e| !e.taken) {
+            self.counts.lost += 1;
+        }
         self.out.flush();
         &self.counts
     }
@@ -854,20 +926,49 @@ impl<W: Write, P: ProcView> State<W, P> {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: burner-guest procs [--job-ns] [--mark SOCK] OUT\n       burner-guest procs-mark SOCK [DIR]"
+        "usage: burner-guest procs [--job-ns] [--mark SOCK [--end SOCK]] OUT\n       burner-guest procs-mark SOCK [DIR]\n       burner-guest procs-end SOCK"
     );
     ExitCode::from(2)
 }
 
-/// procs' arguments: --job-ns, the --mark socket, OUT
-pub fn args(args: &[OsString]) -> Option<(bool, Option<&OsString>, &OsString)> {
-    match args {
-        // --job-ns: the job has a pid namespace of its own, and execs in
-        // this one (guest init's own tools) aren't the job's
-        [f, out] if f == "--job-ns" => Some((true, None, out)),
-        [f, sock, out] if f == "--mark" => Some((false, Some(sock), out)),
-        [f, m, sock, out] if f == "--job-ns" && m == "--mark" => Some((true, Some(sock), out)),
-        [out] if !out.to_string_lossy().starts_with("--") => Some((false, None, out)),
+/// procs' arguments, in this order
+#[derive(Debug, PartialEq)]
+pub struct Args<'a> {
+    /// the job has a pid namespace of its own, and execs in this one
+    /// (guest init's own tools) aren't the job's
+    pub job_ns: bool,
+    pub mark: Option<&'a OsString>,
+    /// only with --mark: the end waits for the job's shell, which the
+    /// start mark shows
+    pub end: Option<&'a OsString>,
+    pub out: &'a OsString,
+}
+
+pub fn args(args: &[OsString]) -> Option<Args<'_>> {
+    let mut rest = args;
+    let mut flag = |name: &str, with_value: bool| -> Option<Option<&OsString>> {
+        match rest {
+            [f, v, more @ ..] if f == name && with_value => {
+                rest = more;
+                Some(Some(v))
+            }
+            [f, more @ ..] if f == name && !with_value => {
+                rest = more;
+                Some(None)
+            }
+            _ => None,
+        }
+    };
+    let job_ns = flag("--job-ns", false).is_some();
+    let mark = flag("--mark", true).flatten();
+    let end = mark.and_then(|_| flag("--end", true).flatten());
+    match rest {
+        [out] if !out.to_string_lossy().starts_with("--") => Some(Args {
+            job_ns,
+            mark,
+            end,
+            out,
+        }),
         _ => None,
     }
 }
@@ -884,12 +985,18 @@ pub fn mark_main(_args: &[OsString]) -> ExitCode {
     ExitCode::from(2)
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn end_main(_args: &[OsString]) -> ExitCode {
+    eprintln!("burner-guest: linux only");
+    ExitCode::from(2)
+}
+
 #[cfg(target_os = "linux")]
 pub fn main(args: &[OsString]) -> ExitCode {
-    let Some((job_ns, mark, out)) = self::args(args) else {
+    let Some(a) = self::args(args) else {
         return usage();
     };
-    linux::run(out, job_ns, mark)
+    linux::run(&a)
 }
 
 /// `procs-mark SOCK [DIR]`: guest init's mark for a listener started with
@@ -921,6 +1028,47 @@ pub fn mark_main(args: &[OsString]) -> ExitCode {
     }
 }
 
+/// how long `procs-end` waits for the listener to take the end once asked
+pub const END_WAIT: Duration = Duration::from_secs(5);
+
+/// `procs-end SOCK`: guest init's end mark for a listener started with
+/// --end. guest init starts it before the job, so its exec is before the
+/// count. it connects at once and waits for SIGUSR1, then asks, and returns
+/// 0 once the listener has taken the end, 1 when it didn't within
+/// [`END_WAIT`] or isn't there. SIGUSR1 is held from before the connect,
+/// and the listener won't let the job start until it's connected
+#[cfg(target_os = "linux")]
+pub fn end_main(args: &[OsString]) -> ExitCode {
+    use std::io::Read;
+    let [sock] = args else {
+        return usage();
+    };
+    // SAFETY: a signal set we own, and this process's own mask
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGUSR1);
+        libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    let Ok(mut s) = std::os::unix::net::UnixStream::connect(sock) else {
+        return ExitCode::from(1);
+    };
+    let mut sig = 0;
+    // SAFETY: waits on the set above, which is blocked
+    if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
+        return ExitCode::from(1);
+    }
+    let mut b = [0u8; 1];
+    if s.write_all(b"e").is_err() || s.set_read_timeout(Some(END_WAIT)).is_err() {
+        return ExitCode::from(1);
+    }
+    match s.read(&mut b) {
+        Ok(1) if b[0] == b'1' => ExitCode::SUCCESS,
+        _ => ExitCode::from(1),
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) mod linux {
     use super::*;
@@ -930,6 +1078,7 @@ pub(crate) mod linux {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// set by SIGTERM and SIGINT, read by the loop between polls
@@ -1166,12 +1315,83 @@ pub(crate) mod linux {
         }
     }
 
+    /// --end's channel to procs-end: its socket until it connects, then the
+    /// connection, which says when guest init asks for the end
+    enum EndChan {
+        Listening(UnixListener, OsString),
+        Connected(UnixStream),
+        Asked(UnixStream),
+        Gone,
+    }
+
+    impl EndChan {
+        fn fd(&self) -> libc::c_int {
+            match self {
+                EndChan::Listening(l, _) => l.as_raw_fd(),
+                EndChan::Connected(c) => c.as_raw_fd(),
+                EndChan::Asked(_) | EndChan::Gone => -1,
+            }
+        }
+
+        /// procs-end connected: the socket goes, so no one else can
+        fn accept(&mut self) {
+            if let EndChan::Listening(l, path) = self
+                && let Ok((c, _)) = l.accept()
+            {
+                let _ = std::fs::remove_file(&*path);
+                *self = match c.set_nonblocking(true) {
+                    Ok(()) => EndChan::Connected(c),
+                    Err(_) => EndChan::Gone,
+                };
+            }
+        }
+
+        /// the connection is readable: an ask, or procs-end gone
+        fn read(&mut self) {
+            let EndChan::Connected(c) = self else {
+                return;
+            };
+            let mut b = [0u8; 1];
+            match c.read(&mut b) {
+                Ok(1) => {
+                    let EndChan::Connected(c) = std::mem::replace(self, EndChan::Gone) else {
+                        unreachable!()
+                    };
+                    *self = EndChan::Asked(c);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                _ => *self = EndChan::Gone,
+            }
+        }
+    }
+
+    /// the pid of the process on the other end of a unix connection
+    fn peer_pid(c: &UnixStream) -> Option<i32> {
+        // SAFETY: getsockopt into a ucred we own, with its size
+        unsafe {
+            let mut cred: libc::ucred = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            let r = libc::getsockopt(
+                c.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                &mut cred as *mut libc::ucred as *mut libc::c_void,
+                &mut len,
+            );
+            (r == 0 && cred.pid > 0).then_some(cred.pid)
+        }
+    }
+
     /// guest init's mark came: every event queued before it is fed first,
     /// then the count starts, then init hears back and starts the job. the
-    /// socket goes, so only that first connection is ever the mark
+    /// socket goes, so only that first connection is ever the mark. with
+    /// --end, procs-end has to be connected first (2s at most), so its exec
+    /// is before the count, and the shell the mark came from is the one the
+    /// end waits for
     fn take_mark(
-        sock: &std::os::unix::net::UnixListener,
+        sock: &UnixListener,
         path: &OsStr,
+        end: &mut EndChan,
         fd: &OwnedFd,
         st: &mut St,
         buf: &mut [u8],
@@ -1179,10 +1399,34 @@ pub(crate) mod linux {
         let Ok((mut conn, _)) = sock.accept() else {
             return false;
         };
+        let until = Instant::now() + Duration::from_secs(2);
+        while matches!(end, EndChan::Listening(..)) && Instant::now() < until {
+            let mut p = libc::pollfd {
+                fd: end.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one pollfd we own
+            if unsafe { libc::poll(&mut p, 1, 50) } > 0 {
+                end.accept();
+            }
+            if STOP.load(Ordering::Relaxed) {
+                return true;
+            }
+        }
         while !drain(fd, st, buf, None) {
             if STOP.load(Ordering::Relaxed) {
                 return true;
             }
+        }
+        // procs-mark waits for the answer, so it's still there to read.
+        // the job's shell is its parent
+        if let Some(ppid) = peer_pid(&conn).and_then(|m| {
+            let status = read_capped(&format!("/proc/{m}/status"), 16 << 10).ok()?;
+            parse_status(&status).0
+        }) && ppid > 1
+        {
+            st.wrapper(ppid);
         }
         st.mark();
         let _ = conn.write_all(b"1");
@@ -1190,7 +1434,32 @@ pub(crate) mod linux {
         true
     }
 
-    pub fn run(out: &OsString, job_ns: bool, mark: Option<&OsString>) -> ExitCode {
+    /// guest init asked for the end: it's taken once every event queued
+    /// before the ask has been fed and the job's shell has exited. one
+    /// procs-end isn't there to hear about still ends the count, and is
+    /// counted lost
+    fn try_end(end: &mut EndChan, fd: &OwnedFd, st: &mut St, buf: &mut [u8]) {
+        if !matches!(end, EndChan::Asked(_)) {
+            return;
+        }
+        while !drain(fd, st, buf, None) {
+            if STOP.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+        if !st.end_ready() {
+            return;
+        }
+        st.take_end();
+        if let EndChan::Asked(mut c) = std::mem::replace(end, EndChan::Gone)
+            && c.write_all(b"1").is_err()
+        {
+            st.counts.lost += 1;
+        }
+    }
+
+    pub fn run(a: &Args) -> ExitCode {
+        let (out, job_ns, mark) = (a.out, a.job_ns, a.mark);
         let started = Instant::now();
         let start_ns = mono_ns();
         catch_signals();
@@ -1228,18 +1497,30 @@ pub(crate) mod linux {
         let job_ns = job_ns && proc.own_ns.is_some();
         let mut st = State::new(Out::new(file), proc, me, start_ns, job_ns);
         let mut buf = vec![0u8; 16 << 10];
-        // the mark's socket, before ready, so it's there before the job
+        // the marks' sockets, before ready, so they're there before the job
+        let listen = |path: &OsString| {
+            let _ = std::fs::remove_file(path);
+            UnixListener::bind(path)
+                .ok()
+                .filter(|l| l.set_nonblocking(true).is_ok())
+        };
         let mut sock = None;
         if let Some(path) = mark {
-            let _ = std::fs::remove_file(path);
-            match std::os::unix::net::UnixListener::bind(path) {
-                Ok(l) if l.set_nonblocking(true).is_ok() => sock = Some(l),
-                _ => {
-                    write_end(out, "END error=mark\n");
-                    return ExitCode::from(1);
-                }
-            }
+            let Some(l) = listen(path) else {
+                write_end(out, "END error=mark\n");
+                return ExitCode::from(1);
+            };
+            sock = Some(l);
             st.wait_for_mark();
+        }
+        let mut end = EndChan::Gone;
+        if let Some(path) = a.end {
+            let Some(l) = listen(path) else {
+                write_end(out, "END error=mark\n");
+                return ExitCode::from(1);
+            };
+            end = EndChan::Listening(l, path.clone());
+            st.wait_for_end();
         }
         // subscribed: guest init waits for this before it starts the job,
         // so no exec of the job's comes before the listener is there
@@ -1264,21 +1545,34 @@ pub(crate) mod linux {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: end.fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
-            // SAFETY: two pollfds we own, one -1 (skipped) without a mark
-            // socket. 100ms keeps SIGTERM and the once a second flush prompt
-            let r = unsafe { libc::poll(p.as_mut_ptr(), 2, 100) };
+            // SAFETY: three pollfds we own, -1 ones skipped. 100ms keeps
+            // SIGTERM and the once a second flush prompt
+            let r = unsafe { libc::poll(p.as_mut_ptr(), 3, 100) };
             if r > 0 && p[0].revents != 0 {
                 drain(&fd, &mut st, &mut buf, None);
+            }
+            if r > 0 && p[2].revents != 0 {
+                end.accept();
+                end.read();
             }
             if r > 0
                 && p[1].revents != 0
                 && let (Some(s), Some(path)) = (&sock, mark)
-                && take_mark(s, path, &fd, &mut st, &mut buf)
+                && take_mark(s, path, &mut end, &fd, &mut st, &mut buf)
             {
                 sock = None;
             }
+            try_end(&mut end, &fd, &mut st, &mut buf);
             st.out.tick();
+        }
+        if let EndChan::Listening(_, path) = &end {
+            let _ = std::fs::remove_file(path);
         }
         // what the kernel queued before the job ended is still the job's:
         // read it all before the counts are final. drain stops at EAGAIN; a
@@ -2163,30 +2457,119 @@ mod tests {
     }
 
     #[test]
+    fn unit_modes_count_ends_at_guest_inits_end_mark() {
+        // unit mode: the start mark from procs-mark, whose parent is the
+        // job's shell, 420. the job runs 500 and leaves 510 running, the
+        // shell exits, guest init asks for the end, then its own cleanup
+        // (600) and the background job's next exec (510 again)
+        let start = |st: &mut Fed| {
+            st.wait_for_mark();
+            st.wait_for_end();
+            init_chain(st);
+            st.wrapper(420);
+            st.mark();
+            st.proc.exes.insert(500, b"/usr/bin/ls".to_vec());
+            st.proc.exes.insert(510, b"/usr/bin/sleep".to_vec());
+            st.proc.now = 200;
+            st.event(Event::Exec(500, 150));
+            st.event(Event::Exec(510, 160));
+            st.event(Event::Exit(500, 0, 300));
+        };
+        let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, false);
+        start(&mut st);
+        assert!(!st.end_ready(), "the job's shell is still there");
+        st.event(Event::Exit(420, 0, 400));
+        assert!(st.end_ready());
+        st.take_end();
+        st.proc.exes.insert(600, b"/usr/bin/cat".to_vec());
+        st.proc.now = 600;
+        st.event(Event::Exec(600, 500));
+        st.event(Event::Exit(600, 0, 510));
+        // 510's next exec after its read: still takes the line back
+        st.event(Event::Exec(510, 150));
+        let o = out(&mut st);
+        assert_eq!(
+            o,
+            format!(
+                "X 0.000 500 - - {}\nX 0.000 510 - - {}\nQ 500 0\nU 510 1\n",
+                hex(b"/usr/bin/ls"),
+                hex(b"/usr/bin/sleep")
+            )
+        );
+        let c = st.finish();
+        assert_eq!((c.started, c.listed, c.lost), (2, 2, 0));
+
+        // the end never taken: incomplete, and everything still counted
+        let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, false);
+        start(&mut st);
+        st.event(Event::Exit(420, 0, 400));
+        st.event(Event::Exec(600, 500));
+        let c = st.finish();
+        assert_eq!((c.started, c.lost), (3, 1));
+
+        // no wrapper from the start mark: never ready
+        let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, false);
+        st.wait_for_mark();
+        st.wait_for_end();
+        st.mark();
+        st.event(Event::Exit(420, 0, 400));
+        assert!(!st.end_ready());
+
+        // without --end there is no end mark, and nothing is lost for it
+        let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, false);
+        st.wait_for_mark();
+        st.wrapper(420);
+        st.mark();
+        st.event(Event::Exit(420, 0, 400));
+        assert!(!st.end_ready());
+        st.take_end();
+        st.event(Event::Exec(600, 500));
+        let c = st.finish();
+        assert_eq!((c.started, c.lost), (1, 0));
+    }
+
+    #[test]
     fn procs_arguments() {
         let a = |v: &[&str]| {
             let v: Vec<OsString> = v.iter().map(OsString::from).collect();
-            args(&v).map(|(j, m, o)| {
+            let s = |o: Option<&OsString>| o.map(|m| m.to_string_lossy().into_owned());
+            args(&v).map(|a| {
                 (
-                    j,
-                    m.map(|m| m.to_string_lossy().into_owned()),
-                    o.to_string_lossy().into_owned(),
+                    a.job_ns,
+                    s(a.mark),
+                    s(a.end),
+                    a.out.to_string_lossy().into_owned(),
                 )
             })
         };
-        assert_eq!(a(&["/r/p"]), Some((false, None, "/r/p".into())));
-        assert_eq!(a(&["--job-ns", "/r/p"]), Some((true, None, "/r/p".into())));
+        assert_eq!(a(&["/r/p"]), Some((false, None, None, "/r/p".into())));
+        assert_eq!(
+            a(&["--job-ns", "/r/p"]),
+            Some((true, None, None, "/r/p".into()))
+        );
         assert_eq!(
             a(&["--mark", "/r/s", "/r/p"]),
-            Some((false, Some("/r/s".into()), "/r/p".into()))
+            Some((false, Some("/r/s".into()), None, "/r/p".into()))
         );
         assert_eq!(
             a(&["--job-ns", "--mark", "/r/s", "/r/p"]),
-            Some((true, Some("/r/s".into()), "/r/p".into()))
+            Some((true, Some("/r/s".into()), None, "/r/p".into()))
+        );
+        assert_eq!(
+            a(&["--mark", "/r/s", "--end", "/r/e", "/r/p"]),
+            Some((
+                false,
+                Some("/r/s".into()),
+                Some("/r/e".into()),
+                "/r/p".into()
+            ))
         );
         assert_eq!(a(&["--mark", "/r/p"]), None);
         assert_eq!(a(&["--job-ns"]), None);
         assert_eq!(a(&[]), None);
         assert_eq!(a(&["--mark", "/r/s", "--job-ns", "/r/p"]), None);
+        // --end only with --mark, and after it
+        assert_eq!(a(&["--end", "/r/e", "/r/p"]), None);
+        assert_eq!(a(&["--end", "/r/e", "--mark", "/r/s", "/r/p"]), None);
     }
 }

@@ -6,9 +6,12 @@
 //!   /etc/passwd and /etc/group, with HOME, USER and LOGNAME set
 //! - `head N FILE [--frames TOKEN]`: the first N bytes of the job's stdout
 //!   (or as frames its stderr) onto the console a line at a time, and FILE
-//! - `procs [--job-ns] [--mark SOCK] OUT`: the exec listener for --report
+//! - `procs [--job-ns] [--mark SOCK [--end SOCK]] OUT`: the exec listener
+//!   for --report
 //! - `procs-mark SOCK [DIR]`: guest init's mark that its own setup is done,
 //!   for a listener started with --mark, unmounting DIR on the way
+//! - `procs-end SOCK`: guest init's mark that the job is done, for a
+//!   listener started with --end, asked for with SIGUSR1
 //! - `reboot-guard FILE -- CMD...`: CMD with reboot(2) in its pid namespace
 //!   held until that namespace is killed
 //! - `running [PID]`: what the job left running in its namespace, or one
@@ -30,8 +33,9 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: burner-guest as-user NAME [--home] -- CMD...
        burner-guest head N FILE [--frames TOKEN]
-       burner-guest procs [--job-ns] [--mark SOCK] OUT
+       burner-guest procs [--job-ns] [--mark SOCK [--end SOCK]] OUT
        burner-guest procs-mark SOCK [DIR]
+       burner-guest procs-end SOCK
        burner-guest reboot-guard FILE -- CMD...
        burner-guest running [PID]
        burner-guest inspect --upper U --lower L --out F [--skip PATH]... [--resolv HEX] [--ca HEX]
@@ -50,6 +54,7 @@ fn main() -> ExitCode {
         "head" => frame::head_main(&args[1..]),
         "procs" => procs::main(&args[1..]),
         "procs-mark" => procs::mark_main(&args[1..]),
+        "procs-end" => procs::end_main(&args[1..]),
         "reboot-guard" => guard::main(&args[1..]),
         "running" => running::main(&args[1..]),
         "inspect" => inspect::main(&args[1..]),
