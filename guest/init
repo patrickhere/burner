@@ -302,6 +302,16 @@ if [ "${1:-}" = jobns ]; then
         # setup and the start hook are done. the job waits until it has
         # read every event from before. the mark unmounts /result itself,
         # so no exec of init's comes after it
+        # capture's helpers on the job's output are init's too, and start
+        # as the job does: in unit mode, where the job shares init's pid
+        # namespace, one that came after the mark was counted as the job's.
+        # each makes its file right after its exec, so once those are there
+        # their execs are before the mark
+        n=0
+        while [ -n "${4:-}" ] && [ "$n" -lt 200 ] \
+            && { [ ! -e /result/head ] || { [ -p /result/err.fifo ] && [ ! -e /result/errhead ]; }; }; do
+            sleep 0.01; n=$((n + 1))
+        done
         [ -n "${4:-}" ] && [ -S /result/procs.sock ] && "$GUEST" procs-mark /result/procs.sock /result
         # still there: no mark, or its unmount failed
         if [ -e /result/proto ]; then
