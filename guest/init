@@ -735,6 +735,28 @@ jobkill() {
     done
 }
 
+# unit mode with --report: guest init's end mark. procs-end starts before
+# the job, so its exec is before the count, and on USR1 asks the listener to
+# end the count, returning once it has. the listener takes it once the
+# job's shell has exited and every event before the ask is read, so the
+# job can't end it early. what runs after it isn't counted: jobend, the
+# strays scan, capture's last chunks, and a background process of the
+# job's too, which left_running still lists if it's still there. an end
+# mark that fails leaves the report incomplete
+end_ready() {
+    endp=""
+    [ -n "${endmark:-}" ] || return 0
+    "$GUEST" procs-end /result/procs.endsock < /dev/null > /dev/null 2>&1 &
+    endp=$!
+}
+
+end_mark() {
+    [ -n "${endp:-}" ] || return 0
+    kill -USR1 "$endp" 2>/dev/null
+    wait "$endp" 2>/dev/null
+    endp=""
+}
+
 # how the job in its namespace ended, from unshare's exit code $1 or what
 # the reboot guard saw: what the job exited with, or poweroff or reboot in
 # result/ended. those two get rc 125 for burners that don't read
@@ -821,15 +843,21 @@ run_job() {
             [ -n "$jobns" ] && [ -n "$pidns" ] && jobpidns=1
             # --mark: the count starts when the job's namespace says so,
             # after guest init's own execs and the start hook's
-            "$GUEST" procs ${jobpidns:+--job-ns} ${jobns:+--mark /result/procs.sock} /result/procs 2>/dev/null &
+            # --end, unit mode only: it ends when the job's shell has
+            # returned, before jobend and the strays scan, which are init's
+            # own. with a pid namespace of its own the job's count ends with
+            # that namespace, and init's execs there aren't counted anyway
+            endmark=""
+            [ -n "${UNIT:-}" ] && [ -n "$jobns" ] && endmark=1
+            "$GUEST" procs ${jobpidns:+--job-ns} ${jobns:+--mark /result/procs.sock} ${endmark:+--end /result/procs.endsock} /result/procs 2>/dev/null &
             procs_pid=$!
             n=0
             while [ ! -e /result/procs.ready ] && [ "$n" -lt 40 ]; do sleep 0.05; n=$((n + 1)); done
             if [ ! -e /result/procs.ready ]; then
                 kill -KILL "$procs_pid" 2>/dev/null
                 wait "$procs_pid" 2>/dev/null
-                procs_pid=""
-                rm -f /result/procs /result/procs.end /result/procs.sock
+                procs_pid="" endmark=""
+                rm -f /result/procs /result/procs.end /result/procs.sock /result/procs.endsock
             fi
             rm -f /result/procs.ready
         fi
@@ -878,10 +906,10 @@ run_job() {
                 err_pid=$!
                 # fd 4 is init's jobrc, the one way the exit code gets out
                 # shellcheck disable=SC2016,SC2086
-                { $guard setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns 2 "$1" "$2"' sh "$user" "$report" < "$stdin" 3>/result/err.fifo 4>/result/jobrc 5>>/result/strays 2>/dev/null; jobend $?; strays; } 2>&1 | capture
+                { end_ready; $guard setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns 2 "$1" "$2"' sh "$user" "$report" < "$stdin" 3>/result/err.fifo 4>/result/jobrc 5>>/result/strays 2>/dev/null; jrc=$?; end_mark; jobend $jrc; strays; } 2>&1 | capture
             elif [ "$proto" = 2 ]; then
                 # shellcheck disable=SC2016,SC2086
-                { $guard setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns 2 "$1" "$2"' sh "$user" "$report" < "$stdin" 3>&2 4>/result/jobrc 5>>/result/strays 2>/dev/null; jobend $?; strays; } 2>&1 | capture
+                { end_ready; $guard setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns 2 "$1" "$2"' sh "$user" "$report" < "$stdin" 3>&2 4>/result/jobrc 5>>/result/strays 2>/dev/null; jrc=$?; end_mark; jobend $jrc; strays; } 2>&1 | capture
             else
                 # shellcheck disable=SC2016,SC2086
                 { $guard setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns' < "$stdin" 3>&2 2>/dev/null; jobend $?; strays; } 2>&1 | capture
@@ -908,7 +936,7 @@ end_job() {
     if [ -n "${procs_pid:-}" ]; then
         kill -TERM "$procs_pid" 2>/dev/null
         wait "$procs_pid" 2>/dev/null
-        rm -f /result/procs.sock
+        rm -f /result/procs.sock /result/procs.endsock
     fi
     # what the job asked the stand-in for, the first 256K of it. the job
     # can write that file too, so a line in it that claims systemd's word
