@@ -498,7 +498,7 @@ else
 fi
 
 # 25c a signal can't make a held poweroff(2) return: the caller has a handler
-# without SA_RESTART, and a child signals it nonstop from a moment after the
+# without SA_RESTART, and a child signals it nonstop from 0 to 200us after the
 # call is in the kernel. a call that comes back (the signal came before guest
 # init had it) prints after and is no poweroff. a poweroff has before only.
 # 20 runs on 2 vcpus, on an image with python3
@@ -512,7 +512,7 @@ me = os.getpid()
 if os.fork() == 0:
     while not open(\"/proc/%d/syscall\" % me).read().startswith(\"%d \" % nr):
         pass
-    time.sleep(random.random() * 0.003)
+    time.sleep(random.random() * 0.0002)
     while True:
         os.kill(me, signal.SIGUSR1)
 L = ctypes.c_long
