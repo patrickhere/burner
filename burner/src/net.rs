@@ -414,6 +414,14 @@ enum Load {
 /// where the gateway process takes a fake tap's redirected connections
 pub const FAKE_PORT: u16 = 29217;
 
+/// what the filter lets a VM send its gateway's dns, packets a second and
+/// at once. only a flood cap: the gateway's resolver keeps its own bucket
+/// (resolver::RATE, BURST) behind its cache, and that bucket is what limits
+/// what goes upstream, as on a mac. a meter here at the bucket's rate would
+/// count every cache hit and drop lookups the cache would have answered
+pub const GW_DNS_PPS: u32 = 200;
+pub const GW_DNS_BURST: u32 = 400;
+
 /// --net fake's redirect, a transaction of its own after the ruleset, so a
 /// kernel without nat redirect (nft_redir) loses fake mode only: every new
 /// tcp connection from a fake tap, to any address and port but 53, lands
@@ -575,13 +583,13 @@ table inet {TABLE} {{
         # direction of a connection the host started with burner's mark,
         # nothing new from the VM and nothing another local process started
         iifname "{t}*" iifname . ip daddr . tcp sport @expose ct direction reply ct state established ct mark {mark:#x} accept
-        iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 ct direction original update @{TABLE}_gwdns_fake {{ iifname limit rate 20/second burst 50 packets }} accept
+        iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 ct direction original update @{TABLE}_gwdns_fake {{ iifname limit rate {GW_DNS_PPS}/second burst {GW_DNS_BURST} packets }} accept
         # --net fake: every tcp connection from a fake tap was redirected
         # here. only a redirected one: past the redirect's rate limit, a
         # connection straight to this port is logged and dropped like the rest
         iifname @mode_fake iifname . ip daddr @tap_gw tcp dport {FAKE_PORT} ct direction original ct status dnat accept
-        iifname @mode_web iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 ct direction original update @{TABLE}_gwdns_web {{ iifname limit rate 20/second burst 50 packets }} accept
-        iifname @mode_open iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 ct direction original update @{TABLE}_gwdns_open {{ iifname limit rate 20/second burst 50 packets }} accept
+        iifname @mode_web iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 ct direction original update @{TABLE}_gwdns_web {{ iifname limit rate {GW_DNS_PPS}/second burst {GW_DNS_BURST} packets }} accept
+        iifname @mode_open iifname . ip daddr @tap_gw meta l4proto {{ tcp, udp }} th dport 53 ct direction original update @{TABLE}_gwdns_open {{ iifname limit rate {GW_DNS_PPS}/second burst {GW_DNS_BURST} packets }} accept
         iifname "{t}*" ct state new iifname vmap @log_try
         iifname "{t}*" drop
         # a VM's gateway address answers on its own tap and nowhere else:
@@ -2349,6 +2357,42 @@ pub(crate) mod tests {
         assert!(!slot_loaded("", "bn3"));
     }
 
+    /// the gateway's dns: the filter only caps a flood, well above the
+    /// resolver's own bucket, which sits behind the cache and is the real
+    /// limit on what goes upstream. at the bucket's own rate the filter
+    /// counted cache hits too and dropped what the cache would answer. dns
+    /// straight to net.resolvers has no cache and no bucket behind it, so
+    /// its meter stays at the bucket's numbers
+    #[test]
+    fn gateway_dns_is_capped_above_the_resolvers_bucket() {
+        use crate::resolver::{BURST, RATE};
+        let cfg = Config::default();
+        let r = ruleset_for(&cfg, "eth0", &[], Load::Fresh);
+        let meter = |l: &str| -> (f64, f64) {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let i = w.iter().position(|x| *x == "rate").unwrap();
+            let pps = w[i + 1].trim_end_matches("/second").parse().unwrap();
+            (pps, w[i + 3].parse().unwrap())
+        };
+        let gw: Vec<&str> = chain(&r, "input")
+            .into_iter()
+            .filter(|l| l.contains("th dport 53") && l.contains("_gwdns_"))
+            .collect();
+        assert_eq!(gw.len(), 3);
+        for l in gw {
+            let (pps, burst) = meter(l);
+            assert!(pps >= 5.0 * RATE && burst >= 5.0 * BURST, "{l}");
+        }
+        let direct: Vec<&str> = chain(&r, "forward")
+            .into_iter()
+            .filter(|l| l.contains("@resolvers update"))
+            .collect();
+        assert_eq!(direct.len(), 2);
+        for l in direct {
+            assert_eq!(meter(l), (RATE, BURST), "{l}");
+        }
+    }
+
     #[test]
     fn the_filter_itself_is_unchanged() {
         let cfg = Config::default();
@@ -2395,10 +2439,10 @@ pub(crate) mod tests {
             [
                 "iifname \"bn*\" iifname . ip daddr @tap_gw tcp dport { 53, 29217 } ct direction original ct state established accept",
                 "iifname \"bn*\" iifname . ip daddr . tcp sport @expose ct direction reply ct state established ct mark 0x2062 accept",
-                "iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 ct direction original update @burner_gwdns_fake { iifname limit rate 20/second burst 50 packets } accept",
+                "iifname @mode_fake iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 ct direction original update @burner_gwdns_fake { iifname limit rate 200/second burst 400 packets } accept",
                 "iifname @mode_fake iifname . ip daddr @tap_gw tcp dport 29217 ct direction original ct status dnat accept",
-                "iifname @mode_web iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 ct direction original update @burner_gwdns_web { iifname limit rate 20/second burst 50 packets } accept",
-                "iifname @mode_open iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 ct direction original update @burner_gwdns_open { iifname limit rate 20/second burst 50 packets } accept",
+                "iifname @mode_web iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 ct direction original update @burner_gwdns_web { iifname limit rate 200/second burst 400 packets } accept",
+                "iifname @mode_open iifname . ip daddr @tap_gw meta l4proto { tcp, udp } th dport 53 ct direction original update @burner_gwdns_open { iifname limit rate 200/second burst 400 packets } accept",
                 "iifname \"bn*\" ct state new iifname vmap @log_try",
                 "iifname \"bn*\" drop",
                 "ip daddr 172.29.217.0/24 drop",

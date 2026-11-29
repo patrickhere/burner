@@ -23,8 +23,8 @@ pub const IN_FLIGHT: usize = 64;
 /// the last
 pub const UPSTREAM_WAIT: Duration = Duration::from_secs(3);
 /// queries a second that go upstream, and the burst before that bites
-const RATE: f64 = 20.0;
-const BURST: f64 = 50.0;
+pub const RATE: f64 = 20.0;
+pub const BURST: f64 = 50.0;
 /// at most this many upstreams
 pub const UPSTREAMS: usize = 3;
 /// what a faked A answer lives for

@@ -885,6 +885,35 @@ if [ "$IMG" = debian-systemd ]; then
       || bad "service network" "rc=$rc out=$(head -c 100 "$T/sd.out") $(tail -c 200 "$T/sd.err")"
 fi
 
+# ---- 0.4: burner's dns cache and the rate notice
+
+# 200 lookups of 3 names: after the first of each, the cache answers, so
+# nothing is refused for the rate limit and no lookup waits out a timeout.
+# then 300 names nobody asked before, at once: past the resolver's bucket
+# some are refused, and the notice is on stderr once, before the job's own
+# line after them. getent asks the gateway like any program would
+dnsjob='t0=$(date +%s); for i in $(seq 200); do case $((i % 3)) in 0) n=github.com ;; 1) n=pypi.org ;; *) n=crates.io ;; esac; getent hosts $n >/dev/null || echo "miss $n"; done; echo "repeat-secs $(( $(date +%s) - t0 ))"; for i in $(seq 300); do getent hosts "burner-'"$RANDOM"'-$i.example.com" >/dev/null 2>&1 & done; wait; echo after-distinct >&2; sleep 3'
+sudo burner run --img "$IMG" --net web --ttl 3m --json-fd 2 -- "$dnsjob" </dev/null > "$T/dc.out" 2> "$T/dc.err"; rc=$?
+id=$(run_id "$T/dc.err")
+sudo burner log "$id" --json > "$T/dc.log" 2>/dev/null
+rsecs=$(sed -n 's/^repeat-secs //p' "$T/dc.out")
+miss=$(grep -c '^miss ' "$T/dc.out")
+rated=$(python3 -I - "$T/dc.log" <<'PY'
+import json, sys
+ev = json.load(open(sys.argv[1]))["result"]["events"]
+names = ("github.com", "pypi.org", "crates.io")
+print(sum(e.get("count", 1) for e in ev if e.get("verdict") == "blocked" and e.get("reason") == "rate" and e.get("name") in names))
+PY
+)
+[ "$rc" = 0 ] && [ "$miss" = 0 ] && [ -n "$rsecs" ] && [ "$rsecs" -lt 10 ] && [ "$rated" = 0 ] \
+  && ok "dns: 200 lookups of 3 names, none refused, no waits (${rsecs}s), the cache answered the repeats" \
+  || bad "dns cache" "rc=$rc miss=$miss secs=$rsecs rated=$rated"
+notices=$(grep -c '^burner: dns rate limited (20/s), lookups are being refused$' "$T/dc.err")
+nline=$(grep -n '^burner: dns rate limited' "$T/dc.err" | head -n 1 | cut -d: -f1)
+aline=$(grep -n '^after-distinct$' "$T/dc.err" | head -n 1 | cut -d: -f1)
+logq "$T/dc.log" verdict=blocked reason=rate && [ "$notices" = 1 ] && [ -n "$nline" ] && [ -n "$aline" ] && [ "$nline" -lt "$aline" ]
+check $? "dns: 300 new names at once, some refused, the notice once and while the job ran" "notices=$notices at=$nline job-line=$aline $(tail -c 200 "$T/dc.err")"
+
 # ---- 0.4: run --expose
 
 # the forward reaches the VM's port with the printed name and nothing else,
