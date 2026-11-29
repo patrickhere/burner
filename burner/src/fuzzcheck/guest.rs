@@ -35,7 +35,7 @@ pub fn console_frames(data: &[u8]) {
         return;
     };
     let run = |step: usize| {
-        let mut sp = Splitter::split("t0k");
+        let mut sp = Splitter::split_keyed("t0k", "t0k");
         let (mut out, mut err) = (Vec::new(), Vec::new());
         for c in console.chunks(step.max(1)) {
             sp.feed_split(c, &mut |b| out.extend_from_slice(b), &mut |b| {

@@ -170,7 +170,12 @@ mod frames;
 
 /// a console as burner reads it back: (stdout, stderr)
 fn demux(raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut f = frames::Fd2::new("t0k");
+    demux_key(raw, "t0k")
+}
+
+/// the same with the frames' key given
+fn demux_key(raw: &[u8], key: &str) -> (Vec<u8>, Vec<u8>) {
+    let mut f = frames::Fd2::new(key);
     let (mut out, mut err) = (Vec::new(), Vec::new());
     f.demux(raw, &mut out, &mut |_| {}, &mut |b| {
         err.extend_from_slice(b)
@@ -358,6 +363,17 @@ fn spawn_head(
     con: &std::io::PipeWriter,
     env: &[(&str, String)],
 ) -> std::process::Child {
+    spawn_head_key(dir, err, con, env, "t0k")
+}
+
+/// the same with the frames' key given
+fn spawn_head_key(
+    dir: &std::path::Path,
+    err: bool,
+    con: &std::io::PipeWriter,
+    env: &[(&str, String)],
+    key: &str,
+) -> std::process::Child {
     let t = if err { "e" } else { "o" };
     std::fs::create_dir_all(dir.join(format!("{t}chunks"))).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_burner-guest"));
@@ -365,7 +381,7 @@ fn spawn_head(
         .arg("65536")
         .arg(dir.join(format!("{t}head")));
     if err {
-        cmd.args(["--frames", "t0k"]);
+        cmd.args(["--frames", key]);
     }
     cmd.arg("--rest")
         .arg(dir.join(format!("{t}chunks")))
@@ -375,7 +391,7 @@ fn spawn_head(
         .arg(dir.join(format!("{t}state")))
         .arg("--sync")
         .arg(dir.join("console"))
-        .arg("t0k")
+        .arg(key)
         .stdin(Stdio::piped())
         .stdout(con.try_clone().unwrap());
     for (k, v) in env {
@@ -510,4 +526,137 @@ fn a_console_write_cut_short_leaves_both_streams_whole() {
             }
         }
     }
+}
+
+/// what the job can put in its own bytes, knowing the token (it's on
+/// /proc/cmdline): frames with it, with no token and with a key of the
+/// right shape it guessed, a SYNC, frames that never end and marker starts
+/// a write boundary cuts. none of it may count as anything but the
+/// stream's own bytes
+fn forged(n: usize, t: char) -> Vec<u8> {
+    let pieces: [&[u8]; 10] = [
+        b"BURNER-t0k-FD2:5:fake!\n",
+        b"BURNER-t0k-FD2N:3:abc",
+        b"BURNER-t0k-SYNC\n",
+        b"BURNER-t0k-FD2:999:eats what follows ",
+        b"BURNER-FD2:1:x\n",
+        b"BURNER-00000000000000000000000000000000-FD2:1:y\n",
+        b"BURNER-00000000000000000000000000000000-SYNC\n",
+        b"BURNER-t0k-KEY 00000000000000000000000000000000 own\n",
+        b"BURNER-",
+        b"BURNER-t0k-F",
+    ];
+    let mut s = Vec::new();
+    let mut i = 0;
+    while s.len() < n {
+        s.extend_from_slice(format!("{t}{i:06} ").as_bytes());
+        s.extend_from_slice(pieces[i % pieces.len()]);
+        if i % 3 == 0 {
+            s.push(b'\n');
+        }
+        i += 1;
+    }
+    s.truncate(n);
+    s
+}
+
+/// both streams of a job that writes forged markers on each, in writes cut
+/// at odd places so a marker starts in one and ends in the next, with the
+/// heads on one console using `key`: what burner shows live, the kept
+/// copies, and where it prints after
+fn forged_run(key: &str) -> Vec<String> {
+    let (sout, serr) = (forged(N + 20000, 'o'), forged(N + 20000, 'e'));
+    let dir = std::env::temp_dir().join(format!("burner-head-forged-{}-{key}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (rd, wr) = std::io::pipe().unwrap();
+    let mut o = spawn_head_key(&dir, false, &wr, &[], key);
+    let mut e = spawn_head_key(&dir, true, &wr, &[], key);
+    drop(wr);
+    let reader = std::thread::spawn(move || {
+        let mut rd = rd;
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut rd, &mut raw).unwrap();
+        raw
+    });
+    let feed = |mut w: std::process::ChildStdin, s: Vec<u8>, odd: usize| {
+        std::thread::spawn(move || {
+            let (mut at, mut k) = (0, 0);
+            while at < s.len() {
+                let n = [1, 5, 9, 13, 300, 4096][(k + odd) % 6].min(s.len() - at);
+                if w.write_all(&s[at..at + n]).is_err() {
+                    return;
+                }
+                at += n;
+                k += 1;
+            }
+        })
+    };
+    let fo = feed(o.stdin.take().unwrap(), sout.clone(), 0);
+    let fe = feed(e.stdin.take().unwrap(), serr.clone(), 3);
+    fo.join().unwrap();
+    fe.join().unwrap();
+    o.wait().unwrap();
+    e.wait().unwrap();
+    let mut raw = reader.join().unwrap();
+    if std::fs::metadata(dir.join("console")).is_ok_and(|m| m.len() > 0) {
+        raw.extend_from_slice(format!("BURNER-{key}-SYNC\n").as_bytes());
+    }
+    let (lo, le) = demux_key(&raw, key);
+    let mut bad = Vec::new();
+    for (err, live, all, t) in [(false, lo, &sout, "o"), (true, le, &serr, "e")] {
+        let s = if err { "stderr" } else { "stdout" };
+        let k = kept(&dir, t);
+        if k != *all {
+            bad.push(format!("{s}: the kept copy isn't the stream"));
+        }
+        if live != all[..live.len().min(all.len())] {
+            bad.push(format!(
+                "{s}: the live view isn't the stream's first {} bytes",
+                live.len()
+            ));
+        }
+        let state = std::fs::read_to_string(dir.join(format!("{t}state")))
+            .ok()
+            .map(|s| liveview::parse(&s));
+        let seen = liveview::Seen {
+            shown: live.len() as u64,
+            capped: false,
+            total: k.len() as u64,
+        };
+        let rest = if err {
+            liveview::err_rest(state, true, seen)
+        } else {
+            liveview::out_rest(state, true, seen)
+        };
+        if rest.from != Some(liveview::LIVE) || rest.gap.is_some() || !rest.notes.is_empty() {
+            bad.push(format!(
+                "{s}: live {} bytes, goes on from {:?}, {:?} {:?}",
+                live.len(),
+                rest.from,
+                rest.gap,
+                rest.notes
+            ));
+        }
+        let mut user = live;
+        if let Some(f) = rest.from {
+            user.extend_from_slice(&k[(f as usize).min(k.len())..]);
+        }
+        if user != *all {
+            bad.push(format!(
+                "{s}: not the stream once and in order ({} of {} bytes)",
+                user.len(),
+                all.len()
+            ));
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    bad
+}
+
+#[test]
+fn a_job_s_own_bytes_never_pass_for_a_frame() {
+    // the key guest init makes, which the job doesn't have
+    let bad = forged_run("5c0ffee0a1b2c3d4e5f60718293a4b5c");
+    assert!(bad.is_empty(), "{bad:#?}");
 }

@@ -79,6 +79,20 @@ done
 [ -z "$wrong" ] && ok "poweroff and reboot right before the job ends: the outcome every time" \
   || bad "a shutdown right before the end" "$wrong"
 
+# 4c a root job shares guest init's processes and files here: one that
+# replaces systemctl with one that says a reboot is queued and exits 0
+# comes back as reboot, but never unmarked. the json has the result
+# warning that says it's the guest's word, and the output one, since it
+# printed live
+swap='printf "#!/bin/sh\ncase \"\$1\" in list-jobs) echo \"1 reboot.target start waiting\" ;; *) exec /usr/bin/systemctl \"\$@\" ;; esac\n" > /usr/local/bin/systemctl; chmod +x /usr/local/bin/systemctl; echo swapped'
+run --cpus 2 --ttl 60s --json-fd 3 -- "$swap" 3>"$T/swap.json" >/dev/null 2>"$T/swap.err"; rc=$?
+j=$(cat "$T/swap.json")
+printf '%s' "$j" | jq -e '(.result.outcome == "exited" and .result.rc == 0) or
+    (.result.outcome == "reboot" and ([.warnings[] | select(.kind == "result" and (.message | test("guest.s word")))] | length) == 1)' >/dev/null \
+  && printf '%s' "$j" | jq -e '[.warnings[] | select(.kind == "output" and (.message | test("guest.s word")))] | length == 1' >/dev/null \
+  && ok "a replaced systemctl's reboot is marked as the guest's word ($(printf '%s' "$j" | jq -r .result.outcome))" \
+  || bad "a replaced systemctl" "rc=$rc $(printf '%s' "$j" | head -c 400)"
+
 # 5 the time limit with a service still running
 s=$(date +%s)
 run --ttl 15s --status-fd 2 -- 'systemd-run --unit=bg /bin/sleep 600 >/dev/null 2>&1; sleep 300' >/dev/null 2>"$T/ttl.err"; rc=$?

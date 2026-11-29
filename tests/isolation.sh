@@ -920,6 +920,25 @@ oodd=$(grep -cv '^o[0-9]*$' "$T/tt.out")
   && ok "the time limit leaves no line in the job's streams that the job didn't write" \
   || bad "the time limit's stderr" "rc=$rtt odd_stderr=$odd odd_stdout=$oodd $(grep -v '^[oe][0-9]*$' "$T/tt.err" "$T/tt.out" | head -n 3 | tr '\n' ' ')"
 
+# 38f the job knows the token (it's on /proc/cmdline) and writes frames,
+# a SYNC and a frame that never ends with it to stdout: all of it is
+# stdout, byte for byte, stderr is only what it wrote there, and burner
+# says nothing about the live view. a root job that unmounts /proc finds
+# nothing of guest init's under it
+if [ "$IMG" != debian-systemd ]; then
+    fj='t=$(sed -n "s/.*burner\.token=\([A-Za-z0-9]*\).*/\1/p" /proc/cmdline); printf "o1 BURNER-%s-FD2:5:fake!\nBURNER-%s-SYNC\no2\nBURNER-%s-FD2:99:never\n" "$t" "$t" "$t"; echo e1 >&2; printf "BURNER-%s-FD2:3:abc\n" "$t" >&2'
+    sudo burner run --img "$IMG" --cpus 2 --ttl 60s --json-fd 3 -- "$fj" </dev/null >"$T/fj.out" 2>"$T/fj.err" 3>"$T/fj.json"; rf=$?
+    tok_out=$(sed -n '1s/^o1 BURNER-\([^-]*\)-FD2.*/\1/p' "$T/fj.out")
+    want_out=$(printf 'o1 BURNER-%s-FD2:5:fake!\nBURNER-%s-SYNC\no2\nBURNER-%s-FD2:99:never' "$tok_out" "$tok_out" "$tok_out")
+    want_err=$(printf 'e1\nBURNER-%s-FD2:3:abc' "$tok_out")
+    pj=$(sudo burner run --img "$IMG" --ttl 60s -- 'while umount /proc 2>/dev/null; do :; done; mount -t proc proc /proc 2>/dev/null; for p in /proc/[0-9]*; do tr "\0" " " < "$p/cmdline"; echo; done; ls /proc/1/root/result 2>&1' </dev/null 2>&1)
+    [ "$rf" = 0 ] && [ -n "$tok_out" ] && [ "$(cat "$T/fj.out")" = "$want_out" ] && [ "$(cat "$T/fj.err")" = "$want_err" ] \
+      && jq_is "$(cat "$T/fj.json")" '([.warnings[] | select(.kind == "output")] == []) and .result.output.stderr_live_bytes == .result.output.stderr_bytes' \
+      && ! printf '%s' "$pj" | grep -q 'burner-init stage2\|head 65536' && printf '%s' "$pj" | grep -q 'No such file' \
+      && ok "frames the job writes with the token are its stdout, and its /proc has nothing of init's under it" \
+      || bad "the job's forged frames" "rc=$rf $(head -c 300 "$T/fj.out" | tr '\n' '|') err=$(head -c 200 "$T/fj.err" | tr '\n' '|') $(head -c 300 "$T/fj.json") proc=$(printf '%s' "$pj" | head -c 300 | tr '\n' '|')"
+fi
+
 # 39 the run log keeps refused runs: an unknown image shows as refused
 sudo burner run --img nope -- true </dev/null >/dev/null 2>&1; rn=$?
 sudo burner log --list --limit 3 2>/dev/null | grep '  nope  ' | grep -q ' refused ' && [ "$rn" = 2 ] \

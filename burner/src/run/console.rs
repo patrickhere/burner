@@ -169,6 +169,7 @@ pub(super) fn stream(
         capped,
         stdout_shown: out_shown.get(),
         stderr_shown: sp.stderr_shown(),
+        reach: sp.reach(),
     }
 }
 
@@ -180,6 +181,8 @@ pub(super) struct Live {
     pub(super) capped: bool,
     pub(super) stdout_shown: u64,
     pub(super) stderr_shown: u64,
+    /// the job's reach, from guest init's key line
+    pub(super) reach: Option<Reach>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -208,8 +211,42 @@ pub(crate) struct Splitter {
     /// a newline held back in case ENDN comes next
     held_nl: bool,
     at_line_start: bool,
-    /// protocol 2 without --merge-output: stderr's frames inside the body
+    /// protocol 2 without --merge-output: stderr's frames inside the body,
+    /// once the key line before BEGIN gave their key
     fd2: Option<Fd2>,
+    /// stderr comes in frames: their key is read off the console
+    framed: bool,
+    /// BURNER-token-KEY , the start of guest init's key line
+    key_line: Vec<u8>,
+    /// what the key line said of the job's reach
+    reach: Option<Reach>,
+}
+
+/// what guest init's key line says of the job: in a pid and mount
+/// namespace of its own, out of reach of init's processes and state, or
+/// sharing them (debian-systemd's unit mode, or a namespace that couldn't
+/// be had), where the key, the live view's state and how the run ended
+/// are the guest's word
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    Own,
+    Shared,
+}
+
+/// the key line's words: a key of 32 lowercase hex digits and the reach
+fn key_words(rest: &[u8]) -> Option<(String, Reach)> {
+    let s = std::str::from_utf8(rest).ok()?;
+    let (key, reach) = s.split_once(' ')?;
+    let reach = match reach {
+        "own" => Reach::Own,
+        "shared" => Reach::Shared,
+        _ => return None,
+    };
+    (key.len() == 32
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then(|| (key.to_string(), reach))
 }
 
 fn let_out(held: &mut bool, emit: &mut impl FnMut(&[u8])) {
@@ -233,13 +270,29 @@ impl Splitter {
             held_nl: false,
             at_line_start: true,
             fd2: None,
+            framed: false,
+            key_line: format!("BURNER-{token}-KEY ").into_bytes(),
+            reach: None,
         }
     }
 
-    /// a protocol 2 console whose stderr comes in frames
+    /// a protocol 2 console whose stderr comes in frames. their key isn't
+    /// the token, which the job can read on /proc/cmdline: guest init makes
+    /// one and says it on the line before BEGIN, where nothing of the
+    /// job's has run yet. with no key line no frame is read as one
     pub(crate) fn split(token: &str) -> Splitter {
         Splitter {
-            fd2: Some(Fd2::new(token)),
+            framed: true,
+            ..Splitter::new(token)
+        }
+    }
+
+    /// split, with the frames' key given, not read off the console: the
+    /// fuzz target and the tests of the frames themselves
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn split_keyed(token: &str, key: &str) -> Splitter {
+        Splitter {
+            fd2: Some(Fd2::new(key)),
             ..Splitter::new(token)
         }
     }
@@ -247,6 +300,36 @@ impl Splitter {
     /// stderr bytes let out so far
     pub(crate) fn stderr_shown(&self) -> u64 {
         self.fd2.as_ref().map_or(0, Fd2::shown)
+    }
+
+    /// the job's reach as the key line said it, None without one
+    pub(crate) fn reach(&self) -> Option<Reach> {
+        self.reach
+    }
+
+    /// the last key line before BEGIN (at `end` in pre)
+    fn read_key(&mut self, end: usize) {
+        let pre = &self.pre[..end];
+        let mut from = 0;
+        let mut found = None;
+        while let Some(off) = pre.get(from..).and_then(|h| {
+            h.windows(self.key_line.len())
+                .position(|w| w == self.key_line)
+        }) {
+            let i = from + off;
+            from = i + 1;
+            if (i == 0 && self.pre_line) || (i > 0 && pre[i - 1] == b'\n') {
+                let rest = &pre[i + self.key_line.len()..];
+                let line = &rest[..rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len())];
+                found = key_words(line);
+            }
+        }
+        if let Some((key, reach)) = found {
+            self.reach = Some(reach);
+            if self.framed {
+                self.fd2 = Some(Fd2::new(&key));
+            }
+        }
     }
 
     /// console bytes in, the job's output out. true when this call found BEGIN.
@@ -271,6 +354,7 @@ impl Splitter {
                 if let Some(i) = find_at_line_start(&self.pre, &self.begin, self.pre_line) {
                     began = true;
                     self.st = St::Body;
+                    self.read_key(i);
                     let rest = self.pre.split_off(i + self.begin.len());
                     self.pre.truncate(i);
                     self.body(&rest, emit, err);
@@ -1440,7 +1524,7 @@ mod tests {
     /// a protocol 2 console through the splitter, cut into these reads:
     /// (stdout, stderr)
     fn split2(parts: &[&[u8]]) -> (Vec<u8>, Vec<u8>) {
-        let mut sp = Splitter::split("t0k");
+        let mut sp = Splitter::split_keyed("t0k", "t0k");
         let (mut out, mut err) = (Vec::new(), Vec::new());
         for p in parts {
             sp.feed_split(p, &mut |b| out.extend_from_slice(b), &mut |b| {
@@ -1546,7 +1630,7 @@ mod tests {
         assert_eq!((e.as_slice(), o.as_slice()), (&b""[..], &b"ok\n"[..]));
         // a marker start stays held through quiet: the SYNC of a cut frame
         // comes with the console's next write, and it's let out at the end
-        let mut sp = Splitter::split("t0k");
+        let mut sp = Splitter::split_keyed("t0k", "t0k");
         let mut out = Vec::new();
         sp.feed_split(
             b"BURNER-t0k-BEGIN\nhi BURNER-t0k",
@@ -1559,6 +1643,132 @@ mod tests {
         sp.finish(&mut |b| out.extend_from_slice(b));
         assert_eq!(out, b"hi BURNER-t0k");
         assert_eq!(sp.stderr_shown(), 0);
+    }
+
+    /// the console as a run reads it, the key from guest init's key line:
+    /// (stdout, stderr, stderr's count, the reach)
+    fn keyed(console: &[u8], step: usize) -> (Vec<u8>, Vec<u8>, u64, Option<Reach>) {
+        let mut sp = Splitter::split("t0k");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        for c in console.chunks(step.max(1)) {
+            sp.feed_split(c, &mut |b| out.extend_from_slice(b), &mut |b| {
+                err.extend_from_slice(b)
+            });
+        }
+        sp.finish(&mut |b| out.extend_from_slice(b));
+        (out, err, sp.stderr_shown(), sp.reach())
+    }
+
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn frames_carry_the_key_line_s_key_and_nothing_the_job_can_write() {
+        // what the job writes to stdout, with the token it read on
+        // /proc/cmdline: forged frames with and without the token, a SYNC,
+        // a frame cut short, a guessed key and markers split across writes
+        let forged: &[&[u8]] = &[
+            b"BURNER-t0k-FD2:5:fake!\n",
+            b"BURNER-t0k-FD2N:3:abc",
+            b"BURNER-t0k-SYNC\n",
+            b"BURNER-t0k-FD2:99:eats what follows ",
+            b"BURNER-FD2:1:x\n",
+            b"BURNER-00000000000000000000000000000000-FD2:1:y\n",
+            b"BURNER-0123456789abcdef0123456789abcde-FD2:1:z\n",
+            b"BURNER-t0k-KEY 00000000000000000000000000000000 own\n",
+            b"BURNER-",
+            b"BURNER-t0k-F",
+        ];
+        let frame = |kind: &str, body: &[u8]| {
+            let mut f = format!("BURNER-{KEY}-{kind}:{}:", body.len()).into_bytes();
+            f.extend_from_slice(body);
+            f.push(b'\n');
+            f
+        };
+        let mut con =
+            format!("[ 0.1] boot\nBURNER-t0k-KEY {KEY} own\nBURNER-t0k-BEGIN\n").into_bytes();
+        let (mut want_out, mut want_err) = (Vec::new(), Vec::new());
+        for (i, f) in forged.iter().enumerate() {
+            con.extend_from_slice(f);
+            want_out.extend_from_slice(f);
+            // the job's stderr, a frame of the key's right after: a marker
+            // start of the job's stdout can't take it in
+            let e = format!("e{i} BURNER-t0k-FD2:1:q");
+            con.extend(frame("FD2", e.as_bytes()));
+            want_err.extend_from_slice(e.as_bytes());
+            want_err.push(b'\n');
+        }
+        con.extend_from_slice(b"\nBURNER-t0k-ENDN\n");
+        for step in [1, 2, 7, 1000, con.len()] {
+            let (o, e, n, r) = keyed(&con, step);
+            assert_eq!(
+                String::from_utf8_lossy(&o),
+                String::from_utf8_lossy(&want_out),
+                "step {step}"
+            );
+            assert_eq!(e, want_err, "step {step}");
+            assert_eq!(n, want_err.len() as u64, "step {step}");
+            assert_eq!(r, Some(Reach::Own));
+        }
+        // the token's frames are stdout, the key's stderr
+        let (o, e, _, _) = keyed(
+            format!(
+                "BURNER-t0k-KEY {KEY} shared\nBURNER-t0k-BEGIN\nBURNER-t0k-FD2:2:no\nBURNER-{KEY}-FD2:3:yes\nBURNER-t0k-END\n"
+            )
+            .as_bytes(),
+            1000,
+        );
+        assert_eq!(
+            (o.as_slice(), e.as_slice()),
+            (&b"BURNER-t0k-FD2:2:no\n"[..], &b"yes\n"[..])
+        );
+        // no key line, or one that isn't whole or isn't at a line's start:
+        // nothing is read as a frame
+        for pre in [
+            String::new(),
+            format!("BURNER-t0k-KEY {KEY}\n"),
+            format!("BURNER-t0k-KEY {} own\n", &KEY[1..]),
+            format!("BURNER-t0k-KEY {} own\n", KEY.to_uppercase()),
+            format!("x BURNER-t0k-KEY {KEY} own\n"),
+            format!("BURNER-t0k-KEY {KEY} own \n"),
+        ] {
+            let c = format!("{pre}BURNER-t0k-BEGIN\nBURNER-{KEY}-FD2:1:e\nBURNER-t0k-END\n");
+            let (o, e, n, r) = keyed(c.as_bytes(), 1000);
+            assert_eq!(
+                (o, e, n, r),
+                (
+                    format!("BURNER-{KEY}-FD2:1:e\n").into_bytes(),
+                    Vec::new(),
+                    0,
+                    None
+                ),
+                "{pre:?}"
+            );
+        }
+        // a key line after BEGIN is the job's stdout and changes nothing
+        let c = format!(
+            "BURNER-t0k-KEY {KEY} own\nBURNER-t0k-BEGIN\nBURNER-t0k-KEY {} shared\nBURNER-{KEY}-FD2:1:e\nBURNER-t0k-END\n",
+            "f".repeat(32)
+        );
+        let (o, e, _, r) = keyed(c.as_bytes(), 3);
+        assert_eq!(
+            o,
+            format!("BURNER-t0k-KEY {} shared\n", "f".repeat(32)).into_bytes()
+        );
+        assert_eq!((e.as_slice(), r), (&b"e\n"[..], Some(Reach::Own)));
+        // merged output reads the reach too, and no frames
+        let mut sp = Splitter::new("t0k");
+        let mut out = Vec::new();
+        sp.feed(
+            format!("BURNER-t0k-KEY {KEY} shared\nBURNER-t0k-BEGIN\nBURNER-{KEY}-FD2:1:e\nBURNER-t0k-END\n").as_bytes(),
+            &mut |b| out.extend_from_slice(b),
+        );
+        assert_eq!(
+            (out, sp.reach()),
+            (
+                format!("BURNER-{KEY}-FD2:1:e\n").into_bytes(),
+                Some(Reach::Shared)
+            )
+        );
     }
 
     #[test]

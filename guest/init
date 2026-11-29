@@ -659,7 +659,7 @@ capture() {
     if [ -x "$GUEST" ]; then
         "$GUEST" head 65536 /result/head --rest "$C" 4194304 5 /result/total \
             --error /result/error "log capture failed" --state /result/live.out \
-            ${split:+--sync /result/console "$token"} \
+            ${split:+--sync /result/console "$fkey"} \
             || echo "log capture failed" > /result/error
         return
     fi
@@ -701,9 +701,9 @@ capture_err() {
     # the view got to. an image without the helper shows no stderr live,
     # and burner prints all of err.txt after
     if [ -x "$GUEST" ]; then
-        "$GUEST" head 65536 /result/errhead --frames "$token" --rest "$E" 1048576 4 /result/errtotal \
+        "$GUEST" head 65536 /result/errhead --frames "$fkey" --rest "$E" 1048576 4 /result/errtotal \
             --error /result/error "stderr capture failed" --state /result/live.err \
-            --sync /result/console "$token" \
+            --sync /result/console "$fkey" \
             || echo "stderr capture failed" > /result/error
         return
     fi
@@ -927,6 +927,25 @@ run_job() {
         fi
         # when the job starts, by the clock the stand-in's lines use
         [ "$proto" = 2 ] && cut -d ' ' -f 1 /proc/uptime > /result/t0 2>/dev/null
+        # protocol 2: stderr's frames and the sync mark carry a key of this
+        # run's own, not the token, which the job reads on /proc/cmdline.
+        # it's made here and only ever goes to the console before BEGIN,
+        # where nothing of the job's has run yet, and to the heads' argv in
+        # init's own pid namespace. never exported. own: the job has its own
+        # pid and mount namespace, so nothing of init's is in its reach.
+        # shared: it shares init's (unit mode, or no namespace), so it can
+        # read the key and init's state, and burner says that's the guest's word
+        fkey=$token
+        if [ "$proto" = 2 ]; then
+            fkey=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
+            case $fkey in
+                ????????????????????????????????) ;;
+                *) fkey=$token ;;
+            esac
+            reach=shared
+            [ -n "$jobns" ] && [ -n "$pidns" ] && reach=own
+            printf 'BURNER-%s-KEY %s %s\n' "$token" "$fkey" "$reach"
+        fi
         echo "BURNER-$token-BEGIN"
         # the serial console is slow (nested virt), so only the first 64K goes out live.
         # the log goes back on the result disk and the host prints the rest
@@ -1039,7 +1058,7 @@ end_job() {
     [ "$live" -gt 0 ] && last=$(tail -c 1 /result/head | od -An -tx1 | tr -d ' \n')
     # a stderr frame the console cut, which neither head put a SYNC after:
     # that first, or burner would read the marker as part of it
-    [ -s /result/console ] && printf 'BURNER-%s-SYNC\n' "$token"
+    [ -s /result/console ] && printf 'BURNER-%s-SYNC\n' "$fkey"
     rm -f /result/console
     if [ "$live" -gt 0 ] && [ "$last" != 0a ]; then
         printf '\nBURNER-%s-ENDN\n' "$token"     # N: the newline before the marker is ours, not output
