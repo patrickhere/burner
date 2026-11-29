@@ -145,6 +145,24 @@ impl Out {
         }
     }
 
+    /// another Out onto this one's writer: what either puts goes out from
+    /// the one thread, in the order it was put. its byte count, drops and
+    /// tty escaping are its own
+    pub fn share(&self) -> Out {
+        Out {
+            tx: self.tx.clone(),
+            screen: None,
+            queued: self.queued.clone(),
+            broken: self.broken.clone(),
+            skip: self.skip.clone(),
+            last_done: self.last_done.clone(),
+            dropped: AtomicBool::new(false),
+            taken: AtomicU64::new(0),
+            tty: self.tty,
+            esc: Mutex::new(TtyEscape::default()),
+        }
+    }
+
     pub fn bytes(&self) -> u64 {
         self.taken.load(Ordering::Relaxed)
     }
@@ -845,6 +863,47 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// a writer that keeps every write apart
+    #[derive(Clone, Default)]
+    struct Writes(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl Write for Writes {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().push(b.to_vec());
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_shared_out_keeps_the_order_things_were_put_in() {
+        // stdout's and stderr's live view on the one fd (--json): a line of
+        // one never gets the other's bytes inside it, however the writer
+        // thread is scheduled
+        let w = Writes::default();
+        let out = Out::to(Box::new(w.clone()), false, None);
+        let err = out.share();
+        for i in 0..2000 {
+            out.put(format!("ou{i}").as_bytes(), None);
+            out.put(b"t\n", None);
+            err.put(format!("er{i}").as_bytes(), None);
+            err.put(b"r\n", None);
+        }
+        assert!(out.complete(Instant::now() + Duration::from_secs(10)));
+        assert!(err.complete(Instant::now() + Duration::from_secs(10)));
+        let all = w.0.lock().unwrap().concat();
+        let want: Vec<u8> = (0..2000)
+            .flat_map(|i| format!("ou{i}t\ner{i}r\n").into_bytes())
+            .collect();
+        assert_eq!(all, want);
+        assert_eq!(
+            (out.bytes(), err.bytes()),
+            (want.len() as u64 / 2, want.len() as u64 / 2)
+        );
     }
 
     #[test]

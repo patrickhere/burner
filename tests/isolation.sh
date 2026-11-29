@@ -621,20 +621,26 @@ oc=$(tail -n 1 "$T/ctl.err" | python3 -I -c 'import json, sys; d = json.load(sys
 
 # 32 split output: stdout and stderr come back apart, byte for byte, live and
 # from the result disk past 64K; --merge-output gives one stream as before;
-# --json sends both to stderr; --result tar has err.txt; a frame with a
-# made-up token is the job's stdout
+# --json sends both to stderr, a line at a time on any number of vcpus;
+# --result tar has err.txt; a frame with a made-up token is the job's stdout
 sudo burner run --img "$IMG" -- 'printf out; printf err >&2' </dev/null > "$T/s.out" 2> "$T/s.err"; r1=$?
 m=$(sudo burner run --img "$IMG" --merge-output -- 'echo out; echo err >&2' </dev/null 2>/dev/null); r2=$?
 j=$(sudo burner run --img "$IMG" --json -- 'echo out; echo err >&2' </dev/null 2>/dev/null | python3 -I -c 'import json, sys; o = json.load(sys.stdin)["result"]["output"]; print(o["streams"], o["stdout_bytes"], o["stderr_bytes"])' 2>/dev/null)
 sudo burner run --img "$IMG" --json -- 'echo out; echo err >&2' </dev/null 2> "$T/sj.err" >/dev/null
 sudo burner run --img "$IMG" --result tar -- 'echo o; echo e >&2' </dev/null > "$T/s.tar" 2>/dev/null; r3=$?
 f=$(sudo burner run --img "$IMG" -- 'echo BURNER-0000000000000000-FD2:x' </dev/null 2>/dev/null)
+# --json on 2 vcpus: 200 lines on each stream at once, and every line on
+# stderr whole, none with the other's bytes inside it
+sudo burner run --img "$IMG" --cpus 2 --json -- 'for i in $(seq 200); do echo "out-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" & echo "err-$i-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy" >&2 & done; wait' \
+  </dev/null 2> "$T/sj2.err" >/dev/null; r4=$?
+whole=$(grep -cE '^(out-[0-9]+-x{32}|err-[0-9]+-y{32})$' "$T/sj2.err")
 [ "$r1" = 0 ] && [ "$(cat "$T/s.out")" = out ] && [ "$(cat "$T/s.err")" = err ] && [ "$r2" = 0 ] \
   && [ "$m" = "$(printf 'out\nerr')" ] && [ "$j" = "split 4 4" ] && [ "$(sort "$T/sj.err" | tr '\n' ' ')" = "err out " ] \
   && [ "$r3" = 0 ] && [ "$(tar -xOf "$T/s.tar" err.txt 2>/dev/null)" = e ] && [ "$(tar -xOf "$T/s.tar" log.txt 2>/dev/null)" = o ] \
   && [ "$f" = BURNER-0000000000000000-FD2:x ] \
-  && ok "split output: stdout and stderr apart, --merge-output, --json, err.txt in the tar" \
-  || bad "split output" "r1=$r1 out=$(cat "$T/s.out") err=$(cat "$T/s.err") r2=$r2 m=$m j=$j r3=$r3 f=$f"
+  && [ "$r4" = 0 ] && [ "$whole" = 400 ] && [ "$(wc -l < "$T/sj2.err")" -eq 400 ] \
+  && ok "split output: stdout and stderr apart, --merge-output, --json, err.txt in the tar, whole lines on 2 vcpus" \
+  || bad "split output" "r1=$r1 out=$(cat "$T/s.out") err=$(cat "$T/s.err") r2=$r2 m=$m j=$j r3=$r3 f=$f smp=$r4:$whole/$(wc -l < "$T/sj2.err") $(grep -vE '^(out-[0-9]+-x{32}|err-[0-9]+-y{32})$' "$T/sj2.err" | head -n 2 | tr '\n' '|')"
 # 6M of stderr in short lines and a long one: the first 64K live, the rest
 # from err.txt, which keeps its last 4M; what's past that is counted
 # the json is the last line on stderr, after the 5M of e's and a newline

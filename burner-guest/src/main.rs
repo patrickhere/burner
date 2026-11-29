@@ -4,7 +4,8 @@
 //!
 //! - `as-user NAME [--home] -- CMD...`: run CMD as NAME from the image's
 //!   /etc/passwd and /etc/group, with HOME, USER and LOGNAME set
-//! - `frame TOKEN`: stderr's live view as console frames (protocol 2)
+//! - `head N FILE [--frames TOKEN]`: the first N bytes of the job's stdout
+//!   (or as frames its stderr) onto the console a line at a time, and FILE
 //! - `procs [--job-ns] [--mark SOCK] OUT`: the exec listener for --report
 //! - `procs-mark SOCK [DIR]`: guest init's mark that its own setup is done,
 //!   for a listener started with --mark, unmounting DIR on the way
@@ -28,7 +29,7 @@ mod user;
 fn usage() -> ExitCode {
     eprintln!(
         "usage: burner-guest as-user NAME [--home] -- CMD...
-       burner-guest frame TOKEN
+       burner-guest head N FILE [--frames TOKEN]
        burner-guest procs [--job-ns] [--mark SOCK] OUT
        burner-guest procs-mark SOCK [DIR]
        burner-guest reboot-guard FILE -- CMD...
@@ -46,7 +47,7 @@ fn main() -> ExitCode {
     };
     match sub {
         "as-user" => user::main(&args[1..]),
-        "frame" => frame::main(&args[1..]),
+        "head" => frame::head_main(&args[1..]),
         "procs" => procs::main(&args[1..]),
         "procs-mark" => procs::mark_main(&args[1..]),
         "reboot-guard" => guard::main(&args[1..]),

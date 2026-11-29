@@ -26,6 +26,7 @@
 - `burner run --expose PORT`: a port on 127.0.0.1 here forwarded to PORT in the VM while the run lives, for a web ui. it takes only requests for `http://TOKEN.localhost:PORT`, a secret per run printed on stderr, needs a network, shows in `burner ls` and closes with the run. on linux and macs (#5)
 - on linux a connection the host itself makes to a VM's address goes out the VM's tap. since 0.2.0 burner's routing rule sent it out the uplink instead, masqueraded, toward your LAN
 - on a VM with 2 or more vcpus the command's next line could still print after its `poweroff -f` or `reboot -f`. guest init now holds that reboot(2) until the command's processes are killed (#10)
+- with `--json` or `--result tar` a line of stdout and one of stderr could mix bytes on a VM with 2 or more vcpus. guest init puts each line on the console in one write, and burner writes both streams in the order they came (#11)
 things to know:
 
 - 0.3.x images keep working, as guest protocol 1: one merged stream, `--user` refused, and `--report` gets the network part with a line saying the rest wasn't looked at. `burner setup` on a mac, or `sudo burner setup alpine` (and `debian`) on linux, gets this release's. get.sh brings them up on an upgrade

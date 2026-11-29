@@ -527,15 +527,24 @@ fn run_vm(
     held: &mut Option<()>,
 ) -> Result<u8> {
     // stdout is the tar's or the json's when there is one
-    let live = Out::new(if a.result.is_some() || quiet() {
+    let live_on_stderr = a.result.is_some() || quiet();
+    let live = Out::new(if live_on_stderr {
         Dest::Stderr
     } else {
         Dest::Stdout
     });
     let tar_out = a.result.map(|_| Out::new(Dest::Stdout));
     // protocol 2 without --merge-output: the command's stderr on stderr,
-    // live like stdout, and from err.txt after
-    let err_live = p.split().then(|| Out::new(Dest::Stderr));
+    // live like stdout, and from err.txt after. when stdout's live view is
+    // on stderr too, both go out through one writer in the console's order,
+    // so a line of one can't get the other's bytes inside it
+    let err_live = p.split().then(|| {
+        if live_on_stderr {
+            live.share()
+        } else {
+            Out::new(Dest::Stderr)
+        }
+    });
     let diag = Out::new(if quiet() { Dest::Null } else { Dest::Stderr });
     let t0 = Instant::now();
 

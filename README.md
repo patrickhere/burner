@@ -123,7 +123,7 @@ images whose pid 1 is burner's own init have no systemd, so installers that call
 
 `--user` runs the command (or `burner shell --user` the login shell) as the image's `burner` user, uid 1000, home `/home/burner`, with `/work` and `/out` its own. `sudo` works there without a password: it's for installers that refuse to run as root or branch on `$EUID`, not a sandbox inside the sandbox.
 
-stdout and stderr come back apart on 0.4 images, as they are on your machine: the command's stderr on stderr, then burner's own lines. `--merge-output` gives one stream on stdout, as before 0.4.
+stdout and stderr come back apart on 0.4 images, as they are on your machine: the command's stderr on stderr, then burner's own lines. `--merge-output` gives one stream on stdout, as before 0.4. where both land on stderr (`--json`, `--result tar`) they come line by line in the order the VM sent them: a line of up to 4K that the command writes within 50ms never has the other stream's bytes inside it. a longer one, or one it leaves open longer, can have them between its pieces, as it would on a terminal.
 
 
 ## how it works
