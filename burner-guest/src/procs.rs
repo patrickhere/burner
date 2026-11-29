@@ -26,9 +26,12 @@
 //! once it's taken. the listener holds the start mark until it's connected.
 //! the end is only taken once the shell that ran the job (the start mark's
 //! sender's parent) has exited and every event queued before the ask has
-//! been fed, so the job can't end its own count early. no exec after it is
-//! counted, guest init's cleanup and a background process's alike. one that
-//! never comes is 1 lost.
+//! been fed, so the job can't end its own count early. the count itself
+//! ends at that shell's exit event: no exec the kernel queued after it is
+//! counted, guest init's cleanup and a background process's alike. the
+//! events come in one socket queue in the order they were sent, and init
+//! waits for the end before its cleanup, so all of that is after the exit.
+//! an end that never comes is 1 lost.
 //!
 //! names and args are hex, so no byte the job picks can break a
 //! line. none of it is trusted on the host: a root job can exec anything
@@ -664,15 +667,21 @@ impl<W: Write, P: ProcView> State<W, P> {
             .is_some_and(|e| e.wrapper.is_some() && e.wrapper_gone && !e.taken)
     }
 
-    /// the end, after [`Self::end_ready`]: no exec from here on counts
+    /// the end, after [`Self::end_ready`]: guest init hears back. the
+    /// count itself ended at the shell's exit (see [`Self::after_end`])
     pub fn take_end(&mut self) {
         if let Some(e) = &mut self.end {
             e.taken = true;
         }
     }
 
+    /// unit mode's count ends at the job's shell's exit event: an exec
+    /// whose event the kernel queued after it isn't counted. the events
+    /// come in one socket's queue in the order they were sent, and guest
+    /// init's cleanup only starts once the end is taken, which waits for
+    /// that exit, so none of init's comes before it
     fn after_end(&self) -> bool {
-        self.end.as_ref().is_some_and(|e| e.taken)
+        self.end.as_ref().is_some_and(|e| e.wrapper_gone)
     }
 
     /// --mark: nothing counts until [`Self::mark`]
@@ -2499,13 +2508,26 @@ mod tests {
         let c = st.finish();
         assert_eq!((c.started, c.listed, c.lost), (2, 2, 0));
 
-        // the end never taken: incomplete, and everything still counted
+        // the end never taken: incomplete
         let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, false);
         start(&mut st);
         st.event(Event::Exit(420, 0, 400));
         st.event(Event::Exec(600, 500));
         let c = st.finish();
-        assert_eq!((c.started, c.lost), (3, 1));
+        assert_eq!((c.started, c.lost), (2, 1));
+
+        // a background exec queued after the shell's exit and before guest
+        // init's ask is fed is past the end too, ask or not
+        let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, false);
+        start(&mut st);
+        st.event(Event::Exec(510, 390));
+        st.event(Event::Exit(420, 0, 400));
+        st.proc.exes.insert(520, b"/usr/bin/curl".to_vec());
+        st.event(Event::Exec(520, 410));
+        assert!(st.end_ready());
+        st.take_end();
+        let c = st.finish();
+        assert_eq!((c.started, c.lost), (3, 0));
 
         // no wrapper from the start mark: never ready
         let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, false);
