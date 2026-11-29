@@ -15,9 +15,11 @@
 // socket loop is linux only
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use std::collections::HashSet;
 use std::ffi::OsString;
+use std::io::{BufWriter, Write};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// exec lines written at most; execs past it are only counted
 pub const LISTED_MAX: usize = 20_000;
@@ -88,8 +90,8 @@ const EV_HEAD: usize = 16;
 pub enum Event {
     /// pid, monotonic ns
     Exec(i32, u64),
-    /// pid, the raw wait status
-    Exit(i32, u32),
+    /// pid, the raw wait status, monotonic ns
+    Exit(i32, u32, u64),
     /// a new thread: its tid, the tgid it joined
     Thread(i32, i32),
     /// a thread that isn't its group's leader exited: tid, tgid
@@ -180,7 +182,7 @@ fn parse_one(m: &[u8]) -> Option<Event> {
         PROC_EVENT_EXEC => (pid == tgid).then_some(Event::Exec(pid, ts)),
         // a leader's exit isn't its process's end while another thread
         // lives, so threads' exits are kept apart, not dropped
-        PROC_EVENT_EXIT if pid == tgid => Some(Event::Exit(pid, u32_at(ev, EV_HEAD + 8)?)),
+        PROC_EVENT_EXIT if pid == tgid => Some(Event::Exit(pid, u32_at(ev, EV_HEAD + 8)?, ts)),
         PROC_EVENT_EXIT => Some(Event::ThreadExit(pid, tgid)),
         _ => None,
     }
@@ -336,6 +338,53 @@ pub fn init_gone(status: Result<&[u8], std::io::ErrorKind>, init: i32) -> Option
     Some(threads == 1 && (state == "Z" || state == "X"))
 }
 
+/// pids with an exec left out as guest init's, at most
+pub const LEFT_OUT_MAX: usize = 65_536;
+
+/// with --job-ns: execs left out as guest init's on /proc's word, by pid,
+/// until that pid's next exit. the word is read when the listener gets to
+/// the exec, which under a backlog is long after it, and by then the pid
+/// can be another process's: a job process can exec and exit and its pid go
+/// to one of guest init's. the kernel sends a process's exit before its pid
+/// is free, and the first exit of a pid after its exec is that process's
+/// own. so an exit stamped before the read means the read may have been of
+/// another process, and the execs on that word count as lost. one stamped
+/// after means the pid was still the exec's own when it was read
+#[derive(Debug, Default)]
+pub struct LeftOut {
+    /// pid: the last read's monotonic ns, the execs left out on it
+    by_pid: std::collections::HashMap<i32, (u64, u64)>,
+}
+
+impl LeftOut {
+    /// an exec of PID left out on a read that was done by READ_NS. false
+    /// when there's no room to hold it: then it can't be left out
+    pub fn add(&mut self, pid: i32, read_ns: u64) -> bool {
+        if self.by_pid.len() >= LEFT_OUT_MAX && !self.by_pid.contains_key(&pid) {
+            return false;
+        }
+        let e = self.by_pid.entry(pid).or_insert((0, 0));
+        e.0 = e.0.max(read_ns);
+        e.1 += 1;
+        true
+    }
+
+    /// PID's process exited at TS: how many of its left out execs were on
+    /// a read that may not have been of it
+    pub fn exit(&mut self, pid: i32, ts: u64) -> u64 {
+        match self.by_pid.remove(&pid) {
+            Some((read, n)) if ts <= read => n,
+            _ => 0,
+        }
+    }
+
+    /// the job's namespace is over: every process in it has exited, and
+    /// with it every exit that could show one of its execs was misread
+    pub fn clear(&mut self) {
+        self.by_pid.clear();
+    }
+}
+
 /// what /proc had on a process right after its exec
 #[derive(Debug, Default, PartialEq)]
 pub struct Exec {
@@ -403,6 +452,192 @@ fn end_path(out: &OsString) -> OsString {
     p
 }
 
+/// what the listener reads about a process. /proc on linux, a stand-in in
+/// the tests, where the pid's occupant can change between exec and read
+pub trait ProcView {
+    /// whether PID's pid namespace, as read now, is the listener's own.
+    /// false when it can't be read
+    fn in_own_ns(&self, pid: i32) -> bool;
+    /// what's there on PID now, and its NSpid. a process already gone gives
+    /// what's left, down to nothing
+    fn look(&self, pid: i32) -> (Exec, Vec<i32>);
+    /// /proc/PID/status as read now
+    fn status(&self, pid: i32) -> Result<Vec<u8>, std::io::ErrorKind>;
+    /// the monotonic clock the kernel stamps events with, in ns
+    fn now_ns(&self) -> u64;
+}
+
+/// OUT, buffered, with the size cap and the flush rule
+pub struct Out<W: Write> {
+    w: BufWriter<W>,
+    bytes: u64,
+    /// the size cap was hit or a write failed: nothing more is written
+    full: bool,
+    unflushed: usize,
+    flushed_at: Instant,
+}
+
+impl<W: Write> Out<W> {
+    pub fn new(w: W) -> Self {
+        Out {
+            w: BufWriter::with_capacity(64 << 10, w),
+            bytes: 0,
+            full: false,
+            unflushed: 0,
+            flushed_at: Instant::now(),
+        }
+    }
+
+    /// false when the line wasn't written
+    fn line(&mut self, s: &str) -> bool {
+        if self.full || self.bytes + s.len() as u64 > FILE_MAX {
+            self.full = true;
+            return false;
+        }
+        if self.w.write_all(s.as_bytes()).is_err() {
+            self.full = true;
+            return false;
+        }
+        self.bytes += s.len() as u64;
+        self.unflushed += 1;
+        if self.unflushed >= FLUSH_LINES {
+            self.flush();
+        }
+        true
+    }
+
+    pub fn flush(&mut self) {
+        let _ = self.w.flush();
+        self.unflushed = 0;
+        self.flushed_at = Instant::now();
+    }
+
+    /// the once a second part, called between polls
+    pub fn tick(&mut self) {
+        if self.unflushed > 0 && self.flushed_at.elapsed() >= Duration::from_secs(1) {
+            self.flush();
+        }
+    }
+}
+
+/// the listener's state, fed one event at a time in the kernel's order
+pub struct State<W: Write, P: ProcView> {
+    pub out: Out<W>,
+    pub counts: Counts,
+    /// pids with an X line, so only their exits get a Q line
+    listed: HashSet<i32>,
+    start_ns: u64,
+    me: i32,
+    /// --job-ns: execs in the listener's own pid namespace are init's
+    job_ns: bool,
+    job: JobNs,
+    left_out: LeftOut,
+    proc: P,
+}
+
+impl<W: Write, P: ProcView> State<W, P> {
+    pub fn new(out: Out<W>, proc: P, me: i32, start_ns: u64, job_ns: bool) -> Self {
+        State {
+            out,
+            counts: Counts::default(),
+            listed: HashSet::new(),
+            start_ns,
+            me,
+            job_ns,
+            job: JobNs::default(),
+            left_out: LeftOut::default(),
+            proc,
+        }
+    }
+
+    pub fn event(&mut self, e: Event) {
+        match e {
+            Event::Exec(pid, _) | Event::Exit(pid, ..) if pid == self.me => {}
+            Event::Exec(..) if self.job.over() => {}
+            Event::Exec(pid, _) if self.job_ns && self.proc.in_own_ns(pid) => {
+                // before the job's pid 1 nothing is the job's anyway. after
+                // it, the word is only good if the pid hadn't changed hands
+                // by the read, which the pid's next exit shows
+                let read = self.proc.now_ns();
+                if self.job.seen() && !self.left_out.add(pid, read) {
+                    self.counts.lost += 1;
+                }
+            }
+            Event::Exec(pid, ts) => {
+                // before the job's pid 1 has come, only to see if it's
+                // this one: nothing earlier is the job's
+                let mut seen = None;
+                if self.job_ns && !self.job.seen() {
+                    let (e, nspid) = self.proc.look(pid);
+                    self.job.exec(pid, &nspid);
+                    if !self.job.seen() {
+                        return;
+                    }
+                    seen = Some(e);
+                } else {
+                    self.job.exec(pid, &[]);
+                }
+                self.counts.started += 1;
+                if self.counts.listed >= LISTED_MAX as u64 || self.out.full {
+                    self.counts.not_listed += 1;
+                    return;
+                }
+                // the kernel stamps events with the monotonic clock, so
+                // T is when the exec happened, not when we got to it
+                let t = Duration::from_nanos(ts.saturating_sub(self.start_ns));
+                let e = seen.unwrap_or_else(|| self.proc.look(pid).0);
+                let line = x_line(t, pid, &e);
+                if self.out.line(&line) {
+                    self.counts.listed += 1;
+                    if self.listed.len() < LISTED_MAX {
+                        self.listed.insert(pid);
+                    }
+                } else {
+                    self.counts.not_listed += 1;
+                }
+            }
+            Event::Exit(pid, status, ts) => {
+                self.counts.lost += self.left_out.exit(pid, ts);
+                self.job_exit(pid, pid);
+                if self.listed.remove(&pid) {
+                    self.out.line(&q_line(pid, status));
+                }
+            }
+            Event::Thread(tid, tgid) => self.job.thread(tid, tgid),
+            Event::ThreadExit(tid, tgid) => self.job_exit(tid, tgid),
+        }
+    }
+
+    /// the last thread of the job's pid 1 by the events: the end only
+    /// if /proc says the group is gone too
+    fn job_exit(&mut self, tid: i32, tgid: i32) {
+        if !self.job.exit(tid, tgid) {
+            return;
+        }
+        let Some(init) = self.job.init() else {
+            return;
+        };
+        let status = self.proc.status(init);
+        let gone = init_gone(status.as_deref().map_err(|e| *e), init);
+        self.job.end(gone);
+        if self.job.over() {
+            self.left_out.clear();
+        }
+    }
+
+    /// after the last event: the counts as they go in OUT.end
+    pub fn finish(&mut self) -> &Counts {
+        // the job's pid 1 never came, or its exec went by unread: what was
+        // left out as before the job may have been the job's. or its end
+        // was never shown: what came after may not all be guest init's
+        if self.job_ns && !self.job.over() {
+            self.counts.lost += 1;
+        }
+        self.out.flush();
+        &self.counts
+    }
+}
+
 fn usage() -> ExitCode {
     eprintln!("usage: burner-guest procs [--job-ns] OUT");
     ExitCode::from(2)
@@ -431,15 +666,13 @@ pub fn main(args: &[OsString]) -> ExitCode {
 #[cfg(target_os = "linux")]
 pub(crate) mod linux {
     use super::*;
-    use std::collections::HashSet;
     use std::ffi::OsStr;
     use std::fs::{File, OpenOptions};
-    use std::io::{BufWriter, Read, Write};
+    use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Instant;
 
     /// set by SIGTERM and SIGINT, read by the loop between polls
     static STOP: AtomicBool = AtomicBool::new(false);
@@ -581,152 +814,52 @@ pub(crate) mod linux {
         Ok(v)
     }
 
-    /// what /proc still has on PID, and its NSpid. a process already gone
-    /// gives what's left, down to nothing
-    fn look(pid: i32) -> (Exec, Vec<i32>) {
-        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
-            .ok()
-            .map(|p| p.as_os_str().as_bytes().to_vec())
-            .filter(|p| !p.is_empty() && p.len() <= EXE_MAX);
-        let cmdline = read_capped(&format!("/proc/{pid}/cmdline"), CMDLINE_MAX).unwrap_or_default();
-        let status = read_capped(&format!("/proc/{pid}/status"), 16 << 10).unwrap_or_default();
-        let (ppid, uid) = parse_status(&status);
-        let e = Exec {
-            ppid,
-            uid,
-            exe,
-            cmdline,
-        };
-        (e, parse_nspid(&status))
-    }
-
-    /// OUT, buffered, with the size cap and the flush rule
-    struct Out {
-        w: BufWriter<File>,
-        bytes: u64,
-        /// the size cap was hit or a write failed: nothing more is written
-        full: bool,
-        unflushed: usize,
-        flushed_at: Instant,
-    }
-
-    impl Out {
-        /// false when the line wasn't written
-        fn line(&mut self, s: &str) -> bool {
-            if self.full || self.bytes + s.len() as u64 > FILE_MAX {
-                self.full = true;
-                return false;
-            }
-            if self.w.write_all(s.as_bytes()).is_err() {
-                self.full = true;
-                return false;
-            }
-            self.bytes += s.len() as u64;
-            self.unflushed += 1;
-            if self.unflushed >= FLUSH_LINES {
-                self.flush();
-            }
-            true
-        }
-
-        fn flush(&mut self) {
-            let _ = self.w.flush();
-            self.unflushed = 0;
-            self.flushed_at = Instant::now();
-        }
-
-        /// the once a second part, called between polls
-        fn tick(&mut self) {
-            if self.unflushed > 0 && self.flushed_at.elapsed() >= Duration::from_secs(1) {
-                self.flush();
-            }
-        }
-    }
-
-    struct State {
-        out: Out,
-        counts: Counts,
-        /// pids with an X line, so only their exits get a Q line
-        listed: HashSet<i32>,
-        start_ns: u64,
-        me: i32,
+    /// /proc as the listener sees it
+    pub(crate) struct Proc {
         /// with --job-ns: this pid namespace's link, whose execs are init's
         own_ns: Option<std::path::PathBuf>,
-        job: JobNs,
     }
 
-    impl State {
-        fn event(&mut self, e: Event) {
-            match e {
-                Event::Exec(pid, _) | Event::Exit(pid, _) if pid == self.me => {}
-                Event::Exec(..) if self.job.over() => {}
-                Event::Exec(pid, _)
-                    if self.own_ns.as_ref().is_some_and(|ns| {
-                        std::fs::read_link(format!("/proc/{pid}/ns/pid")).is_ok_and(|l| l == *ns)
-                    }) => {}
-                Event::Exec(pid, ts) => {
-                    // before the job's pid 1 has come, only to see if it's
-                    // this one: nothing earlier is the job's
-                    let mut seen = None;
-                    if self.own_ns.is_some() && !self.job.seen() {
-                        let (e, nspid) = look(pid);
-                        self.job.exec(pid, &nspid);
-                        if !self.job.seen() {
-                            return;
-                        }
-                        seen = Some(e);
-                    } else {
-                        self.job.exec(pid, &[]);
-                    }
-                    self.counts.started += 1;
-                    if self.counts.listed >= LISTED_MAX as u64 || self.out.full {
-                        self.counts.not_listed += 1;
-                        return;
-                    }
-                    // the kernel stamps events with the monotonic clock, so
-                    // T is when the exec happened, not when we got to it
-                    let t = Duration::from_nanos(ts.saturating_sub(self.start_ns));
-                    let e = seen.unwrap_or_else(|| look(pid).0);
-                    let line = x_line(t, pid, &e);
-                    if self.out.line(&line) {
-                        self.counts.listed += 1;
-                        if self.listed.len() < LISTED_MAX {
-                            self.listed.insert(pid);
-                        }
-                    } else {
-                        self.counts.not_listed += 1;
-                    }
-                }
-                Event::Exit(pid, status) => {
-                    self.job_exit(pid, pid);
-                    if self.listed.remove(&pid) {
-                        self.out.line(&q_line(pid, status));
-                    }
-                }
-                Event::Thread(tid, tgid) => self.job.thread(tid, tgid),
-                Event::ThreadExit(tid, tgid) => self.job_exit(tid, tgid),
-            }
+    impl ProcView for Proc {
+        fn in_own_ns(&self, pid: i32) -> bool {
+            self.own_ns.as_ref().is_some_and(|ns| {
+                std::fs::read_link(format!("/proc/{pid}/ns/pid")).is_ok_and(|l| l == *ns)
+            })
         }
 
-        /// the last thread of the job's pid 1 by the events: the end only
-        /// if /proc says the group is gone too
-        fn job_exit(&mut self, tid: i32, tgid: i32) {
-            if !self.job.exit(tid, tgid) {
-                return;
-            }
-            let Some(init) = self.job.init() else {
-                return;
+        fn look(&self, pid: i32) -> (Exec, Vec<i32>) {
+            let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .map(|p| p.as_os_str().as_bytes().to_vec())
+                .filter(|p| !p.is_empty() && p.len() <= EXE_MAX);
+            let cmdline =
+                read_capped(&format!("/proc/{pid}/cmdline"), CMDLINE_MAX).unwrap_or_default();
+            let status = read_capped(&format!("/proc/{pid}/status"), 16 << 10).unwrap_or_default();
+            let (ppid, uid) = parse_status(&status);
+            let e = Exec {
+                ppid,
+                uid,
+                exe,
+                cmdline,
             };
-            let status = read_capped(&format!("/proc/{init}/status"), 16 << 10);
-            let gone = init_gone(status.as_deref().map_err(|e| e.kind()), init);
-            self.job.end(gone);
+            (e, parse_nspid(&status))
+        }
+
+        fn status(&self, pid: i32) -> Result<Vec<u8>, std::io::ErrorKind> {
+            read_capped(&format!("/proc/{pid}/status"), 16 << 10).map_err(|e| e.kind())
+        }
+
+        fn now_ns(&self) -> u64 {
+            mono_ns()
         }
     }
+
+    type St = State<File, Proc>;
 
     /// reads until the socket is empty. `last`: the final pass after
     /// SIGTERM, which reads on until its deadline, then counts a loss: a
     /// process still making events can't hold the end up
-    fn drain(fd: &OwnedFd, st: &mut State, buf: &mut [u8], last: Option<Instant>) {
+    fn drain(fd: &OwnedFd, st: &mut St, buf: &mut [u8], last: Option<Instant>) {
         loop {
             match last {
                 None if STOP.load(Ordering::Relaxed) => return,
@@ -790,24 +923,17 @@ pub(crate) mod linux {
                 return ExitCode::from(1);
             }
         };
-        let mut st = State {
-            out: Out {
-                w: BufWriter::with_capacity(64 << 10, file),
-                bytes: 0,
-                full: false,
-                unflushed: 0,
-                flushed_at: Instant::now(),
-            },
-            counts: Counts::default(),
-            listed: HashSet::new(),
-            start_ns,
-            // SAFETY: getpid can't fail
-            me: unsafe { libc::getpid() },
+        let proc = Proc {
             own_ns: job_ns
                 .then(|| std::fs::read_link("/proc/self/ns/pid").ok())
                 .flatten(),
-            job: JobNs::default(),
         };
+        // SAFETY: getpid can't fail
+        let me = unsafe { libc::getpid() };
+        // with --job-ns and no link to go by, nothing can be told apart
+        // from init's: every exec counts, and the end is never shown
+        let job_ns = job_ns && proc.own_ns.is_some();
+        let mut st = State::new(Out::new(file), proc, me, start_ns, job_ns);
         let mut buf = vec![0u8; 16 << 10];
         // subscribed: guest init waits for this before it starts the job,
         // so no exec of the job's comes before the listener is there
@@ -853,14 +979,8 @@ pub(crate) mod linux {
                 break;
             }
         }
-        // the job's pid 1 never came, or its exec went by unread: what was
-        // left out as before the job may have been the job's. or its end
-        // was never shown: what came after may not all be guest init's
-        if st.own_ns.is_some() && !st.job.over() {
-            st.counts.lost += 1;
-        }
-        st.out.flush();
-        write_end(out, &end_line(&st.counts, started.elapsed()));
+        let counts = st.finish();
+        write_end(out, &end_line(counts, started.elapsed()));
         ExitCode::SUCCESS
     }
 }
@@ -909,7 +1029,7 @@ mod tests {
         );
         assert_eq!(
             parse(&msg(PROC_EVENT_EXIT, 42, 42, &[256, 17, 1, 1])),
-            [Event::Exit(42, 256)]
+            [Event::Exit(42, 256, 5_000_000_000)]
         );
         // a thread's exit is kept apart, its exec can't be
         assert_eq!(parse(&msg(PROC_EVENT_EXEC, 43, 42, &[])), []);
@@ -1005,7 +1125,7 @@ mod tests {
                     j.thread(tid, tgid);
                     false
                 }
-                Event::Exit(pid, _) => j.exit(pid, pid),
+                Event::Exit(pid, ..) => j.exit(pid, pid),
                 Event::ThreadExit(tid, tgid) => j.exit(tid, tgid),
             };
             if last {
@@ -1064,7 +1184,7 @@ mod tests {
         j.exec(373, &[373, 1]);
         feed(
             &mut j,
-            &[Event::Thread(374, 373), Event::Exit(373, 0)],
+            &[Event::Thread(374, 373), Event::Exit(373, 0, 0)],
             Some(true),
         );
         assert!(!j.over(), "a thread of pid 1 is still there");
@@ -1093,7 +1213,7 @@ mod tests {
         for says in [Some(false), None] {
             let mut j = JobNs::default();
             j.exec(373, &[373, 1]);
-            feed(&mut j, &[Event::Exit(373, 0)], says);
+            feed(&mut j, &[Event::Exit(373, 0, 0)], says);
             assert!(!j.over(), "{says:?}");
         }
 
@@ -1104,12 +1224,12 @@ mod tests {
             j.exec(373, &[373, 1]);
             j.thread(374, 373);
             let ev = if leader_first {
-                [Event::Exit(373, 9), Event::Exec(373, 0)]
+                [Event::Exit(373, 9, 0), Event::Exec(373, 0)]
             } else {
-                [Event::Exec(373, 0), Event::Exit(373, 9)]
+                [Event::Exec(373, 0), Event::Exit(373, 9, 0)]
             };
             feed(&mut j, &ev, Some(true));
-            feed(&mut j, &[Event::Exit(373, 0)], Some(true));
+            feed(&mut j, &[Event::Exit(373, 0, 0)], Some(true));
             assert!(!j.over(), "leader first: {leader_first}");
         }
     }
@@ -1185,5 +1305,167 @@ mod tests {
             ..e
         };
         assert!(x_line(Duration::from_secs(99_999), i32::MAX, &e).len() < 20 << 10);
+    }
+
+    /// /proc as the listener would find it, set by the test between events.
+    /// pid: in the listener's own namespace, NSpid
+    #[derive(Default)]
+    struct FakeProc {
+        procs: std::collections::HashMap<i32, (bool, Vec<i32>)>,
+        /// when the listener reads, monotonic ns
+        now: u64,
+    }
+
+    impl ProcView for FakeProc {
+        fn in_own_ns(&self, pid: i32) -> bool {
+            self.procs.get(&pid).is_some_and(|p| p.0)
+        }
+        fn look(&self, pid: i32) -> (Exec, Vec<i32>) {
+            let nspid = self
+                .procs
+                .get(&pid)
+                .map(|p| p.1.clone())
+                .unwrap_or_default();
+            (Exec::default(), nspid)
+        }
+        fn status(&self, pid: i32) -> Result<Vec<u8>, std::io::ErrorKind> {
+            let (_, nspid) = self.procs.get(&pid).ok_or(std::io::ErrorKind::NotFound)?;
+            let ns: Vec<String> = nspid.iter().map(|n| n.to_string()).collect();
+            Ok(format!("State:\tS\nNSpid:\t{}\nThreads:\t1\n", ns.join("\t")).into_bytes())
+        }
+        fn now_ns(&self) -> u64 {
+            self.now
+        }
+    }
+
+    type Fed = State<Vec<u8>, FakeProc>;
+
+    /// a --job-ns listener (pid 99) that has seen the job's pid 1, 373
+    fn listener() -> Fed {
+        let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, true);
+        st.proc.procs.insert(373, (false, vec![373, 1]));
+        st.event(Event::Exec(373, 10));
+        assert!(st.job.seen());
+        st
+    }
+
+    /// the job's pid 1 goes at TS, and with it the namespace
+    fn job_ends(st: &mut Fed, ts: u64) {
+        st.proc.procs.remove(&373);
+        st.event(Event::Exit(373, 0, ts));
+        assert!(st.job.over());
+    }
+
+    fn x_lines(st: &mut Fed) -> usize {
+        st.out.flush();
+        st.out
+            .w
+            .get_ref()
+            .split(|c| *c == b'\n')
+            .filter(|l| l.starts_with(b"X "))
+            .count()
+    }
+
+    #[test]
+    fn a_job_exec_whose_pid_went_to_init_before_the_read_isnt_dropped() {
+        // under a backlog: a job process, 380, execs at 20 and exits at 30.
+        // by the time the listener gets to its exec (100) the pid is one of
+        // guest init's processes
+        let mut st = listener();
+        st.proc.procs.insert(380, (true, vec![380]));
+        st.proc.now = 100;
+        st.event(Event::Exec(380, 20));
+        st.event(Event::Exit(380, 0, 30));
+        job_ends(&mut st, 40);
+        let c = st.finish();
+        assert_eq!((c.started, c.lost), (1, 1), "the exec can't be vouched for");
+
+        // the same pid's exec read while it was still guest init's own: its
+        // exit comes after the read, so the word holds
+        let mut st = listener();
+        st.proc.procs.insert(390, (true, vec![390]));
+        st.proc.now = 100;
+        st.event(Event::Exec(390, 50));
+        st.event(Event::Exit(390, 0, 150));
+        // one of init's still there at the end, with no exit at all
+        st.proc.procs.insert(391, (true, vec![391]));
+        st.event(Event::Exec(391, 60));
+        job_ends(&mut st, 200);
+        let c = st.finish();
+        assert_eq!((c.started, c.lost), (1, 0));
+        assert_eq!(x_lines(&mut st), 1);
+
+        // an exit stamped the very ns of the read is taken as before it
+        let mut st = listener();
+        st.proc.procs.insert(380, (true, vec![380]));
+        st.proc.now = 100;
+        st.event(Event::Exec(380, 20));
+        st.event(Event::Exit(380, 0, 100));
+        job_ends(&mut st, 200);
+        assert_eq!(st.finish().lost, 1);
+
+        // a process that execs twice and exits between the two reads: both
+        // execs were on its pid when they happened, the second read may not be
+        let mut st = listener();
+        st.proc.procs.insert(380, (true, vec![380]));
+        st.proc.now = 100;
+        st.event(Event::Exec(380, 20));
+        st.proc.now = 300;
+        st.event(Event::Exec(380, 25));
+        st.event(Event::Exit(380, 0, 200));
+        job_ends(&mut st, 400);
+        assert_eq!(st.finish().lost, 2);
+    }
+
+    #[test]
+    fn only_execs_left_out_in_the_jobs_window_are_held() {
+        // before the job's pid 1: init's, whatever the pid does after
+        let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, true);
+        st.proc.procs.insert(370, (true, vec![370]));
+        st.proc.now = 100;
+        st.event(Event::Exec(370, 5));
+        st.event(Event::Exit(370, 0, 6));
+        st.proc.procs.insert(373, (false, vec![373, 1]));
+        st.event(Event::Exec(373, 10));
+        // after its end: every process in the namespace has exited before
+        // the end's event, so an exit after it is no job process's
+        st.proc.procs.insert(380, (true, vec![380]));
+        st.event(Event::Exec(380, 20));
+        job_ends(&mut st, 30);
+        st.event(Event::Exit(380, 0, 31));
+        st.event(Event::Exec(381, 40));
+        st.event(Event::Exit(381, 0, 41));
+        let c = st.finish();
+        assert_eq!((c.started, c.lost), (1, 0));
+
+        // without --job-ns nothing is left out
+        let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, false);
+        st.proc.procs.insert(380, (true, vec![380]));
+        st.event(Event::Exec(380, 20));
+        st.event(Event::Exit(380, 0, 30));
+        let c = st.finish();
+        assert_eq!((c.started, c.lost), (1, 0));
+    }
+
+    #[test]
+    fn left_out() {
+        let mut l = LeftOut::default();
+        assert!(l.add(5, 100));
+        assert_eq!(l.exit(5, 99), 1);
+        // the exit took it: a second one is the next process's
+        assert_eq!(l.exit(5, 99), 0);
+        assert!(l.add(5, 100));
+        assert_eq!(l.exit(5, 101), 0);
+        assert!(l.add(5, 100));
+        l.clear();
+        assert_eq!(l.exit(5, 1), 0);
+        // full: a new pid can't be held, one already held can
+        for p in 0..LEFT_OUT_MAX as i32 {
+            assert!(l.add(p, 10));
+        }
+        assert!(!l.add(-1, 10));
+        assert!(l.add(7, 20));
+        assert_eq!(l.exit(7, 15), 2);
+        assert!(l.add(-1, 10));
     }
 }
