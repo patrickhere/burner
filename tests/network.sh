@@ -890,7 +890,28 @@ fi
 # the forward reaches the VM's port with the printed name and nothing else,
 # shows in burner ls while it's open, and is gone with the run: the port,
 # the ls column and the filter's element. a server on 0.0.0.0:8000 in the VM
-srv='echo "guest-ip $(ip -4 -o addr show scope global | awk "{print \$4; exit}")"; echo "guest-gw $(ip -4 route show default | awk "{print \$3; exit}")"; echo exposed-ok > /tmp/index.html; cd /tmp; if command -v python3 >/dev/null; then python3 -m http.server 8000 >/dev/null 2>&1 & else busybox httpd -f -p 8000 -h /tmp & fi; sleep 40'
+# alpine's busybox has no httpd, its nc runs this for each connection
+ncsrv=$(cat <<'SH'
+#!/bin/sh
+while read -r l; do [ "$l" = "$(printf '\r')" ] && break; done
+printf 'HTTP/1.0 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nexposed-ok\n'
+SH
+)
+srv='echo "guest-ip $(ip -4 -o addr show scope global | awk "{print \$4; exit}")"; echo "guest-gw $(ip -4 route show default | awk "{print \$3; exit}")"; echo exposed-ok > /tmp/index.html; cd /tmp; if command -v python3 >/dev/null; then python3 -m http.server 8000 >/dev/null 2>&1 & else echo '"$(printf '%s\n' "$ncsrv" | base64 | tr -d '\n')"' | base64 -d > /tmp/srv; chmod 755 /tmp/srv; busybox nc -lk -p 8000 -e /tmp/srv & fi; sleep 40'
+# a witness of its own counts every packet to port 8000 in the VM subnet by
+# the interface it really leaves by (postrouting, after any rerouting): the
+# forward's connections must go out a tap and never the uplink, where
+# burner's own policy rule sends anything from the VM subnet
+sub=$(sudo burner config | sed -n 's/^subnet = "\(.*\)"$/\1/p')
+sudo nft -f - <<NFT
+table inet burner_test_expose {
+    chain post {
+        type filter hook postrouting priority -300; policy accept;
+        ip daddr ${sub:-172.29.217.0/24} tcp dport 8000 oifname "bn*" counter
+        ip daddr ${sub:-172.29.217.0/24} tcp dport 8000 oifname != "bn*" counter
+    }
+}
+NFT
 sudo burner run --img "$IMG" --net web --ttl 90s --expose 8000 -- "$srv" </dev/null > "$T/ex.out" 2> "$T/ex.err" &
 expid=$!
 for _ in $(seq 60); do grep -q '^burner: forwarding ' "$T/ex.err" && break; sleep 1; done
@@ -908,6 +929,12 @@ listen=$(ss -Htln "sport = :$eport" | awk '{print $4}')
 [ -n "$eport" ] && [ "$got" = exposed-ok ] && [ "$wrong" = 403 ] && [ "$ls_has" = 1 ] && [ "$listen" = "127.0.0.1:$eport" ] \
   && ok "--expose: the printed name gets to the VM's port, 127.0.0.1 gets a 403, burner ls shows it, it listens on loopback only" \
   || bad "--expose" "port=$eport got=$(printf %s "$got" | head -c 80) wrong=$wrong ls=$ls_has listen=$listen $(head -c 300 "$T/ex.err")"
+wit=$(sudo nft list chain inet burner_test_expose post | sed -n 's/.*oifname \(!= \)\{0,1\}"bn\*" counter packets \([0-9]*\) .*/\2/p' | tr '\n' ' ')
+sudo nft delete table inet burner_test_expose
+read -r on_tap off_tap <<< "$wit"
+[ "${on_tap:-0}" -gt 0 ] && [ "${off_tap:-x}" = 0 ] \
+  && ok "--expose: the forward's packets go out the VM's tap, none out the uplink or anywhere else ($on_tap on the tap)" \
+  || bad "--expose route" "on the tap=${on_tap:-?} elsewhere=${off_tap:-?}"
 # the secret is the only way in: a local user who dials the VM's own
 # address and port gets nothing back (only burner run's marked sockets
 # get replies), and the printed name still works after

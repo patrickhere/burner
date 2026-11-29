@@ -181,45 +181,62 @@ impl Drop for Forward {
     }
 }
 
-/// linux: straight to the guest over its tap. the source is the tap's own
-/// address, and the socket carries burner's mark: the filter lets back in
-/// only the replies to connections with both, so another local process
-/// dialing the guest itself gets nothing
+/// linux: straight to the guest over its tap. the socket is bound to the
+/// tap and to the tap's own address, and carries burner's mark: the filter
+/// lets back in only the replies to connections with all three, so another
+/// local process dialing the guest itself gets nothing. bound to the tap,
+/// the connection can't leave by any other interface, whatever the routing
+/// says: burner's own rule sends what comes from the VM subnet out the
+/// uplink, and so would an unbound socket's packets from the gateway
 #[cfg(target_os = "linux")]
-pub fn linux_connect(guest: std::net::Ipv4Addr, port: u16) -> Connect {
+pub fn linux_connect(s: &crate::net::Slot, port: u16) -> Connect {
+    let (tap, host, guest) = (s.tap.clone(), s.host, s.guest);
     Arc::new(move || {
-        let s = marked_connect(guest, port, crate::net::EXPOSE_MARK, Duration::from_secs(5))?;
+        let s = tap_connect(
+            &tap,
+            host,
+            guest,
+            port,
+            crate::net::EXPOSE_MARK,
+            Duration::from_secs(5),
+        )?;
         let _ = s.set_nodelay(true);
         Ok(Box::new(s) as Box<dyn Duplex>)
     })
 }
 
-/// a tcp connection whose packets carry SO_MARK `mark` from its first
-/// SYN, given `wait` to connect. setting the mark takes CAP_NET_ADMIN
+/// a tcp connection out `dev` only, from `src`, whose packets carry SO_MARK
+/// `mark` from its first SYN, given `wait` to connect. the mark and the
+/// device take CAP_NET_ADMIN and CAP_NET_RAW
 #[cfg(target_os = "linux")]
-fn marked_connect(
+fn tap_connect(
+    dev: &str,
+    src: std::net::Ipv4Addr,
     ip: std::net::Ipv4Addr,
     port: u16,
     mark: u32,
     wait: Duration,
 ) -> io::Result<TcpStream> {
     use std::os::fd::{FromRawFd, OwnedFd};
-    fn opt<T>(fd: i32, name: i32, v: &T) -> io::Result<()> {
-        // SAFETY: v lives across the call and the length is its own
-        let r = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                name,
-                (v as *const T).cast(),
-                std::mem::size_of::<T>() as libc::socklen_t,
-            )
-        };
+    fn opt(fd: i32, name: i32, v: *const libc::c_void, len: usize) -> io::Result<()> {
+        // SAFETY: v points at len bytes the caller holds across the call
+        let r = unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, name, v, len as libc::socklen_t) };
         if r != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
+    fn sa(ip: std::net::Ipv4Addr, port: u16) -> libc::sockaddr_in {
+        libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: port.to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from(ip).to_be(),
+            },
+            sin_zero: [0; 8],
+        }
+    }
+    let sl = std::mem::size_of::<libc::sockaddr_in>();
     // SAFETY: socket() makes a new fd, owned right after
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -227,29 +244,28 @@ fn marked_connect(
     }
     // SAFETY: fd is ours and open
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    opt(fd, libc::SO_MARK, &mark)?;
+    opt(fd, libc::SO_MARK, (&mark as *const u32).cast(), 4)?;
+    opt(fd, libc::SO_BINDTODEVICE, dev.as_ptr().cast(), dev.len())?;
+    let from = sa(src, 0);
+    // SAFETY: from is a whole sockaddr_in and the length is its own
+    if unsafe { libc::bind(fd, (&from as *const libc::sockaddr_in).cast(), sl as _) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     // a blocking connect gives up after SO_SNDTIMEO
     let tv = |d: Duration| libc::timeval {
         tv_sec: d.as_secs() as _,
         tv_usec: d.subsec_micros() as _,
     };
-    opt(fd, libc::SO_SNDTIMEO, &tv(wait))?;
-    let sa = libc::sockaddr_in {
-        sin_family: libc::AF_INET as libc::sa_family_t,
-        sin_port: port.to_be(),
-        sin_addr: libc::in_addr {
-            s_addr: u32::from(ip).to_be(),
-        },
-        sin_zero: [0; 8],
-    };
-    // SAFETY: sa is a whole sockaddr_in and the length is its own
-    let r = unsafe {
-        libc::connect(
-            fd,
-            (&sa as *const libc::sockaddr_in).cast(),
-            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-        )
-    };
+    let len = std::mem::size_of::<libc::timeval>();
+    opt(
+        fd,
+        libc::SO_SNDTIMEO,
+        (&tv(wait) as *const libc::timeval).cast(),
+        len,
+    )?;
+    let to = sa(ip, port);
+    // SAFETY: to is a whole sockaddr_in and the length is its own
+    let r = unsafe { libc::connect(fd, (&to as *const libc::sockaddr_in).cast(), sl as _) };
     if r != 0 {
         let e = io::Error::last_os_error();
         return Err(match e.raw_os_error() {
@@ -257,7 +273,12 @@ fn marked_connect(
             _ => e,
         });
     }
-    opt(fd, libc::SO_SNDTIMEO, &tv(Duration::ZERO))?;
+    opt(
+        fd,
+        libc::SO_SNDTIMEO,
+        (&tv(Duration::ZERO) as *const libc::timeval).cast(),
+        len,
+    )?;
     Ok(TcpStream::from(owned))
 }
 
@@ -601,38 +622,47 @@ mod tests {
     }
 
     /// the forward's sockets carry burner's mark from the start, which is
-    /// what the filter lets replies in by. only root may set one: anyone
-    /// else is refused, never handed an unmarked socket
+    /// what the filter lets replies in by, and are bound to the tap and its
+    /// address, so they leave by the tap or not at all. only root may set
+    /// either: anyone else is refused, never handed a socket without them
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_sockets_carry_the_mark() {
+        use std::net::Ipv4Addr;
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        let got = marked_connect(
-            std::net::Ipv4Addr::LOCALHOST,
-            port,
-            crate::net::EXPOSE_MARK,
-            Duration::from_secs(5),
-        );
+        let src = Ipv4Addr::new(127, 0, 0, 2);
+        let mark = crate::net::EXPOSE_MARK;
+        let wait = Duration::from_secs(5);
+        let got = tap_connect("lo", src, Ipv4Addr::LOCALHOST, port, mark, wait);
         // SAFETY: geteuid can't fail
         if unsafe { libc::geteuid() } != 0 {
             assert_eq!(got.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
             return;
         }
         let s = got.unwrap();
-        let mut mark: u32 = 0;
-        let mut len = std::mem::size_of::<u32>() as libc::socklen_t;
-        // SAFETY: mark and len are ours and sized
-        let r = unsafe {
-            libc::getsockopt(
-                s.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_MARK,
-                (&mut mark as *mut u32).cast(),
-                &mut len,
-            )
+        let get = |name: i32, buf: &mut [u8]| {
+            let mut len = buf.len() as libc::socklen_t;
+            // SAFETY: buf and len are ours and sized
+            let r = unsafe {
+                libc::getsockopt(
+                    s.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    name,
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(r, 0);
+            buf[..len as usize].to_vec()
         };
-        assert_eq!((r, mark), (0, crate::net::EXPOSE_MARK));
+        let mut m = [0u8; 4];
+        assert_eq!(get(libc::SO_MARK, &mut m), mark.to_ne_bytes());
+        let mut dev = [0u8; 16];
+        let dev = get(libc::SO_BINDTODEVICE, &mut dev);
+        assert_eq!(dev.split(|&b| b == 0).next().unwrap(), b"lo");
+        // from the address it was given, not the one routing would pick
+        assert_eq!(s.local_addr().unwrap().ip(), src);
         assert!(l.accept().is_ok());
     }
 }

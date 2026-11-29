@@ -1819,7 +1819,7 @@ fn open_forward(cfg: &Config, id: &str, i: u32, port: u16) -> Result<OpenForward
     #[cfg(target_os = "linux")]
     net::expose_add(cfg, &s, port).context("--expose")?;
     #[cfg(target_os = "linux")]
-    let connect = crate::expose::linux_connect(s.guest, port);
+    let connect = crate::expose::linux_connect(&s, port);
     #[cfg(target_os = "macos")]
     let connect = crate::expose::mac_connect().context("--expose")?;
     let f = crate::expose::start(port, connect).context("--expose")?;
