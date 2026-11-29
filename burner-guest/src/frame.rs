@@ -20,6 +20,11 @@
 //! can't be written ends the chunks and the rest is read and dropped, so
 //! the job never gets SIGPIPE. exit 1 when the head failed, 3 when only
 //! the rest did
+//!
+//! `--error FILE MSG` puts MSG in FILE at the first failure of either, and
+//! `--partial FILE` makes FILE once the head has failed, both the moment
+//! it happens: a shutdown that kills head mid-chunk leaves the failure
+//! said, where an exit code after the whole stream would never come
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -110,6 +115,30 @@ impl Head {
     }
 }
 
+/// `--error` and `--partial`: where a failure is said, each once
+#[derive(Default)]
+pub struct Marks {
+    pub error: Option<(std::path::PathBuf, String)>,
+    pub partial: Option<std::path::PathBuf>,
+}
+
+impl Marks {
+    /// a failure of the chunks or the total
+    pub fn failed(&mut self) {
+        if let Some((f, msg)) = self.error.take() {
+            let _ = std::fs::write(f, format!("{msg}\n"));
+        }
+    }
+
+    /// a failure of the head: the console or its file
+    pub fn head_failed(&mut self) {
+        self.failed();
+        if let Some(f) = self.partial.take() {
+            let _ = File::create(f);
+        }
+    }
+}
+
 /// `--rest`'s chunks
 pub struct Rest {
     pub dir: std::path::PathBuf,
@@ -120,8 +149,9 @@ pub struct Rest {
 
 /// the rest of `input` in chunks of `r.size` after the head's `read`
 /// bytes, as [`Rest`] says, and the total in `r.total`. false when a chunk
-/// or the total couldn't be written; the input is still read to its end
-pub fn rest(input: &mut impl Read, r: &Rest, read: u64) -> bool {
+/// or the total couldn't be written, said in `marks` before the input is
+/// read to its end
+pub fn rest(input: &mut impl Read, r: &Rest, read: u64, marks: &mut Marks) -> bool {
     let mut buf = vec![0u8; 64 << 10];
     let (mut total, mut n, mut ok) = (read, 0u64, true);
     'chunks: loop {
@@ -137,6 +167,7 @@ pub fn rest(input: &mut impl Read, r: &Rest, read: u64) -> bool {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {
                     ok = false;
+                    marks.failed();
                     break 'chunks;
                 }
             };
@@ -148,6 +179,7 @@ pub fn rest(input: &mut impl Read, r: &Rest, read: u64) -> bool {
                 .is_some_and(|f| f.write_all(&buf[..k]).is_ok())
             {
                 ok = false;
+                marks.failed();
                 drain(input, &mut buf);
                 break 'chunks;
             }
@@ -165,7 +197,11 @@ pub fn rest(input: &mut impl Read, r: &Rest, read: u64) -> bool {
             break;
         }
     }
-    std::fs::write(&r.total, format!("{total} {n}\n")).is_ok() && ok
+    let wrote = std::fs::write(&r.total, format!("{total} {n}\n")).is_ok();
+    if !wrote {
+        marks.failed();
+    }
+    wrote && ok
 }
 
 fn drain(input: &mut impl Read, buf: &mut [u8]) {
@@ -181,14 +217,16 @@ fn drain(input: &mut impl Read, buf: &mut [u8]) {
 
 pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
     let usage = || {
-        eprintln!("usage: burner-guest head N FILE [--frames TOKEN] [--rest DIR SIZE KEEP TOTAL]");
+        eprintln!(
+            "usage: burner-guest head N FILE [--frames TOKEN] [--rest DIR SIZE KEEP TOTAL] [--error FILE MSG] [--partial FILE]"
+        );
         ExitCode::from(2)
     };
     let [n, file, more @ ..] = args else {
         return usage();
     };
     let num = |a: &std::ffi::OsString| a.to_str().and_then(|n| n.parse::<u64>().ok());
-    let (mut frames, mut rest_to) = (None, None);
+    let (mut frames, mut rest_to, mut marks) = (None, None, Marks::default());
     let mut more = more;
     loop {
         match more {
@@ -210,6 +248,17 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
                     keep,
                     total: total.into(),
                 });
+                more = tail;
+            }
+            [o, f, msg, tail @ ..] if o == "--error" && marks.error.is_none() => {
+                let Some(msg) = msg.to_str() else {
+                    return usage();
+                };
+                marks.error = Some((f.into(), msg.to_string()));
+                more = tail;
+            }
+            [o, f, tail @ ..] if o == "--partial" && marks.partial.is_none() => {
+                marks.partial = Some(f.into());
                 more = tail;
             }
             _ => return usage(),
@@ -235,11 +284,17 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
         std::mem::ManuallyDrop::new(unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(0) });
     let (mut buf, mut chunk) = (Vec::new(), vec![0u8; CHUNK]);
     let mut read = 0u64;
+    if !h.ok() {
+        marks.head_failed();
+    }
     while left > 0 {
         if !buf.is_empty() && !readable(QUIET_MS) {
             for p in pieces(&mut buf, true) {
                 h.put(&mut *out, &p);
             }
+        }
+        if !h.ok() {
+            marks.head_failed();
         }
         // never past N: what follows is the next reader's
         let want = chunk.len().min(usize::try_from(left).unwrap_or(usize::MAX));
@@ -262,7 +317,10 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
     for p in pieces(&mut buf, true) {
         h.put(&mut *out, &p);
     }
-    let rest_ok = rest_to.is_none_or(|r| rest(&mut *input, &r, read));
+    if !h.ok() {
+        marks.head_failed();
+    }
+    let rest_ok = rest_to.is_none_or(|r| rest(&mut *input, &r, read, &mut marks));
     match (h.ok(), rest_ok) {
         (true, true) => ExitCode::SUCCESS,
         (false, _) => ExitCode::from(1),
@@ -380,9 +438,19 @@ mod tests {
             total: dir.join("total"),
         };
         let mut input = io::Cursor::new(vec![b'x'; 1000]);
-        assert!(!rest(&mut input, &r, 10));
+        let mut marks = Marks {
+            error: Some((dir.join("error"), "log capture failed".into())),
+            partial: Some(dir.join("partial")),
+        };
+        assert!(!rest(&mut input, &r, 10, &mut marks));
         assert_eq!(input.position(), 1000, "the rest is read to its end");
         assert_eq!(std::fs::read_to_string(&r.total).unwrap(), "10 0\n");
+        // the chunks failing isn't the head failing
+        assert_eq!(
+            std::fs::read_to_string(dir.join("error")).unwrap(),
+            "log capture failed\n"
+        );
+        assert!(!dir.join("partial").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

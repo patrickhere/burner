@@ -144,3 +144,62 @@ fn the_rest_goes_in_chunks_with_the_newest_kept() {
     assert!(ok && kept.is_empty() && head.len() == 100);
     assert_eq!(total, "100 0\n");
 }
+
+/// waits up to 5s for `p` to be there
+fn appears(p: &std::path::Path) -> bool {
+    for _ in 0..100 {
+        if p.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+#[test]
+fn a_failed_live_view_is_said_before_a_shutdown_kills_head() {
+    let dir = std::env::temp_dir().join(format!("burner-head-kill-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let chunks = dir.join("chunks");
+    std::fs::create_dir_all(&chunks).unwrap();
+    let (error, partial) = (dir.join("error"), dir.join("err_partial"));
+    // the console: a pipe nobody reads, so head's first write to it fails
+    let (rd, wr) = std::io::pipe().unwrap();
+    drop(rd);
+    let mut head = Command::new(env!("CARGO_BIN_EXE_burner-guest"))
+        .arg("head")
+        .arg("65536")
+        .arg(dir.join("errhead"))
+        .args(["--frames", "t0k", "--rest"])
+        .arg(&chunks)
+        .args(["1048576", "4"])
+        .arg(dir.join("errtotal"))
+        .arg("--error")
+        .arg(&error)
+        .arg("stderr capture failed")
+        .arg("--partial")
+        .arg(&partial)
+        .stdin(Stdio::piped())
+        .stdout(wr)
+        .spawn()
+        .unwrap();
+    // past the head and into the first chunk, with the stream still open
+    let mut w = head.stdin.take().unwrap();
+    w.write_all(&bytes(N + 5000, 5)).unwrap();
+    w.flush().unwrap();
+    let (said, marked) = (appears(&error), appears(&partial));
+    // systemd-shutdown's kill, mid-chunk: the first chunk started, the
+    // stream not at its end
+    let mid = appears(&chunks.join("0"));
+    head.kill().unwrap();
+    head.wait().unwrap();
+    drop(w);
+    let err = std::fs::read_to_string(&error).unwrap_or_default();
+    let kept = std::fs::read(dir.join("errhead")).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(mid, "never got to the chunks");
+    assert!(marked, "no err_partial while head still read");
+    assert!(said && err == "stderr capture failed\n", "error: {err:?}");
+    // the file still has the head, which the host prints from the start
+    assert!(kept == bytes(N, 5));
+}

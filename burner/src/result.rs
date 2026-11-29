@@ -1034,6 +1034,20 @@ mod tests {
         ]))
         .unwrap();
         assert!(ug.unguarded && !ok.unguarded && !off.unguarded);
+        // a poweroff -f that killed stderr's capture after its live view
+        // failed: the helper's marks are all that says so
+        let cut = walk_bytes(&tar_of(&[
+            ("result/rc", b"125\n"),
+            ("result/ended", b"poweroff\n"),
+            ("result/helper", b"yes\n"),
+            ("result/error", b"stderr capture failed\n"),
+            ("result/err_partial", b""),
+            ("result/err.txt", b"err"),
+        ]))
+        .unwrap();
+        assert!(cut.err_partial && cut.guest_error && cut.helper);
+        assert_eq!(cut.problem.as_deref(), Some("stderr capture failed"));
+        assert!(!off.err_partial);
         let m = accept_meta(
             r#"{"rc":0,"problem":null,"skipped":0,"fatal":false,"ctl":"sha red\u001b"}"#,
         )
