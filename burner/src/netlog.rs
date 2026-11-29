@@ -856,6 +856,17 @@ impl Collector {
             "a" | "r" if dst != self.guest => self.invalid += 1,
             "t" => {
                 self.tries_seen += 1;
+                // to the VM's own gateway's dns, in input: the filter's
+                // accept for it comes before the log's jump, so a try that
+                // got here was dropped, past the filter's cap. its row
+                // still waits like the rest, but the run says so now
+                if hook == 1
+                    && Some(dst) == self.model.gateway
+                    && dport == 53
+                    && matches!(proto, Proto::Udp | Proto::Tcp)
+                {
+                    self.dns_rated = true;
+                }
                 // its verdict waits for the end of the run: only then can
                 // the counters say no "let out" message went missing
                 self.pending.push_back(Try {
@@ -1984,6 +1995,39 @@ mod tests {
         );
         assert!(c.rate_notice());
         assert!(RATE_NOTICE.starts_with("burner: dns rate limited (20/s)"));
+    }
+
+    /// on linux the filter's cap in front of the gateway's dns can drop a
+    /// lookup too. its row is only settled at the end, but the notice comes
+    /// as the try does, while the run is going
+    #[test]
+    fn a_lookup_the_filter_dropped_says_so_right_then() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        let mut c = Collector::new(model(Mode::Web).with_gateway(gw), GUEST, t0);
+        let try_to = |c: &mut Collector, hook: u8, dst: &str, proto: u8, dport: u16| {
+            let mut l = pkt("t", proto, "172.29.217.2", dst, 40000, dport, 0);
+            if let Line::Pkt { hook: h, .. } = &mut l {
+                *h = hook;
+            }
+            c.line(l, t0);
+        };
+        // somewhere else, or the gateway's other ports, or not in input:
+        // nothing to say about dns
+        try_to(&mut c, 1, "172.29.217.1", 6, 22);
+        try_to(&mut c, 2, "9.9.9.9", 17, 53);
+        try_to(&mut c, 1, "172.29.217.5", 17, 53);
+        assert!(!c.rate_notice());
+        try_to(&mut c, 1, "172.29.217.1", 17, 53);
+        assert!(c.rate_notice());
+        try_to(&mut c, 1, "172.29.217.1", 6, 53);
+        assert!(!c.rate_notice());
+        // and the row it gets at the end is the rate one, as before
+        let log = c.finish("burner-x", "web", "linux", None, 0, t0, Check::Linux(None));
+        assert!(log.events.iter().any(|e| e.dst == gw
+            && e.port == Some(53)
+            && e.verdict == Verdict::Blocked
+            && e.reason == Some(Reason::Rate)));
     }
 
     #[test]
