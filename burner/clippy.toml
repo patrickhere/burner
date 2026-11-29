@@ -1,0 +1,9 @@
+# fds made in two steps and burner's spawns go through sys, see sys::FORK
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "sys::spawn" },
+    { path = "std::process::Command::output", reason = "sys::output" },
+    { path = "std::process::Command::status", reason = "sys::status" },
+    { path = "libc::pipe", reason = "sys::pipe" },
+    { path = "libc::socketpair", reason = "sys::socketpair" },
+    { path = "libc::openpty", reason = "sys::openpty" },
+]

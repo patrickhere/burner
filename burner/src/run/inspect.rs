@@ -283,42 +283,43 @@ fn launch_vm(
     unsafe {
         jailer.pre_exec(move || cgroup::join_from_child(&procs, me));
     }
-    let child = jailer
-        .args(["--id", name, "--exec-file"])
-        .arg(bin.join("firecracker"))
-        .args([
-            "--uid",
-            &uid.to_string(),
-            "--gid",
-            &uid.to_string(),
-            "--chroot-base-dir",
-        ])
-        .arg(cfg.paths.root.join("jail"))
-        .args(["--cgroup-version", "2", "--parent-cgroup", cgroup::PARENT])
-        .args(["--cgroup", "cpu.max=100000 100000"])
-        .args([
-            "--cgroup",
-            &format!(
-                "memory.max={}",
-                (u64::from(mem) + launch::VMM_OVERHEAD_MIB) << 20
-            ),
-        ])
-        .args(["--cgroup", "pids.max=128"])
-        .args([
-            "--",
-            "--no-api",
-            "--config-file",
-            "vm.json",
-            "--level",
-            "Error",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(fclog)
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .spawn()
-        .context("starting the inspector's jailer")?;
+    let child = crate::sys::spawn(
+        jailer
+            .args(["--id", name, "--exec-file"])
+            .arg(bin.join("firecracker"))
+            .args([
+                "--uid",
+                &uid.to_string(),
+                "--gid",
+                &uid.to_string(),
+                "--chroot-base-dir",
+            ])
+            .arg(cfg.paths.root.join("jail"))
+            .args(["--cgroup-version", "2", "--parent-cgroup", cgroup::PARENT])
+            .args(["--cgroup", "cpu.max=100000 100000"])
+            .args([
+                "--cgroup",
+                &format!(
+                    "memory.max={}",
+                    (u64::from(mem) + launch::VMM_OVERHEAD_MIB) << 20
+                ),
+            ])
+            .args(["--cgroup", "pids.max=128"])
+            .args([
+                "--",
+                "--no-api",
+                "--config-file",
+                "vm.json",
+                "--level",
+                "Error",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(fclog)
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin"),
+    )
+    .context("starting the inspector's jailer")?;
     Ok((child, raw_fd, dir))
 }
 
@@ -375,31 +376,31 @@ fn launch_vm(
     let out = cfg.paths.root.join("run").join(id).join("inspect");
     fs::create_dir(&out)?;
     let until = sys::boottime() + HOST_SECS as f64;
-    let child = vmm
-        .arg("vmm-krun")
-        .arg("--kernel")
-        .arg(&kernel)
-        .arg("--rootfs")
-        .arg(&rootfs)
-        .arg("--scratch")
-        .arg(dir.join("scratch.ext4"))
-        .arg("--scratch-ro")
-        .arg("--job")
-        .arg(&job)
-        .arg("--result")
-        .arg(&raw)
-        .args(["--cpus", "1"])
-        .args(["--mem", &MEM_MIB.min(p.mem_mib).to_string()])
-        .args(["--cmdline", &boot_line("hvc0", &token, dns)])
-        .args(["--until", &format!("{until:.1}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(log)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .current_dir("/")
-        .spawn()
-        .context("starting the inspector's VMM")?;
+    let child = crate::sys::spawn(
+        vmm.arg("vmm-krun")
+            .arg("--kernel")
+            .arg(&kernel)
+            .arg("--rootfs")
+            .arg(&rootfs)
+            .arg("--scratch")
+            .arg(dir.join("scratch.ext4"))
+            .arg("--scratch-ro")
+            .arg("--job")
+            .arg(&job)
+            .arg("--result")
+            .arg(&raw)
+            .args(["--cpus", "1"])
+            .args(["--mem", &MEM_MIB.min(p.mem_mib).to_string()])
+            .args(["--cmdline", &boot_line("hvc0", &token, dns)])
+            .args(["--until", &format!("{until:.1}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(log)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .current_dir("/"),
+    )
+    .context("starting the inspector's VMM")?;
     let mut child = child;
     if let Err(e) = cgroup::record(id, child.id()) {
         let _ = child.kill();

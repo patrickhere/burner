@@ -218,16 +218,17 @@ mod tests {
 
     /// the wrapper, run here by sh with a stand-in burner
     fn wrap(burner: &std::path::Path, mode: &str, args: &[&str]) -> (String, String, i32) {
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(WRAP)
-            .arg("burner-remote")
-            .arg("f".repeat(32))
-            .arg(burner)
-            .arg(mode)
-            .args(args)
-            .output()
-            .unwrap();
+        let out = crate::sys::output(
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(WRAP)
+                .arg("burner-remote")
+                .arg("f".repeat(32))
+                .arg(burner)
+                .arg(mode)
+                .args(args),
+        )
+        .unwrap();
         (
             String::from_utf8_lossy(&out.stdout).into_owned(),
             String::from_utf8_lossy(&out.stderr).into_owned(),

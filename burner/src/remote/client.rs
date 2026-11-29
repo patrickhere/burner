@@ -403,8 +403,7 @@ pub(super) fn join_until<T>(h: std::thread::JoinHandle<T>, until: Instant) -> Op
 pub(super) const READERS_GRACE: Duration = Duration::from_secs(10);
 
 fn spawn(cmd: &mut Command) -> Result<Child, Failed> {
-    cmd.spawn()
-        .map_err(|e| Failed::new(Kind::Io, format!("can't run ssh: {e}")))
+    crate::sys::spawn(cmd).map_err(|e| Failed::new(Kind::Io, format!("can't run ssh: {e}")))
 }
 
 /// -H is refused here: run as root (root has other keys and another
@@ -1343,7 +1342,7 @@ mod wrap_tests {
         if let Some(w) = w {
             c.arg(format!("--wrap={w}"));
         }
-        let out = c.args(args).output().unwrap();
+        let out = crate::sys::output(c.args(args)).unwrap();
         let _ = std::fs::remove_dir_all(&d);
         (
             String::from_utf8_lossy(&out.stdout).into(),

@@ -645,13 +645,13 @@ mod acl {
                 .join(format!("burner-acl-{}", crate::sys::random_hex(6).unwrap()));
             std::fs::write(&f, b"x").unwrap();
             if !rule.is_empty() {
-                let st = Command::new("chmod").arg("+a").arg(rule).arg(&f).status();
+                let st = crate::sys::status(Command::new("chmod").arg("+a").arg(rule).arg(&f));
                 assert!(st.unwrap().success(), "{rule}");
             }
             // SAFETY: getuid can't fail
             let r = super::lets_others_write(&f, unsafe { libc::getuid() }).unwrap();
             // "deny delete" holds against its owner too
-            Command::new("chmod").arg("-N").arg(&f).status().unwrap();
+            crate::sys::status(Command::new("chmod").arg("-N").arg(&f)).unwrap();
             std::fs::remove_file(&f).unwrap();
             r
         }
@@ -750,10 +750,7 @@ mod mac_tests {
         std::fs::write(&f, b"x").unwrap();
         let mode = |m| std::fs::set_permissions(&d, std::fs::Permissions::from_mode(m)).unwrap();
         // only where the test runs as a member of admin, as on a mac's first user
-        let admin = std::process::Command::new("chgrp")
-            .arg("admin")
-            .arg(&d)
-            .status()
+        let admin = crate::sys::status(std::process::Command::new("chgrp").arg("admin").arg(&d))
             .is_ok_and(|s| s.success());
         mode(0o775);
         let in_admin = super::trusted_file(&f);

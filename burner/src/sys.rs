@@ -211,6 +211,114 @@ pub fn set_nonblocking(fd: i32) -> io::Result<()> {
     Ok(())
 }
 
+/// a child gets a copy of every fd that isn't close-on-exec yet when it's
+/// forked. macOS has no pipe2 or SOCK_CLOEXEC, and openpty takes no flags
+/// anywhere, so those fds are made and then flagged under this lock's read
+/// side, and burner's spawns hold the write side: no child is forked between
+/// the two steps. otherwise a pipe whose read end a child kept never hangs up,
+/// and a key pipe's read end reaches a process it wasn't for
+static FORK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// f, with no burner spawn starting until it's done. for fds made in two
+/// steps, std's included (UnixStream::pair on macOS)
+pub fn unforked<T>(f: impl FnOnce() -> T) -> T {
+    let _g = FORK
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f()
+}
+
+/// Command::spawn, never while an fd is half made (see FORK)
+#[allow(clippy::disallowed_methods)]
+pub fn spawn(cmd: &mut Command) -> io::Result<std::process::Child> {
+    let _g = FORK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cmd.spawn()
+}
+
+/// Command::output through spawn: stdin null, stdout and stderr captured, as
+/// output() sets them
+pub fn output(cmd: &mut Command) -> io::Result<Output> {
+    spawn(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?
+    .wait_with_output()
+}
+
+/// Command::status through spawn
+pub fn status(cmd: &mut Command) -> io::Result<std::process::ExitStatus> {
+    spawn(cmd)?.wait()
+}
+
+fn cloexec(fds: &[&std::os::fd::OwnedFd]) -> io::Result<()> {
+    for fd in fds {
+        // SAFETY: fcntl only flags an fd we own
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// a pipe, both ends close-on-exec from the start: (read, write)
+#[allow(clippy::disallowed_methods)]
+pub fn pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let mut p = [-1; 2];
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: pipe2 fills two fds, owned right after
+        if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both are new and ours
+        Ok(unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) })
+    }
+    #[cfg(not(target_os = "linux"))]
+    unforked(|| {
+        // SAFETY: pipe fills two fds, owned right after
+        if unsafe { libc::pipe(p.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both are new and ours
+        let (r, w) = unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) };
+        cloexec(&[&r, &w])?;
+        Ok((r, w))
+    })
+}
+
+/// a unix socket pair of type `ty`, both ends close-on-exec from the start
+#[allow(clippy::disallowed_methods)]
+pub fn socketpair(ty: libc::c_int) -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let mut sv = [-1; 2];
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: socketpair fills two fds, owned right after
+        if unsafe { libc::socketpair(libc::AF_UNIX, ty | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) }
+            != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both are new and ours
+        Ok(unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) })
+    }
+    #[cfg(not(target_os = "linux"))]
+    unforked(|| {
+        // SAFETY: socketpair fills two fds, owned right after
+        if unsafe { libc::socketpair(libc::AF_UNIX, ty, 0, sv.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both are new and ours
+        let (a, b) = unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) };
+        cloexec(&[&a, &b])?;
+        Ok((a, b))
+    })
+}
+
 /// true when fd has data (or eof) within the timeout
 pub fn readable(fd: i32, timeout: Duration) -> bool {
     let mut p = libc::pollfd {
@@ -365,11 +473,12 @@ pub fn poll_read(fds: &[i32], timeout: Duration) -> Vec<i32> {
 }
 
 /// a new pseudo terminal pair of the given size: (master, slave), both
-/// close-on-exec
+/// close-on-exec from the start
+#[allow(clippy::disallowed_methods)]
 pub fn openpty(
     (rows, cols): (u16, u16),
 ) -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
-    use std::os::fd::FromRawFd;
+    use std::os::fd::{FromRawFd, OwnedFd};
     let (mut m, mut s) = (-1, -1);
     let mut ws = libc::winsize {
         ws_row: rows,
@@ -377,32 +486,26 @@ pub fn openpty(
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    // SAFETY: openpty fills two fds; no name buffer, default termios
-    let r = unsafe {
-        libc::openpty(
-            &mut m,
-            &mut s,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &raw mut ws,
-        )
-    };
-    if r != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: both were just opened and are ours
-    let (m, s) = unsafe {
-        (
-            std::os::fd::OwnedFd::from_raw_fd(m),
-            std::os::fd::OwnedFd::from_raw_fd(s),
-        )
-    };
-    for fd in [&m, &s] {
-        use std::os::fd::AsRawFd;
-        // SAFETY: fcntl only flags the fd
-        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-    }
-    Ok((m, s))
+    unforked(|| {
+        // SAFETY: openpty fills two fds, owned right after; no name buffer,
+        // default termios
+        let r = unsafe {
+            libc::openpty(
+                &mut m,
+                &mut s,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &raw mut ws,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both were just opened and are ours
+        let (m, s) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
+        cloexec(&[&m, &s])?;
+        Ok((m, s))
+    })
 }
 
 /// a terminal's size, which sends its foreground job SIGWINCH
@@ -536,16 +639,16 @@ pub fn run_until(
     use std::sync::mpsc;
     const CAP: u64 = 16 << 20;
     let end = Instant::now() + limit;
-    let mut child = cmd
-        .process_group(0)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = spawn(
+        cmd.process_group(0)
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
     let pgid = child.id() as libc::pid_t;
     let kill_all = |child: &mut std::process::Child| {
         // SAFETY: plain kill(2) on the helper's own process group
@@ -993,21 +1096,72 @@ mod tests {
 
     #[test]
     fn hang_ups() {
-        let mut fds = [0; 2];
-        // SAFETY: pipe(2) fills two fds. close-on-exec, or a child another
-        // test spawns meanwhile keeps the read end open
-        unsafe {
-            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
-            for fd in fds {
-                assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        use std::os::fd::AsRawFd;
+        let (r, w) = pipe().unwrap();
+        assert!(!hung_up(&[w.as_raw_fd()]));
+        drop(r);
+        // a child another test is starting holds a copy of every fd until it
+        // execs (or a forked test child until it closes them), so the hang
+        // up can come a moment later
+        let by = Instant::now() + Duration::from_secs(5);
+        while !hung_up(&[w.as_raw_fd()]) {
+            assert!(Instant::now() < by, "no hang up");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// a child spawned while a pipe is made never keeps its read end: once
+    /// ours is closed it hangs up as soon as no spawn is mid-exec, long
+    /// before the children end
+    #[test]
+    fn no_spawn_keeps_a_half_made_pipe() {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static DONE: AtomicBool = AtomicBool::new(false);
+        static SPAWNED: AtomicUsize = AtomicUsize::new(0);
+        // each child lives 400ms and a read end may take 100ms to hang up
+        let spawner = std::thread::spawn(|| {
+            let mut alive: Vec<std::process::Child> = Vec::new();
+            while !DONE.load(Ordering::Relaxed) {
+                alive.retain_mut(|c| c.try_wait().ok().flatten().is_none());
+                if alive.len() >= 16 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                let mut c = Command::new("/bin/sleep");
+                c.arg("0.4")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Ok(ch) = spawn(&mut c) {
+                    alive.push(ch);
+                    SPAWNED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            for mut c in alive {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        });
+        let end = Instant::now() + Duration::from_secs(30);
+        let (mut kept, mut made) = (0, 0);
+        while SPAWNED.load(Ordering::Relaxed) < 120 && Instant::now() < end {
+            made += 1;
+            let (r, w) = pipe().unwrap();
+            drop(r);
+            let by = Instant::now() + Duration::from_millis(100);
+            while !hung_up(&[w.as_raw_fd()]) {
+                if Instant::now() > by {
+                    kept += 1;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
-        assert!(!hung_up(&[fds[1]]));
-        // SAFETY: closing the read end we just made
-        unsafe { libc::close(fds[0]) };
-        assert!(hung_up(&[fds[1]]));
-        // SAFETY: and the write end
-        unsafe { libc::close(fds[1]) };
+        DONE.store(true, Ordering::Relaxed);
+        spawner.join().unwrap();
+        assert!(SPAWNED.load(Ordering::Relaxed) >= 120, "too few spawns");
+        assert_eq!(kept, 0, "{kept} of {made} read ends kept by a child");
     }
 
     #[test]

@@ -80,7 +80,8 @@ fn pipe() -> io::Result<[i32; 2]> {
     Ok(p)
 }
 
-/// macOS has no pipe2, so the flags go on after
+/// macOS has no pipe2, so the flags go on after. Input::new makes it before
+/// any thread starts, so no child is spawned in between
 #[cfg(target_os = "macos")]
 fn pipe() -> io::Result<[i32; 2]> {
     let mut p = [0; 2];

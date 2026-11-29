@@ -275,7 +275,7 @@ fn parse_inner(
             ])
         });
     }
-    let mut child = cmd.spawn()?;
+    let mut child = sys::spawn(&mut cmd)?;
     drop((logf, tarf, errf, repf, log_fd, tar_fd, err_fd, rep_fd));
     let status = loop {
         if let Some(s) = child.try_wait()? {

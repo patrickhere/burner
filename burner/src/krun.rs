@@ -268,32 +268,22 @@ static PUMP: Mutex<()> = Mutex::new(());
 /// output to its logger instead. returns the slave for libkrun; a thread copies
 /// the master to stdout, and another one stdin to the master for a shell
 fn console(stdin: bool) -> io::Result<c_int> {
-    let (mut master, mut slave) = (-1, -1);
-    // SAFETY: openpty fills two fds; cfmakeraw and tcsetattr work on a
-    // zeroed-then-read termios of the slave we just got
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    // a new pty's size is 0x0, as with no winsize
+    let (master, slave) = sys::openpty((0, 0))?;
+    // SAFETY: cfmakeraw and tcsetattr work on a zeroed-then-read termios of
+    // the slave we just got
     unsafe {
-        if libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        ) != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
         let mut t: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(slave, &mut t) != 0 {
+        if libc::tcgetattr(slave.as_raw_fd(), &mut t) != 0 {
             return Err(io::Error::last_os_error());
         }
         libc::cfmakeraw(&mut t);
-        if libc::tcsetattr(slave, libc::TCSANOW, &t) != 0 {
+        if libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &t) != 0 {
             return Err(io::Error::last_os_error());
         }
-        for fd in [master, slave] {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
     }
+    let (master, slave) = (master.into_raw_fd(), slave.into_raw_fd());
     sys::set_nonblocking(master)?;
     MASTER.store(master, Ordering::SeqCst);
     // libkrun ends the process with exit(): this copies out what the guest

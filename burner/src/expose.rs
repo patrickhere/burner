@@ -305,7 +305,8 @@ pub fn mac_connect() -> io::Result<Connect> {
         .ok_or_else(|| io::Error::other("macnet has no --expose socket"))?;
     let ctl = Arc::new(Mutex::new(ctl));
     Ok(Arc::new(move || {
-        let (ours, theirs) = UnixStream::pair()?;
+        // two steps in std on macOS
+        let (ours, theirs) = crate::sys::unforked(UnixStream::pair)?;
         {
             let c = ctl.lock().unwrap_or_else(|e| e.into_inner());
             crate::macnet::send_fd(c.as_raw_fd(), theirs.as_raw_fd())?;

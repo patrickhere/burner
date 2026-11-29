@@ -1327,56 +1327,57 @@ fn launch(
     }
     // no --new-pid-ns: with it the jailer exits right after cloning firecracker,
     // and burner watches this child's exit and status as the VM's
-    let child = jailer
-        .args(["--id", id, "--exec-file"])
-        .arg(bin.join("firecracker"))
-        .args([
-            "--uid",
-            &uid.to_string(),
-            "--gid",
-            &uid.to_string(),
-            "--chroot-base-dir",
-        ])
-        .arg(cfg.paths.root.join("jail"))
-        .args(["--cgroup-version", "2", "--parent-cgroup", cgroup::PARENT])
-        .args([
-            "--cgroup",
-            &format!("cpu.max={} 100000", u64::from(p.vcpus) * 100_000),
-        ])
-        .args([
-            "--cgroup",
-            &format!(
-                "memory.high={}",
-                (u64::from(p.mem_mib) + VMM_SOFT_MIB) << 20
-            ),
-        ])
-        .args([
-            "--cgroup",
-            &format!(
-                "memory.max={}",
-                (u64::from(p.mem_mib) + VMM_OVERHEAD_MIB) << 20
-            ),
-        ])
-        .args(["--cgroup", "pids.max=128"])
-        .args([
-            "--",
-            "--no-api",
-            "--config-file",
-            "vm.json",
-            "--level",
-            "Error",
-        ])
-        .stdin(if p.shell {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(fclog)
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .spawn()
-        .context("starting the jailer")?;
+    let child = crate::sys::spawn(
+        jailer
+            .args(["--id", id, "--exec-file"])
+            .arg(bin.join("firecracker"))
+            .args([
+                "--uid",
+                &uid.to_string(),
+                "--gid",
+                &uid.to_string(),
+                "--chroot-base-dir",
+            ])
+            .arg(cfg.paths.root.join("jail"))
+            .args(["--cgroup-version", "2", "--parent-cgroup", cgroup::PARENT])
+            .args([
+                "--cgroup",
+                &format!("cpu.max={} 100000", u64::from(p.vcpus) * 100_000),
+            ])
+            .args([
+                "--cgroup",
+                &format!(
+                    "memory.high={}",
+                    (u64::from(p.mem_mib) + VMM_SOFT_MIB) << 20
+                ),
+            ])
+            .args([
+                "--cgroup",
+                &format!(
+                    "memory.max={}",
+                    (u64::from(p.mem_mib) + VMM_OVERHEAD_MIB) << 20
+                ),
+            ])
+            .args(["--cgroup", "pids.max=128"])
+            .args([
+                "--",
+                "--no-api",
+                "--config-file",
+                "vm.json",
+                "--level",
+                "Error",
+            ])
+            .stdin(if p.shell {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(fclog)
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin"),
+    )
+    .context("starting the jailer")?;
     // the VMM is in its cgroup now, where a reader's death would kill it;
     // one that died before it got there cancels it here
     let mut child = child;
@@ -1516,41 +1517,41 @@ fn launch(
         });
     }
     let net_log = vlog.try_clone()?;
-    let mut child = vmm
-        .arg("vmm-krun")
-        .arg("--kernel")
-        .arg(&kernel)
-        .arg("--rootfs")
-        .arg(&rootfs)
-        .arg("--scratch")
-        .arg(&scratch)
-        .arg("--job")
-        .arg(&job_disk)
-        .arg("--result")
-        .arg(&raw)
-        .args(["--cpus", &p.vcpus.min(255).to_string()])
-        .args(["--mem", &p.mem_mib.to_string()])
-        .args(["--cmdline", &boot])
-        // the VMM's own backstop, when the reaper would have stopped it on linux
-        .args(["--until", &format!("{:.1}", deadline.0 + 5.0)])
-        .args(p.shell.then_some("--stdin"))
-        .args(
-            vm_fd
-                .iter()
-                .flat_map(|fd| ["--net-fd".to_string(), fd.to_string()]),
-        )
-        .stdin(if p.shell {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(vlog)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .current_dir("/")
-        .spawn()
-        .context("starting the VMM")?;
+    let mut child = crate::sys::spawn(
+        vmm.arg("vmm-krun")
+            .arg("--kernel")
+            .arg(&kernel)
+            .arg("--rootfs")
+            .arg(&rootfs)
+            .arg("--scratch")
+            .arg(&scratch)
+            .arg("--job")
+            .arg(&job_disk)
+            .arg("--result")
+            .arg(&raw)
+            .args(["--cpus", &p.vcpus.min(255).to_string()])
+            .args(["--mem", &p.mem_mib.to_string()])
+            .args(["--cmdline", &boot])
+            // the VMM's own backstop, when the reaper would have stopped it on linux
+            .args(["--until", &format!("{:.1}", deadline.0 + 5.0)])
+            .args(p.shell.then_some("--stdin"))
+            .args(
+                vm_fd
+                    .iter()
+                    .flat_map(|fd| ["--net-fd".to_string(), fd.to_string()]),
+            )
+            .stdin(if p.shell {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(vlog)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .current_dir("/"),
+    )
+    .context("starting the VMM")?;
     if let Err(e) = cgroup::record(id, child.id()) {
         let _ = child.kill();
         let _ = child.wait();
@@ -2043,19 +2044,20 @@ fn prep_ok(cfg: &Config, id: &str) -> Result<()> {
 fn mkfs(path: &Path, cfg: &Config, id: &str) -> Result<()> {
     // its own process group: a ctrl-c is burner's to handle (prep_ok stops
     // mkfs), not a mkfs failure
-    let mut c = Command::new(mkfs_bin())
-        .process_group(0)
-        .args([
-            "-q",
-            "-F",
-            "-E",
-            "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
-        ])
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("mkfs.ext4")?;
+    let mut c = crate::sys::spawn(
+        Command::new(mkfs_bin())
+            .process_group(0)
+            .args([
+                "-q",
+                "-F",
+                "-E",
+                "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
+            ])
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .context("mkfs.ext4")?;
     let start = Instant::now();
     loop {
         if let Some(s) = c.try_wait()? {
@@ -2188,17 +2190,16 @@ mod tests {
 
     #[test]
     fn json_fds_must_be_writable() {
-        let mut p = [0; 2];
-        // SAFETY: a fresh pipe moved to fds no other test thread gets (new
+        use std::os::fd::AsRawFd;
+        let p = crate::sys::pipe().unwrap();
+        // SAFETY: a fresh pipe copied to fds no other test thread gets (new
         // fds take the lowest free number), all closed below
         let (r, w) = unsafe {
-            assert_eq!(libc::pipe(p.as_mut_ptr()), 0);
-            assert_eq!(libc::dup2(p[0], 901), 901);
-            assert_eq!(libc::dup2(p[1], 902), 902);
-            libc::close(p[0]);
-            libc::close(p[1]);
+            assert_eq!(libc::dup2(p.0.as_raw_fd(), 901), 901);
+            assert_eq!(libc::dup2(p.1.as_raw_fd(), 902), 902);
             (901, 902)
         };
+        drop(p);
         assert!(fd_ok(w) && writable(w));
         assert!(!fd_ok(r) && !writable(r), "the read end");
         // SAFETY: closing the fds made above

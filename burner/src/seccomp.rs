@@ -593,18 +593,19 @@ pub(crate) mod tests {
 
     /// the parser child on tar `t` in `mode`, in a fresh copy of this binary
     fn parse_under_filter(t: &std::path::Path, mode: &str) {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "seccomp::tests::parser_child",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(PARSE_ENV, t)
-            .env(MODE_ENV, mode)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
+        let out = crate::sys::output(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "seccomp::tests::parser_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(PARSE_ENV, t)
+                .env(MODE_ENV, mode)
+                .stdin(std::process::Stdio::null()),
+        )
+        .unwrap();
         let so = String::from_utf8_lossy(&out.stdout);
         assert!(
             out.status.success() && so.contains("{\"rc\""),

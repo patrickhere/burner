@@ -164,11 +164,7 @@ mod tests {
             attempt(
                 &mut o,
                 "spawn /bin/sh",
-                Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg("true")
-                    .status()
-                    .map(drop),
+                crate::sys::status(Command::new("/bin/sh").arg("-c").arg("true")).map(drop),
             );
             attempt(
                 &mut o,
@@ -214,16 +210,17 @@ mod tests {
             return;
         }
         let run = |which: &str| {
-            let out = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "macnet::sandbox::tests::sandbox_holds",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, which)
-                .output()
-                .unwrap();
+            let out = crate::sys::output(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "macnet::sandbox::tests::sandbox_holds",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, which),
+            )
+            .unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
         // fake mode: no network, the pipe still works

@@ -98,7 +98,7 @@ fn start(c: &Conn, args: &[String]) -> Result<(Child, OwnedFd), Failed> {
             Ok(())
         });
     }
-    let child = cmd.spawn().map_err(|e| Failed {
+    let child = crate::sys::spawn(&mut cmd).map_err(|e| Failed {
         kind: Kind::Io,
         msg: format!("can't run ssh: {e}"),
     })?;

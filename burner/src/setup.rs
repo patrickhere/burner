@@ -848,15 +848,16 @@ fn fetch(url: &str, proto: &str, dest: &Path, max: u64) -> Result<()> {
 
 /// gzip -dc src into dest, no bigger than MAX_UNPACKED
 fn gunzip(src: &Path, dest: &Path) -> Result<()> {
-    let mut child = Command::new("gzip")
-        .arg("-dc")
-        .arg(src)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("running gzip")?;
+    let mut child = crate::sys::spawn(
+        Command::new("gzip")
+            .arg("-dc")
+            .arg(src)
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .context("running gzip")?;
     let mut from = child.stdout.take().context("gzip's output")?;
     let copied = (|| -> Result<()> {
         let mut to = File::create(dest)?;

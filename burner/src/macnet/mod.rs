@@ -296,14 +296,14 @@ pub fn spawn(
             ev.map_or(Ok(()), inherit)
         });
     }
-    let child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .current_dir("/")
-        .spawn()?;
+    let child = sys::spawn(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .current_dir("/"),
+    )?;
     drop(fd);
     drop(key);
     // macnet holds the write end now: the reader sees it close when macnet goes
@@ -316,18 +316,7 @@ pub fn spawn(
 /// spawn clears that for the child), the write end closed
 fn key_pipe(secret: &[u8]) -> io::Result<OwnedFd> {
     use std::io::Write;
-    use std::os::fd::FromRawFd;
-    let mut fds = [0; 2];
-    // SAFETY: pipe into a live array of two
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: both fds are new and ours
-    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    for f in [&r, &w] {
-        // SAFETY: fcntl on an fd we own
-        unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-    }
+    let (r, w) = sys::pipe()?;
     // far less than a pipe holds, so this never waits on the reader
     std::fs::File::from(w).write_all(secret)?;
     Ok(r)
@@ -389,22 +378,10 @@ pub fn probe() -> Result<(), String> {
 /// the two ends of a VM's network, close-on-exec and with big enough buffers:
 /// (the VMM's, macnet's)
 pub fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut sv = [-1; 2];
-    // SAFETY: socketpair fills two fds, owned right after
-    let (a, b) = unsafe {
-        if libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, sv.as_mut_ptr()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1]))
-    };
+    let (a, b) = sys::socketpair(libc::SOCK_DGRAM)?;
     for fd in [&a, &b] {
-        let fd = fd.as_raw_fd();
-        // SAFETY: fcntl on an fd we own
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        setopt(fd, libc::SO_RCVBUF, SOCK_RCVBUF)?;
-        setopt(fd, libc::SO_SNDBUF, SOCK_SNDBUF)?;
+        setopt(fd.as_raw_fd(), libc::SO_RCVBUF, SOCK_RCVBUF)?;
+        setopt(fd.as_raw_fd(), libc::SO_SNDBUF, SOCK_SNDBUF)?;
     }
     Ok((a, b))
 }
@@ -412,20 +389,7 @@ pub fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
 /// the connection log's pipe: (burner run's read end, macnet's write end),
 /// close-on-exec, and the write end never raises SIGPIPE
 pub fn events_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut p = [-1; 2];
-    // SAFETY: pipe fills two fds, owned right after
-    let (r, w) = unsafe {
-        if libc::pipe(p.as_mut_ptr()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1]))
-    };
-    for fd in [r.as_raw_fd(), w.as_raw_fd()] {
-        // SAFETY: fcntl on fds we own
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
+    let (r, w) = sys::pipe()?;
     // SAFETY: fcntl on an fd we own
     unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
     Ok((r, w))
@@ -434,20 +398,7 @@ pub fn events_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 /// run --expose's socket: (burner run's end, macnet's), unix datagrams,
 /// close-on-exec
 pub fn expose_pair() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut sv = [-1; 2];
-    // SAFETY: socketpair fills two fds, owned right after
-    let (a, b) = unsafe {
-        if libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, sv.as_mut_ptr()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1]))
-    };
-    for fd in [&a, &b] {
-        // SAFETY: fcntl on an fd we own
-        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
+    let (a, b) = sys::socketpair(libc::SOCK_DGRAM)?;
     // SAFETY: fcntl on an fd we own
     unsafe { libc::fcntl(a.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
     Ok((a, b))

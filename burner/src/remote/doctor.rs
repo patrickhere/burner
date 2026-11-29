@@ -182,7 +182,7 @@ pub fn doctor(host: &Host, config: &[String]) -> ExitCode {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
+    let mut child = match crate::sys::spawn(&mut cmd) {
         Ok(ch) => ch,
         Err(e) => {
             r.line(Level::Fail, "ssh", format!("can't run ssh: {e}"));
@@ -401,7 +401,7 @@ pub fn far_end(host: &Host) -> Option<(String, String)> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().ok()?;
+    let mut child = crate::sys::spawn(&mut cmd).ok()?;
     let seen = Arc::new(Mutex::new(Seen::default()));
     let sink = Arc::new(Out::new(Dest::Null));
     let errs = child

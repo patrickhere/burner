@@ -605,19 +605,7 @@ pub(super) fn watch_linux(tap: &str) -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 fn key_pipe(secret: &[u8]) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::io::Write;
-    use std::os::fd::FromRawFd;
-    let mut fds = [0; 2];
-    // SAFETY: pipe2 into a live array of two
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: both fds are new and ours
-    let (r, w) = unsafe {
-        (
-            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
-            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
-        )
-    };
+    let (r, w) = crate::sys::pipe()?;
     // far less than a pipe holds, so this never waits on the reader
     std::fs::File::from(w).write_all(secret)?;
     Ok(r)
@@ -734,7 +722,7 @@ pub(super) fn start_gateway(
             Ok(())
         });
     }
-    let mut child = cmd.spawn().map_err(|e| no_dns(e.to_string()))?;
+    let mut child = crate::sys::spawn(&mut cmd).map_err(|e| no_dns(e.to_string()))?;
     drop((socks, staged));
     let out = child.stdout.take().context("the gateway's pipe")?;
     let Some((coll, last, stopping)) = live(|l| {
@@ -1022,7 +1010,7 @@ pub(super) fn start_linux(
             Ok(())
         });
     }
-    let mut child = cmd.spawn().context("starting the network log reader")?;
+    let mut child = crate::sys::spawn(&mut cmd).context("starting the network log reader")?;
     let out = child.stdout.take().context("the reader's pipe")?;
     let coll = Arc::new(Mutex::new(Some(Collector::new(
         model,

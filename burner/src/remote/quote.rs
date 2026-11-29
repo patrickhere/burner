@@ -141,12 +141,13 @@ mod tests {
             "x".into(),
         ];
         words.extend(args.iter().cloned());
-        let out = Command::new(shell)
-            .arg("-c")
-            .arg(line(&words))
-            .env("HOME", "/nonexistent")
-            .output()
-            .ok()?;
+        let out = crate::sys::output(
+            Command::new(shell)
+                .arg("-c")
+                .arg(line(&words))
+                .env("HOME", "/nonexistent"),
+        )
+        .ok()?;
         assert!(
             out.status.success(),
             "{shell}: {}",

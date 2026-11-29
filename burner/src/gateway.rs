@@ -923,17 +923,9 @@ mod tests {
     fn going_sockets_are_drained() {
         use crate::netlog::Line;
         let pair = || {
-            let mut sp = [0; 2];
-            // SAFETY: socketpair into a live array
-            unsafe {
-                libc::socketpair(
-                    libc::AF_UNIX,
-                    libc::SOCK_STREAM | libc::SOCK_NONBLOCK,
-                    0,
-                    sp.as_mut_ptr(),
-                )
-            };
-            sp
+            use std::os::fd::IntoRawFd;
+            let (a, b) = crate::sys::socketpair(libc::SOCK_STREAM | libc::SOCK_NONBLOCK).unwrap();
+            [a.into_raw_fd(), b.into_raw_fd()]
         };
         let send = |fd: i32, b: &[u8]| unsafe {
             libc::write(fd, b.as_ptr().cast(), b.len());
@@ -1058,13 +1050,12 @@ mod tests {
                         libc::connect(t, (&tat as *const libc::sockaddr_in).cast(), sl);
                     }
                     // a caught connection with half a request waiting
-                    let mut sp = [0; 2];
-                    libc::socketpair(
-                        libc::AF_UNIX,
-                        libc::SOCK_STREAM | libc::SOCK_NONBLOCK,
-                        0,
-                        sp.as_mut_ptr(),
-                    );
+                    let sp = crate::sys::socketpair(libc::SOCK_STREAM | libc::SOCK_NONBLOCK)
+                        .ok()
+                        .map(|(a, b)| {
+                            use std::os::fd::IntoRawFd;
+                            [a.into_raw_fd(), b.into_raw_fd()]
+                        })?;
                     let req = b"GET /queued HTTP/1.1\r\nHost: q.example\r\n";
                     libc::write(sp[1], req.as_ptr().cast(), req.len());
                     let t0 = Instant::now();
