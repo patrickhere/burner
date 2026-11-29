@@ -326,14 +326,16 @@ impl JobNs {
 }
 
 /// whether the job's pid 1 is gone, thread group and all, from its
-/// /proc/PID/status as read now: Some(true) once it's been reaped (only a
-/// group with no thread left can be), its pid is another process's, or it's
-/// a zombie with no thread left beside it. None when the read failed some
-/// other way or the fields aren't there
-pub fn init_gone(status: Result<&[u8], std::io::ErrorKind>, init: i32) -> Option<bool> {
+/// /proc/PID/status as read now (or the read's errno): Some(true) once it's
+/// been reaped (only a group with no thread left can be), its pid is
+/// another process's, or it's a zombie with no thread left beside it. a
+/// read that opened the file and then got ESRCH is one that raced the reap:
+/// the pid had no task left by then. None when the read failed some other
+/// way or the fields aren't there
+pub fn init_gone(status: Result<&[u8], i32>, init: i32) -> Option<bool> {
     let b = match status {
         Ok(b) => b,
-        Err(std::io::ErrorKind::NotFound) => return Some(true),
+        Err(libc::ENOENT | libc::ESRCH) => return Some(true),
         Err(_) => return None,
     };
     let nspid = parse_nspid(b);
@@ -487,8 +489,8 @@ pub trait ProcView {
     /// what's there on PID now, and its NSpid, status read last. a process
     /// already gone gives what's left, down to nothing
     fn look(&self, pid: i32) -> (Exec, Vec<i32>);
-    /// /proc/PID/status as read now
-    fn status(&self, pid: i32) -> Result<Vec<u8>, std::io::ErrorKind>;
+    /// /proc/PID/status as read now, or the read's errno (0 for none)
+    fn status(&self, pid: i32) -> Result<Vec<u8>, i32>;
     /// the monotonic clock the kernel stamps events with, in ns
     fn now_ns(&self) -> u64;
 }
@@ -1097,8 +1099,9 @@ pub(crate) mod linux {
             (e, parse_nspid(&status))
         }
 
-        fn status(&self, pid: i32) -> Result<Vec<u8>, std::io::ErrorKind> {
-            read_capped(&format!("/proc/{pid}/status"), 16 << 10).map_err(|e| e.kind())
+        fn status(&self, pid: i32) -> Result<Vec<u8>, i32> {
+            read_capped(&format!("/proc/{pid}/status"), 16 << 10)
+                .map_err(|e| e.raw_os_error().unwrap_or(0))
         }
 
         fn now_ns(&self) -> u64 {
@@ -1552,7 +1555,6 @@ mod tests {
 
     #[test]
     fn whether_pid_1s_group_is_gone() {
-        use std::io::ErrorKind;
         let st = |state: &str, threads: u32| {
             format!("Name:\tsh\nState:\t{state}\nTgid:\t373\nNSpid:\t373\t1\nThreads:\t{threads}\n")
         };
@@ -1566,11 +1568,14 @@ mod tests {
         assert_eq!(gone(&st("S (sleeping)", 0)), Some(false));
         assert_eq!(gone(&st("X (dead)", 1)), Some(true));
         // reaped, or the pid taken by another process since
-        assert_eq!(init_gone(Err(ErrorKind::NotFound), 373), Some(true));
+        assert_eq!(init_gone(Err(libc::ENOENT), 373), Some(true));
+        // read while its parent reaped it: the file opened, the task gone
+        assert_eq!(init_gone(Err(libc::ESRCH), 373), Some(true));
         assert_eq!(gone("NSpid:\t373\nState:\tR\nThreads:\t1\n"), Some(true));
         assert_eq!(gone("NSpid:\t373\t4\nState:\tR\nThreads:\t1\n"), Some(true));
         // can't tell
-        assert_eq!(init_gone(Err(ErrorKind::PermissionDenied), 373), None);
+        assert_eq!(init_gone(Err(libc::EACCES), 373), None);
+        assert_eq!(init_gone(Err(0), 373), None);
         assert_eq!(gone(""), None);
         assert_eq!(gone("NSpid:\t373\t1\nState:\tZ\n"), None);
         assert_eq!(gone("NSpid:\t373\t1\nThreads:\t1\n"), None);
@@ -1637,6 +1642,8 @@ mod tests {
         exes: std::collections::HashMap<i32, Vec<u8>>,
         /// pids whose status has a TracerPid now
         traced: std::collections::HashSet<i32>,
+        /// pids whose status read gets ESRCH: open, then the reap
+        reaping: std::collections::HashSet<i32>,
         /// when the listener reads, monotonic ns
         now: u64,
     }
@@ -1658,8 +1665,11 @@ mod tests {
             };
             (e, nspid)
         }
-        fn status(&self, pid: i32) -> Result<Vec<u8>, std::io::ErrorKind> {
-            let (_, nspid) = self.procs.get(&pid).ok_or(std::io::ErrorKind::NotFound)?;
+        fn status(&self, pid: i32) -> Result<Vec<u8>, i32> {
+            if self.reaping.contains(&pid) {
+                return Err(libc::ESRCH);
+            }
+            let (_, nspid) = self.procs.get(&pid).ok_or(libc::ENOENT)?;
             let ns: Vec<String> = nspid.iter().map(|n| n.to_string()).collect();
             Ok(format!("State:\tS\nNSpid:\t{}\nThreads:\t1\n", ns.join("\t")).into_bytes())
         }
@@ -1751,6 +1761,23 @@ mod tests {
         st.event(Event::Exit(380, 0, 200));
         job_ends(&mut st, 400);
         assert_eq!(st.finish().lost, 2);
+    }
+
+    #[test]
+    fn pid_1_read_mid_reap_ends_the_namespace() {
+        // a docker run's end on the mac: pid 1's status opened, then ESRCH
+        // as unshare reaped it. the end is taken, and guest init's execs
+        // after it, gone by their read, aren't the job's
+        let mut st = listener();
+        st.proc.reaping.insert(373);
+        st.event(Event::Exit(373, 0, 40));
+        assert!(st.job.over());
+        st.event(Event::Exec(400, 50));
+        st.event(Event::Exit(400, 0, 51));
+        let c = st.finish();
+        assert_eq!((c.started, c.lost), (1, 0));
+        // pid 1's own line, nothing after it
+        assert_eq!(x_lines(&mut st), 1);
     }
 
     #[test]
