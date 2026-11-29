@@ -366,11 +366,15 @@ pub const LEFT_OUT_MAX: usize = 65_536;
 /// until that pid's next exit. the word is read when the listener gets to
 /// the exec, which under a backlog is long after it, and by then the pid
 /// can be another process's: a job process can exec and exit and its pid go
-/// to one of guest init's. the kernel sends a process's exit before its pid
-/// is free, and the first exit of a pid after its exec is that process's
-/// own. so an exit stamped before the read means the read may have been of
-/// another process, and the execs on that word count as lost. one stamped
-/// after means the pid was still the exec's own when it was read
+/// to one of guest init's. the first exit of a pid after its exec is that
+/// process's own, so an exit stamped before the read means the read may
+/// have been of another process, and the execs on that word count as lost.
+/// one stamped after doesn't prove the read was of the exec's process:
+/// linux (do_exit in 6.1) stamps and sends the exit event after
+/// exit_notify, and by then the parent can have reaped it and the pid gone
+/// to a new process. a read in that gap is of the new one, with an exit
+/// stamped after it. docs/json.md says so; closing it needs the task tied
+/// to the event, which the connector doesn't give
 #[derive(Debug, Default)]
 pub struct LeftOut {
     /// pid: the last read's monotonic ns, the execs left out on it
@@ -705,8 +709,9 @@ impl<W: Write, P: ProcView> State<W, P> {
                 self.counts.lost += self.left_out.exit(pid, ts);
                 self.job_exit(pid, pid);
                 // the first exit of a pid after its exec is that process's
-                // own, and comes before its pid is free. so a read at or
-                // after it may have been of the next one
+                // own, so a read at or after its stamp may have been of the
+                // next one. the stamp comes after the pid can be free, so
+                // one before it isn't proof (see LeftOut)
                 let n = self.read_since(pid, ts);
                 self.unread_last(pid, n);
                 if self.listed.remove(&pid).is_some() {
