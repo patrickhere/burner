@@ -1186,6 +1186,14 @@ pub(crate) mod linux {
         let started = Instant::now();
         let start_ns = mono_ns();
         catch_signals();
+        // first in line for the cpu when an event wakes it, so a process
+        // that execs and exits at once is still there when /proc is read:
+        // on 1 vcpu it otherwise runs to its end before the listener does.
+        // not a realtime class, which a flood of execs could starve the
+        // VM with. it stays the guest's word: a job can renice itself or
+        // go realtime, and then its quick execs show as lost
+        // SAFETY: setpriority on this process only
+        unsafe { libc::setpriority(libc::PRIO_PROCESS as _, 0, -20) };
         let file = match create(out) {
             Ok(f) => f,
             Err(e) => {
