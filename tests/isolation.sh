@@ -876,6 +876,19 @@ sg_ign=$(printf '%s\n' "$sg" | sed -n 1p)
   && ok "the job starts with SIGINT, SIGQUIT and SIGPIPE at their defaults" \
   || bad "the job's signal dispositions" "rc=$rsg SigIgn=$sg_ign stderr=$(head -c 200 "$T/sg.err")"
 
+# 38d the same in a shell: what its login shell runs has none of the three
+# ignored either (debian-systemd's shell runs under burner.service, which
+# has SIGPIPE ignored), and yes in a pipe ends without a word
+( sleep 8; printf '%s\r' 'echo SIG=$(sed -n "s/^SigIgn:[[:space:]]*//p" /proc/self/status)=; yes | head -n 1; echo ends-$((6*7))'
+  sleep 3; printf 'exit\r'; sleep 8 ) \
+  | script -qfec "sudo burner shell --net none $IMG" "$T/shsig.out" >/dev/null 2>&1
+# grep -o: bash puts its bracketed-paste switch in front of the line
+shs=$(grep -ao 'SIG=[0-9a-f]\{16\}=' "$T/shsig.out" | head -n 1 | tr -dc '0-9a-f')
+[ -n "$shs" ] && [ $(( 0x$shs & 0x1006 )) = 0 ] && grep -q 'ends-42' "$T/shsig.out" \
+  && ! grep -q 'Broken pipe' "$T/shsig.out" \
+  && ok "a shell's commands start with SIGINT, SIGQUIT and SIGPIPE at their defaults" \
+  || bad "the shell's signal dispositions" "SigIgn=$shs $(tr -d '\r' < "$T/shsig.out" | tail -n 4 | tr '\n' ' ')"
+
 # 39 the run log keeps refused runs: an unknown image shows as refused
 sudo burner run --img nope -- true </dev/null >/dev/null 2>&1; rn=$?
 sudo burner log --list --limit 3 2>/dev/null | grep '  nope  ' | grep -q ' refused ' && [ "$rn" = 2 ] \

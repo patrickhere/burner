@@ -245,9 +245,14 @@ run_shell() {
     if [ -n "${UNIT:-}" ]; then trap 'unit_ending > "$2/how"' TERM; fi
     # setsid twice: the second one forks, so the wrapper gets a session of its
     # own with the console as its tty, and this one stays free to take those
-    # signals. a shell started with & would ignore ctrl-c for good
+    # signals. a shell started with & would ignore ctrl-c for good. and
+    # every signal at its default, as run_job starts the job: in unit mode
+    # this runs under burner.service, which has SIGPIPE ignored (systemd's
+    # IgnoreSIGPIPE), and the shell and all it runs would keep that
+    dfl=""
+    [ -x "$GUEST" ] && dfl="$GUEST default-signals --"
     # shellcheck disable=SC2016
-    if ! setsid setsid -c /bin/sh -c '
+    if ! setsid setsid -c $dfl /bin/sh -c '
         echo $$ > "$2/pid"
         if ! { : < /dev/tty; } 2>/dev/null; then echo "no controlling tty" > "$2/fail"; exit 1; fi
         if ! "$1" -c : < /dev/null > /dev/null 2>&1; then echo "$1 does not run" > "$2/fail"; exit 1; fi
