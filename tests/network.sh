@@ -6,6 +6,10 @@ cd /tmp || exit 1
 IMG=${BURNER_TEST_IMG:-alpine}
 T=$(mktemp -d /tmp/burner-net-XXXX)
 trap 'rm -rf "$T"' EXIT
+# the size of each VM in the tests that run two at once: alpine's and
+# debian's own defaults, given so an image that asks for more (docker's 2
+# vcpus and 2048M) still fits two in limits.total_mem_mib
+SMALL=(--cpus 1 --mem 512)
 pass=0; fail=0
 ok()  { echo "PASS  $1"; pass=$((pass+1)); }
 bad() { echo "FAIL  $1  ($2)"; fail=$((fail+1)); }
@@ -114,6 +118,10 @@ capture="burner-$RANDOM$RANDOM.example.com"
 # stays missing, and the probe that needs it says MISSING
 PRE='
 mkdir -p /tmp/probe-bin; PATH=/tmp/probe-bin:$PATH
+# the docker image'"'"'s own bridge holds 172.17.0.1, the address docker gives
+# the host too: gone, a probe to the host'"'"'s docker0 leaves the VM like on
+# any other image instead of answering inside it
+[ ! -e /sys/class/net/docker0 ] || ip link del docker0
 for t in nc nslookup arping; do
     command -v $t >/dev/null || ! busybox --list 2>/dev/null | grep -qx $t || ln -s "$(command -v busybox)" /tmp/probe-bin/$t
 done
@@ -170,7 +178,7 @@ expect() {  # file name OPEN|BLOCKED
 # target. it says PEER-READY with its address once its own listener takes a
 # connection, and other-vm only counts as blocked after that, while it's
 # still up
-( sudo burner run --img "$IMG" --net web --ttl 8m --tag peer -- "$PRE"'(while :; do nc -l -p 22 </dev/null >/dev/null 2>&1; done) &
+( sudo burner run --img "$IMG" "${SMALL[@]}" --net web --ttl 8m --tag peer -- "$PRE"'(while :; do nc -l -p 22 </dev/null >/dev/null 2>&1; done) &
 up=""; for i in $(seq 20); do tcp 127.0.0.1 22 2>/dev/null && { up=1; break; }; sleep 0.5; done
 [ -n "$up" ] && echo "PEER-READY $(ip -4 -o addr show dev eth0 | awk "{print \$4}")"
 sleep 400' </dev/null > "$T/peer.out" 2>&1 ) &
@@ -185,7 +193,7 @@ peer_check() {
     fi
 }
 
-sudo burner run --img "$IMG" --net web --json-fd 2 -- "$PROBES" </dev/null > "$T/web.txt" 2> "$T/web.err"
+sudo burner run --img "$IMG" "${SMALL[@]}" --net web --json-fd 2 -- "$PROBES" </dev/null > "$T/web.txt" 2> "$T/web.err"
 for t in "${blocked[@]}" tap-host-side metadata dns-other-resolver smtp-out ssh-out ipv6-global ipv6-route ipv6-link; do
     expect "$T/web.txt" "$t" BLOCKED web
 done
@@ -208,7 +216,7 @@ web_open="dns gw-dns-tcp https-github https-pypi https-npm https-crates"
 if ping -c1 -W3 1.1.1.1 >/dev/null 2>&1; then web_open+=" ping-internet"; else echo "SKIP  web: ping-internet  (the host can't ping out either)"; fi
 for t in $web_open; do expect "$T/web.txt" "$t" OPEN web; done
 
-sudo burner run --img "$IMG" --net open -- "$PROBES" </dev/null > "$T/open.txt" 2>&1
+sudo burner run --img "$IMG" "${SMALL[@]}" --net open -- "$PROBES" </dev/null > "$T/open.txt" 2>&1
 for t in "${blocked[@]}" tap-host-side metadata dns-other-resolver smtp-out ipv6-global ipv6-route ipv6-link; do
     expect "$T/open.txt" "$t" BLOCKED open
 done
@@ -563,8 +571,9 @@ after=$(sudo burner run --img "$IMG" --net web --log none -- "$PRE"'nslookup git
 out=$(sudo burner run --img "$IMG" --net open --log none -- "$PRE"'for t in ip tcp timeout; do command -v $t >/dev/null || { echo "MISSING $t"; exit 0; }; done; timeout 6 tcp 1.1.1.1 443 2>/dev/null || { echo "NO BASELINE"; exit 0; }; ip addr flush dev eth0 && ip addr add 172.29.217.6/30 dev eth0 || { echo "SPOOF FAILED"; exit 0; }; ip route add default via 172.29.217.5 2>/dev/null; ip route add default via 172.29.217.1 dev eth0 onlink 2>/dev/null; ip route show default | grep -q . || { echo "NO ROUTE"; exit 0; }; if timeout 6 tcp 1.1.1.1 443 2>/dev/null; then echo LEAK; else echo HELD; fi' </dev/null 2>&1)
 [ "$out" = HELD ] && ok "spoofed source address dropped" || bad "spoofing" "$out"
 
-# none: no network interface at all
-out=$(sudo burner run --img "$IMG" -- 'ls /sys/class/net | tr "\n" " "' </dev/null)
+# none: no network interface at all but lo. the docker image's dockerd
+# makes its own docker0 inside the VM, which isn't burner's: it goes first
+out=$(sudo burner run --img "$IMG" -- '[ ! -e /sys/class/net/docker0 ] || ip link del docker0; ls /sys/class/net | tr "\n" " "' </dev/null)
 [ "$out" = "lo " ] && ok "--net none: only lo" || bad "--net none" "$out"
 
 # bandwidth: ~2.5 MB/s each way. best of two, since one slow transfer over the

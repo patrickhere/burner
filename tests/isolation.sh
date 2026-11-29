@@ -7,6 +7,11 @@ cd /tmp || exit 1
 IMG=${BURNER_TEST_IMG:-alpine}
 T=$(mktemp -d /tmp/burner-test-XXXX)
 trap 'rm -rf "$T"' EXIT
+# the size of each VM in the tests that need two or more at once: alpine's
+# and debian's own defaults, given so an image that asks for more (docker's
+# 2 vcpus and 2048M, two of which don't fit limits.total_mem_mib) runs them
+# at the same size
+SMALL=(--cpus 1 --mem 512)
 pass=0; fail=0
 ok()  { echo "PASS  $1"; pass=$((pass+1)); }
 bad() { echo "FAIL  $1  ($2)"; fail=$((fail+1)); }
@@ -16,21 +21,27 @@ clean_state() {
       && ! sudo ls /sys/fs/cgroup/burner/ | grep -q '^burner-'
 }
 
-# 0 the VMs here boot the image the suite says they do
-id=$(sudo burner run --img "$IMG" -- '. /etc/os-release; echo "$ID"' </dev/null 2>&1)
-# debian-systemd is debian
-[ "$id" = "${IMG%%-*}" ] && ok "VMs boot $IMG" || bad "image" "asked for $IMG, os-release ID=$id"
+# 0 the VMs here boot the image the suite says they do, by the name
+# build-image writes in it (debian, debian-systemd and docker all say debian
+# in os-release)
+id=$(sudo burner run --img "$IMG" -- 'cat /usr/lib/burner/image' </dev/null 2>&1)
+[ "$id" = "$IMG" ] && ok "VMs boot $IMG" || bad "image" "asked for $IMG, the image says $id"
 
 # 0b what every image gives a run: bash, for install scripts piped to it, and
-# the scratch disk its defaults.toml asks for (debian's is 4G, apt needs room)
+# the scratch disk its defaults.toml asks for (debian's is 4G, apt needs room,
+# docker's 12G), as far as limits.disk_gib lets it
 gib=$(sudo sed -n 's/^disk_gib *= *\([0-9]*\).*/\1/p' "/var/lib/burner/images/$IMG/defaults.toml" 2>/dev/null)
 gib=${gib:-2}
+asked=$gib
+cap=$(sudo burner config | awk '$1 == "disk_gib" {print $3}')
+[ -n "$cap" ] && [ "$cap" -lt "$gib" ] && gib=$cap
+case $IMG in debian|debian-systemd) want=4 ;; docker) want=12 ;; *) want=$asked ;; esac
 out=$(sudo burner run --img "$IMG" -- 'bash -c "echo bash \${BASH_VERSINFO[0]}"; df -Pm / | awk "NR == 2 { print \$2 }"' </dev/null 2>&1); rc=$?
 mb=$(echo "$out" | tail -n 1)
 [ "$rc" = 0 ] && [[ "$(echo "$out" | head -n 1)" =~ ^bash\ [0-9]+$ ]] && [[ "$mb" =~ ^[0-9]+$ ]] \
-  && [ "$mb" -gt $((gib * 1024 * 9 / 10)) ] && [ "$mb" -le $((gib * 1024)) ] && { [ "${IMG%%-*}" != debian ] || [ "$gib" = 4 ]; } \
-  && ok "$IMG has bash and a ${gib}G scratch disk" \
-  || bad "image contents" "rc=$rc gib=$gib out=$(echo "$out" | tr '\n' ' ' | tail -c 200)"
+  && [ "$mb" -gt $((gib * 1024 * 9 / 10)) ] && [ "$mb" -le $((gib * 1024)) ] && [ "$asked" = "$want" ] \
+  && ok "$IMG has bash and a ${gib}G scratch disk (it asks for ${asked}G)" \
+  || bad "image contents" "rc=$rc gib=$gib asked=$asked out=$(echo "$out" | tr '\n' ' ' | tail -c 200)"
 
 # 1 exit code + live output. with --net given nothing else is said; a run
 # left without one whose command fails gets one line saying it had no network
@@ -51,7 +62,7 @@ out=$(tar -C "$T/proj" -c . | sudo burner run --img "$IMG" --in tar -- 'cat /wor
 # 2b an --in tar with a ../ member. busybox tar drops the ../ and goes on,
 # GNU tar refuses the member and fails, and then the command doesn't run:
 # 125 and input_error. each image's own result, so neither drifts unseen.
-# debian-systemd is debian's tar
+# debian-systemd and docker have debian's tar
 python3 -I - "$T/dotdot.tar" <<'EOF'
 import io, sys, tarfile
 t = tarfile.open(sys.argv[1], "w")
@@ -62,7 +73,7 @@ EOF
 out=$(sudo burner run --img "$IMG" --in tar --status-fd 2 -- 'ls /work' < "$T/dotdot.tar" 2>"$T/dotdot.err"); rc=$?
 st=$(tail -n 1 "$T/dotdot.err" | grep -o '"outcome":"[a-z_]*"' | cut -d'"' -f4)
 case $IMG in
-    debian|debian-systemd) [ "$rc" = 125 ] && [ "$st" = input_error ] && [ "$out" != "${out#burner: input tar did not unpack}" ] ;;
+    debian|debian-systemd|docker) [ "$rc" = 125 ] && [ "$st" = input_error ] && [ "$out" != "${out#burner: input tar did not unpack}" ] ;;
     *) [ "$rc" = 0 ] && [ "$st" = exited ] && [ "$out" = "$(printf 'ok.txt\nup.txt')" ] ;;
 esac && ok "--in tar with a ../ member: rc $rc, $st" || bad "../ in --in tar" "rc=$rc outcome=$st out=$out $(head -c 200 "$T/dotdot.err")"
 
@@ -73,12 +84,12 @@ out=$(sudo burner run --img "$IMG" --mem 256 -- 'awk "BEGIN{s=\"x\"; for(i=0;;i+
 echo "$out" | grep -qx grew && echo "$out" | grep -qE 'after=(137|1|2)' && [ "$rc" = 0 ] && ok "memory bomb contained (guest OOM, VM survived)" \
   || bad "memory bomb" "rc=$rc out=$(echo "$out" | tail -2 | tr '\n' ' ')"
 
-# 4 fork bomb + busy loops: the VM's cgroup stays within 1 core and the run ends
+# 4 fork bomb + busy loops: a 1 vcpu VM's cgroup stays within 1 core and the run ends
 # by the TTL. a bomb that brings the guest kernel down ends it early with 125,
 # which is just as contained. `wait` keeps the job going: on a fast box the shell
 # could get out of f and exit 0 before the bomb takes over
 s=$(date +%s)
-( sudo burner run --img "$IMG" --ttl 25s --tag forkbomb -- 'for i in 1 2 3 4; do (while :; do :; done) & done; f(){ f|f& }; f; wait' </dev/null >/dev/null 2>&1; echo $? > "$T/fork.rc" ) &
+( sudo burner run --img "$IMG" --cpus 1 --ttl 25s --tag forkbomb -- 'for i in 1 2 3 4; do (while :; do :; done) & done; f(){ f|f& }; f; wait' </dev/null >/dev/null 2>&1; echo $? > "$T/fork.rc" ) &
 sleep 4
 vid=$(sudo burner ls | awk '/forkbomb/{print $1}')
 # usage and the uptime it was read at, in one process: on a busy host each sudo
@@ -169,14 +180,14 @@ s=$(date +%s); sudo burner run --img "$IMG" --ttl 15s -- 'sleep 300' </dev/null 
 
 # 10 concurrency: 2 run, the 3rd waits
 s=$(date +%s)
-for i in 1 2 3; do ( sudo burner run --img "$IMG" --tag t$i -- 'sleep 12' </dev/null >/dev/null 2>"$T/c$i.err"; echo $? > "$T/c$i.rc" ) & sleep 0.5; done
+for i in 1 2 3; do ( sudo burner run --img "$IMG" "${SMALL[@]}" --tag t$i -- 'sleep 12' </dev/null >/dev/null 2>"$T/c$i.err"; echo $? > "$T/c$i.rc" ) & sleep 0.5; done
 sleep 6; running=$(sudo burner ls | grep -c '^burner-'); wait; e=$(date +%s)
 grep -q 'waiting for a slot' "$T"/c*.err && [ "$running" = 2 ] && [ "$(cat "$T"/c*.rc | sort -u)" = 0 ] && [ $((e-s)) -ge 24 ] \
   && ok "concurrency: 2 ran, 3rd queued, all finished (${running} at once, $((e-s))s)" \
   || bad "concurrency" "running=$running rcs=$(cat "$T"/c*.rc | tr '\n' ' ') secs=$((e-s))"
 
 # 10b two VMs at once: each firecracker runs as its own uid out of jail.uid_base
-for i in 1 2; do ( sudo burner run --img "$IMG" --tag u$i -- 'sleep 10' </dev/null >/dev/null 2>&1 ) & done
+for i in 1 2; do ( sudo burner run --img "$IMG" "${SMALL[@]}" --tag u$i -- 'sleep 10' </dev/null >/dev/null 2>&1 ) & done
 sleep 6
 uids=$(for p in $(cat /sys/fs/cgroup/burner/burner-*/cgroup.procs 2>/dev/null); do awk '/^Uid:/{print $3}' "/proc/$p/status"; done | sort -u | tr '\n' ' ')
 wait
@@ -225,10 +236,10 @@ head=$(sudo env -u SUDO_UID burner ls | head -n 1)
 
 # 12c kill --tag and --mine stop the caller's VMs and nobody else's, and
 # --wait gives up queueing when it says
-( sudo burner run --img "$IMG" --tag grp -- 'sleep 300' </dev/null >/dev/null 2>"$T/g1.err"; echo $? > "$T/g1.rc" ) &
-( sudo env SUDO_UID=4242 burner run --img "$IMG" --tag grp -- 'sleep 300' </dev/null >/dev/null 2>&1; echo $? > "$T/g2.rc" ) &
+( sudo burner run --img "$IMG" "${SMALL[@]}" --tag grp -- 'sleep 300' </dev/null >/dev/null 2>"$T/g1.err"; echo $? > "$T/g1.rc" ) &
+( sudo env SUDO_UID=4242 burner run --img "$IMG" "${SMALL[@]}" --tag grp -- 'sleep 300' </dev/null >/dev/null 2>&1; echo $? > "$T/g2.rc" ) &
 for _ in $(seq 40); do [ "$(sudo env -u SUDO_UID burner ls | grep -c ' grp ')" = 2 ] && break; sleep 0.25; done
-ws=$(date +%s); sudo burner run --img "$IMG" --wait 3s -- true </dev/null >/dev/null 2>"$T/w.err"; rw=$?; we=$(date +%s)
+ws=$(date +%s); sudo burner run --img "$IMG" "${SMALL[@]}" --wait 3s -- true </dev/null >/dev/null 2>"$T/w.err"; rw=$?; we=$(date +%s)
 kt=$(sudo burner kill --tag grp --json); rt=$?
 left=$(sudo env -u SUDO_UID burner ls | grep -c ' grp ')
 km=$(sudo burner kill --mine); rm_=$?
