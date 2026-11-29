@@ -31,6 +31,7 @@ const EXE_MAX: usize = 4096;
 /// flush after this many lines, and at least once a second
 const FLUSH_LINES: usize = 64;
 
+const PROC_EVENT_FORK: u32 = 0x0000_0001;
 const PROC_EVENT_EXEC: u32 = 0x0000_0002;
 const PROC_EVENT_EXIT: u32 = 0x8000_0000;
 const CN_IDX_PROC: u32 = 1;
@@ -89,6 +90,10 @@ pub enum Event {
     Exec(i32, u64),
     /// pid, the raw wait status
     Exit(i32, u32),
+    /// a new thread: its tid, the tgid it joined
+    Thread(i32, i32),
+    /// a thread that isn't its group's leader exited: tid, tgid
+    ThreadExit(i32, i32),
 }
 
 /// lowercase hex of the bytes
@@ -130,8 +135,8 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 }
 
 /// the events in one datagram. a datagram can hold more than one netlink
-/// message, so it walks them by nlmsg_len. anything short, of another
-/// connector, or a thread's (pid != tgid) is left out
+/// message, so it walks them by nlmsg_len. anything short or of another
+/// connector is left out, and of forks only the new threads are kept
 pub fn parse(buf: &[u8]) -> Vec<Event> {
     let mut out = Vec::new();
     let mut at = 0;
@@ -163,13 +168,20 @@ fn parse_one(m: &[u8]) -> Option<Event> {
     let ts = u64_at(ev, 8)?;
     let pid = u32_at(ev, EV_HEAD)? as i32;
     let tgid = u32_at(ev, EV_HEAD + 4)? as i32;
-    // a thread's exec or exit is the same process's, so only the leader's
-    if pid != tgid {
-        return None;
-    }
     match what {
-        PROC_EVENT_EXEC => Some(Event::Exec(pid, ts)),
-        PROC_EVENT_EXIT => Some(Event::Exit(pid, u32_at(ev, EV_HEAD + 8)?)),
+        // the child's tid and tgid come after the parent's
+        PROC_EVENT_FORK => {
+            let tid = u32_at(ev, EV_HEAD + 8)? as i32;
+            let group = u32_at(ev, EV_HEAD + 12)? as i32;
+            (tid != group).then_some(Event::Thread(tid, group))
+        }
+        // the kernel sends an exec after the other threads are gone, from
+        // the one left as the leader
+        PROC_EVENT_EXEC => (pid == tgid).then_some(Event::Exec(pid, ts)),
+        // a leader's exit isn't its process's end while another thread
+        // lives, so threads' exits are kept apart, not dropped
+        PROC_EVENT_EXIT if pid == tgid => Some(Event::Exit(pid, u32_at(ev, EV_HEAD + 8)?)),
+        PROC_EVENT_EXIT => Some(Event::ThreadExit(pid, tgid)),
         _ => None,
     }
 }
@@ -212,15 +224,22 @@ pub fn parse_nspid(b: &[u8]) -> Vec<i32> {
 }
 
 /// with --job-ns: when the job's own pid namespace is there. it starts with
-/// its pid 1's exec, before anything in it can run, and ends with that pid
-/// 1's exit, which the kernel sends after it has stopped every process in
-/// it, letting none in after. so no exec before or after can be the job's:
-/// they're guest init's own, which one already gone when it's read can't be
-/// told apart from
+/// its pid 1's exec, before anything in it can run. it ends when pid 1's
+/// whole thread group is gone: the kernel stops every other process in the
+/// namespace, letting none in after, before the last of those threads sends
+/// its exit. the leader's exit alone isn't that, since another thread of pid
+/// 1 can live on and start processes. so the threads are counted from the
+/// fork and exit events, and the end is only taken when the last one's exit
+/// comes and /proc agrees the group is gone. no exec before or after can be
+/// the job's: they're guest init's own, which one already gone when it's
+/// read can't be told apart from. where the end can't be shown it stays
+/// open, every exec still counts, and the report is marked incomplete
 #[derive(Debug, Default)]
 pub struct JobNs {
     /// pid 1 of the job's namespace, as this one numbers it
     init: Option<i32>,
+    /// its threads with no exit seen yet
+    threads: std::collections::HashSet<i32>,
     over: bool,
 }
 
@@ -228,17 +247,53 @@ impl JobNs {
     /// an exec outside the listener's own namespace, with its NSpid. the
     /// first one one level down that is its namespace's pid 1 is the job's:
     /// guest init makes only that one, and a namespace the job makes is
-    /// further down
+    /// further down. a later exec of that pid is one of its threads taking
+    /// the leader's tid
     pub fn exec(&mut self, pid: i32, nspid: &[i32]) {
-        if self.init.is_none() && !self.over && nspid == [pid, 1] {
-            self.init = Some(pid);
+        if self.over {
+            return;
+        }
+        match self.init {
+            None if nspid == [pid, 1] => {
+                self.init = Some(pid);
+                self.threads.insert(pid);
+            }
+            // the thread that made the exec had another tid, which sends no
+            // exit, so it stays counted and the end can't be taken: open,
+            // never early
+            Some(init) if init == pid => {
+                self.threads.insert(pid);
+            }
+            _ => {}
         }
     }
 
-    pub fn exit(&mut self, pid: i32) {
-        if self.init == Some(pid) {
+    /// a new thread, tid in tgid's group
+    pub fn thread(&mut self, tid: i32, tgid: i32) {
+        if !self.over && self.init == Some(tgid) {
+            self.threads.insert(tid);
+        }
+    }
+
+    /// any thread's exit. true when it was the last thread of the job's pid
+    /// 1 by the events: then /proc has to say the group is gone ([`Self::end`])
+    pub fn exit(&mut self, tid: i32, tgid: i32) -> bool {
+        if self.over || self.init != Some(tgid) {
+            return false;
+        }
+        self.threads.remove(&tid) && self.threads.is_empty()
+    }
+
+    /// what /proc said ([`init_gone`]) after the last thread's exit. only a
+    /// sure yes ends the namespace
+    pub fn end(&mut self, gone: Option<bool>) {
+        if gone == Some(true) {
             self.over = true;
         }
+    }
+
+    pub fn init(&self) -> Option<i32> {
+        self.init
     }
 
     pub fn over(&self) -> bool {
@@ -250,6 +305,35 @@ impl JobNs {
     pub fn seen(&self) -> bool {
         self.init.is_some()
     }
+}
+
+/// whether the job's pid 1 is gone, thread group and all, from its
+/// /proc/PID/status as read now: Some(true) once it's been reaped (only a
+/// group with no thread left can be), its pid is another process's, or it's
+/// a zombie with no thread left beside it. None when the read failed some
+/// other way or the fields aren't there
+pub fn init_gone(status: Result<&[u8], std::io::ErrorKind>, init: i32) -> Option<bool> {
+    let b = match status {
+        Ok(b) => b,
+        Err(std::io::ErrorKind::NotFound) => return Some(true),
+        Err(_) => return None,
+    };
+    let nspid = parse_nspid(b);
+    if nspid.is_empty() {
+        return None;
+    }
+    if nspid != [init, 1] {
+        return Some(true);
+    }
+    let field = |name: &[u8]| {
+        b.split(|c| *c == b'\n')
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(|v| v.split_whitespace().next().map(str::to_string))
+    };
+    let threads: u32 = field(b"Threads:")?.parse().ok()?;
+    let state = field(b"State:")?;
+    Some(threads == 1 && (state == "Z" || state == "X"))
 }
 
 /// what /proc had on a process right after its exec
@@ -491,10 +575,10 @@ pub(crate) mod linux {
         }
     }
 
-    fn read_capped(path: &str, cap: u64) -> Option<Vec<u8>> {
+    fn read_capped(path: &str, cap: u64) -> std::io::Result<Vec<u8>> {
         let mut v = Vec::new();
-        File::open(path).ok()?.take(cap).read_to_end(&mut v).ok()?;
-        Some(v)
+        File::open(path)?.take(cap).read_to_end(&mut v)?;
+        Ok(v)
     }
 
     /// what /proc still has on PID, and its NSpid. a process already gone
@@ -591,6 +675,8 @@ pub(crate) mod linux {
                             return;
                         }
                         seen = Some(e);
+                    } else {
+                        self.job.exec(pid, &[]);
                     }
                     self.counts.started += 1;
                     if self.counts.listed >= LISTED_MAX as u64 || self.out.full {
@@ -612,12 +698,28 @@ pub(crate) mod linux {
                     }
                 }
                 Event::Exit(pid, status) => {
-                    self.job.exit(pid);
+                    self.job_exit(pid, pid);
                     if self.listed.remove(&pid) {
                         self.out.line(&q_line(pid, status));
                     }
                 }
+                Event::Thread(tid, tgid) => self.job.thread(tid, tgid),
+                Event::ThreadExit(tid, tgid) => self.job_exit(tid, tgid),
             }
+        }
+
+        /// the last thread of the job's pid 1 by the events: the end only
+        /// if /proc says the group is gone too
+        fn job_exit(&mut self, tid: i32, tgid: i32) {
+            if !self.job.exit(tid, tgid) {
+                return;
+            }
+            let Some(init) = self.job.init() else {
+                return;
+            };
+            let status = read_capped(&format!("/proc/{init}/status"), 16 << 10);
+            let gone = init_gone(status.as_deref().map_err(|e| e.kind()), init);
+            self.job.end(gone);
         }
     }
 
@@ -752,8 +854,9 @@ pub(crate) mod linux {
             }
         }
         // the job's pid 1 never came, or its exec went by unread: what was
-        // left out as before the job may have been the job's
-        if st.own_ns.is_some() && !st.job.seen() {
+        // left out as before the job may have been the job's. or its end
+        // was never shown: what came after may not all be guest init's
+        if st.own_ns.is_some() && !st.job.over() {
             st.counts.lost += 1;
         }
         st.out.flush();
@@ -808,11 +911,21 @@ mod tests {
             parse(&msg(PROC_EVENT_EXIT, 42, 42, &[256, 17, 1, 1])),
             [Event::Exit(42, 256)]
         );
-        // a thread's
+        // a thread's exit is kept apart, its exec can't be
         assert_eq!(parse(&msg(PROC_EVENT_EXEC, 43, 42, &[])), []);
-        assert_eq!(parse(&msg(PROC_EVENT_EXIT, 43, 42, &[0, 17])), []);
-        // fork and others are ignored
-        assert_eq!(parse(&msg(1, 42, 42, &[42, 42])), []);
+        assert_eq!(
+            parse(&msg(PROC_EVENT_EXIT, 43, 42, &[0, 17])),
+            [Event::ThreadExit(43, 42)]
+        );
+        // a fork that makes a thread, from any thread of the group
+        assert_eq!(
+            parse(&msg(PROC_EVENT_FORK, 43, 42, &[44, 42])),
+            [Event::Thread(44, 42)]
+        );
+        // a new process's fork, and other events, are ignored
+        assert_eq!(parse(&msg(PROC_EVENT_FORK, 42, 42, &[45, 45])), []);
+        assert_eq!(parse(&msg(PROC_EVENT_FORK, 42, 42, &[45])), []);
+        assert_eq!(parse(&msg(0x0000_0004, 42, 42, &[0, 0])), []);
         // two in one datagram
         let mut two = msg(PROC_EVENT_EXEC, 1, 1, &[]);
         two.extend(msg(PROC_EVENT_EXEC, 2, 2, &[]));
@@ -879,6 +992,28 @@ mod tests {
         assert_eq!(parse_nspid(b""), Vec::<i32>::new());
     }
 
+    /// the events in order, as the listener hands them to JobNs, with what
+    /// /proc says after the last thread's exit
+    fn feed(j: &mut JobNs, events: &[Event], proc_says: Option<bool>) {
+        for e in events {
+            let last = match *e {
+                Event::Exec(pid, _) => {
+                    j.exec(pid, &[]);
+                    false
+                }
+                Event::Thread(tid, tgid) => {
+                    j.thread(tid, tgid);
+                    false
+                }
+                Event::Exit(pid, _) => j.exit(pid, pid),
+                Event::ThreadExit(tid, tgid) => j.exit(tid, tgid),
+            };
+            if last {
+                j.end(proc_says);
+            }
+        }
+    }
+
     #[test]
     fn only_while_the_jobs_namespace_is_there_is_an_exec_its() {
         let mut j = JobNs::default();
@@ -892,30 +1027,115 @@ mod tests {
         j.exec(380, &[380, 5]);
         // a namespace the job made: its pid 1 is further down, not the job's
         j.exec(390, &[390, 9, 1]);
-        j.exit(390);
-        j.exit(380);
+        assert!(!j.exit(390, 390));
+        assert!(!j.exit(380, 380));
         // one already gone when it was read has no NSpid to go by
         j.exec(395, &[]);
         assert!(j.seen() && !j.over(), "the job's namespace is still there");
-        j.exit(373);
+        assert!(j.exit(373, 373), "its pid 1's only thread");
+        j.end(Some(true));
         assert!(j.over());
         // and stays over, whatever reuses the pids
         j.exec(400, &[400, 1]);
-        j.exit(400);
+        assert!(!j.exit(400, 400));
+        j.thread(401, 373);
+        assert!(!j.exit(401, 373));
         assert!(j.over());
 
         // its pid 1 never seen: never over, and the listener counts a loss
         let mut j = JobNs::default();
         j.exec(380, &[380, 5]);
         j.exec(395, &[]);
-        j.exit(380);
-        j.exit(395);
+        assert!(!j.exit(380, 380));
+        assert!(!j.exit(395, 395));
         assert!(!j.seen() && !j.over());
         // a pid 1 a level down that isn't the pid it says
         j.exec(12, &[13, 1]);
-        j.exit(12);
-        j.exit(13);
+        assert!(!j.exit(12, 12));
+        assert!(!j.exit(13, 13));
         assert!(!j.over());
+    }
+
+    #[test]
+    fn the_jobs_pid_1_leader_exiting_isnt_its_end() {
+        // pid 1 makes a thread, its leader exits, and the thread starts a
+        // process that execs: that exec is the job's
+        let mut j = JobNs::default();
+        j.exec(373, &[373, 1]);
+        feed(
+            &mut j,
+            &[Event::Thread(374, 373), Event::Exit(373, 0)],
+            Some(true),
+        );
+        assert!(!j.over(), "a thread of pid 1 is still there");
+        feed(&mut j, &[Event::Exec(380, 0)], Some(true));
+        assert!(!j.over(), "the thread's child's exec is the job's");
+        // a thread that thread makes, and the first one going
+        feed(
+            &mut j,
+            &[Event::Thread(375, 373), Event::ThreadExit(374, 373)],
+            Some(true),
+        );
+        assert!(!j.over());
+        // threads of other groups don't count
+        feed(
+            &mut j,
+            &[Event::Thread(376, 380), Event::ThreadExit(376, 380)],
+            Some(true),
+        );
+        assert!(!j.over());
+        // the last one: over, if /proc agrees
+        feed(&mut j, &[Event::ThreadExit(375, 373)], Some(true));
+        assert!(j.over());
+
+        // /proc says the group is still there, or can't say: never over,
+        // so every exec still counts and the listener counts a loss
+        for says in [Some(false), None] {
+            let mut j = JobNs::default();
+            j.exec(373, &[373, 1]);
+            feed(&mut j, &[Event::Exit(373, 0)], says);
+            assert!(!j.over(), "{says:?}");
+        }
+
+        // a thread of pid 1 execs: its old tid sends no exit, so the end
+        // can't be shown, whichever way round the leader's exit comes
+        for leader_first in [true, false] {
+            let mut j = JobNs::default();
+            j.exec(373, &[373, 1]);
+            j.thread(374, 373);
+            let ev = if leader_first {
+                [Event::Exit(373, 9), Event::Exec(373, 0)]
+            } else {
+                [Event::Exec(373, 0), Event::Exit(373, 9)]
+            };
+            feed(&mut j, &ev, Some(true));
+            feed(&mut j, &[Event::Exit(373, 0)], Some(true));
+            assert!(!j.over(), "leader first: {leader_first}");
+        }
+    }
+
+    #[test]
+    fn whether_pid_1s_group_is_gone() {
+        use std::io::ErrorKind;
+        let st = |state: &str, threads: u32| {
+            format!("Name:\tsh\nState:\t{state}\nTgid:\t373\nNSpid:\t373\t1\nThreads:\t{threads}\n")
+        };
+        let gone = |s: &str| init_gone(Ok(s.as_bytes()), 373);
+        assert_eq!(gone(&st("S (sleeping)", 1)), Some(false));
+        // its leader a zombie, another thread still running
+        assert_eq!(gone(&st("Z (zombie)", 2)), Some(false));
+        assert_eq!(gone(&st("Z (zombie)", 1)), Some(true));
+        assert_eq!(gone(&st("X (dead)", 1)), Some(true));
+        // reaped, or the pid taken by another process since
+        assert_eq!(init_gone(Err(ErrorKind::NotFound), 373), Some(true));
+        assert_eq!(gone("NSpid:\t373\nState:\tR\nThreads:\t1\n"), Some(true));
+        assert_eq!(gone("NSpid:\t373\t4\nState:\tR\nThreads:\t1\n"), Some(true));
+        // can't tell
+        assert_eq!(init_gone(Err(ErrorKind::PermissionDenied), 373), None);
+        assert_eq!(gone(""), None);
+        assert_eq!(gone("NSpid:\t373\t1\nState:\tZ\n"), None);
+        assert_eq!(gone("NSpid:\t373\t1\nThreads:\t1\n"), None);
+        assert_eq!(gone("NSpid:\t373\t1\nState:\tZ\nThreads:\tx\n"), None);
     }
 
     #[test]
