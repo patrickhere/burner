@@ -125,8 +125,12 @@ ca_pem() {
         | sed -n '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/p'
 }
 
-# pid $1 as an R line on stdout
+# pid $1 as an R line on stdout, in one exec with the helper
 left_note() {
+    if [ -x "$GUEST" ]; then
+        "$GUEST" running "$1"
+        return
+    fi
     e=$(readlink "/proc/$1/exe" 2>/dev/null)
     eh=-
     if [ -n "$e" ]; then eh=$(hexof "$e"); fi
@@ -141,8 +145,14 @@ left_note() {
 
 # --report, in the job's pid namespace when the job has exited: what it left
 # running, which the kernel stops with the namespace. the pids are taken
-# before anything here forks, so none of this function's own are listed
+# before anything here forks, so none of this function's own are listed.
+# the helper does it in one exec: the tools here are a few short ones per
+# process, each an exec the listener may not get to before it's gone
 left_running() {
+    if [ -x "$GUEST" ]; then
+        "$GUEST" running
+        return
+    fi
     pids=""
     for d in /proc/[0-9]*; do pids="$pids ${d#/proc/}"; done
     n=0 bytes=0
