@@ -201,6 +201,57 @@ pub fn parse_status(b: &[u8]) -> (Option<i32>, Option<u32>) {
     (ppid, uid)
 }
 
+/// NSpid from /proc/PID/status: its pid in each pid namespace from the one
+/// the reader's /proc is for down to its own
+pub fn parse_nspid(b: &[u8]) -> Vec<i32> {
+    b.split(|c| *c == b'\n')
+        .find_map(|l| l.strip_prefix(b"NSpid:"))
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .map(|v| v.split_whitespace().map_while(|n| n.parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// with --job-ns: when the job's own pid namespace is there. it starts with
+/// its pid 1's exec, before anything in it can run, and ends with that pid
+/// 1's exit, which the kernel sends after it has stopped every process in
+/// it, letting none in after. so no exec before or after can be the job's:
+/// they're guest init's own, which one already gone when it's read can't be
+/// told apart from
+#[derive(Debug, Default)]
+pub struct JobNs {
+    /// pid 1 of the job's namespace, as this one numbers it
+    init: Option<i32>,
+    over: bool,
+}
+
+impl JobNs {
+    /// an exec outside the listener's own namespace, with its NSpid. the
+    /// first one one level down that is its namespace's pid 1 is the job's:
+    /// guest init makes only that one, and a namespace the job makes is
+    /// further down
+    pub fn exec(&mut self, pid: i32, nspid: &[i32]) {
+        if self.init.is_none() && !self.over && nspid == [pid, 1] {
+            self.init = Some(pid);
+        }
+    }
+
+    pub fn exit(&mut self, pid: i32) {
+        if self.init == Some(pid) {
+            self.over = true;
+        }
+    }
+
+    pub fn over(&self) -> bool {
+        self.over
+    }
+
+    /// the job's pid 1 has come: from its exec on, until it's over, an exec
+    /// can be the job's
+    pub fn seen(&self) -> bool {
+        self.init.is_some()
+    }
+}
+
 /// what /proc had on a process right after its exec
 #[derive(Debug, Default, PartialEq)]
 pub struct Exec {
@@ -446,23 +497,23 @@ pub(crate) mod linux {
         Some(v)
     }
 
-    /// what /proc still has on PID. a process already gone gives what's
-    /// left, down to nothing
-    fn look(pid: i32) -> Exec {
+    /// what /proc still has on PID, and its NSpid. a process already gone
+    /// gives what's left, down to nothing
+    fn look(pid: i32) -> (Exec, Vec<i32>) {
         let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
             .map(|p| p.as_os_str().as_bytes().to_vec())
             .filter(|p| !p.is_empty() && p.len() <= EXE_MAX);
         let cmdline = read_capped(&format!("/proc/{pid}/cmdline"), CMDLINE_MAX).unwrap_or_default();
-        let (ppid, uid) = read_capped(&format!("/proc/{pid}/status"), 16 << 10)
-            .map(|s| parse_status(&s))
-            .unwrap_or((None, None));
-        Exec {
+        let status = read_capped(&format!("/proc/{pid}/status"), 16 << 10).unwrap_or_default();
+        let (ppid, uid) = parse_status(&status);
+        let e = Exec {
             ppid,
             uid,
             exe,
             cmdline,
-        }
+        };
+        (e, parse_nspid(&status))
     }
 
     /// OUT, buffered, with the size cap and the flush rule
@@ -517,17 +568,30 @@ pub(crate) mod linux {
         me: i32,
         /// with --job-ns: this pid namespace's link, whose execs are init's
         own_ns: Option<std::path::PathBuf>,
+        job: JobNs,
     }
 
     impl State {
         fn event(&mut self, e: Event) {
             match e {
                 Event::Exec(pid, _) | Event::Exit(pid, _) if pid == self.me => {}
+                Event::Exec(..) if self.job.over() => {}
                 Event::Exec(pid, _)
                     if self.own_ns.as_ref().is_some_and(|ns| {
                         std::fs::read_link(format!("/proc/{pid}/ns/pid")).is_ok_and(|l| l == *ns)
                     }) => {}
                 Event::Exec(pid, ts) => {
+                    // before the job's pid 1 has come, only to see if it's
+                    // this one: nothing earlier is the job's
+                    let mut seen = None;
+                    if self.own_ns.is_some() && !self.job.seen() {
+                        let (e, nspid) = look(pid);
+                        self.job.exec(pid, &nspid);
+                        if !self.job.seen() {
+                            return;
+                        }
+                        seen = Some(e);
+                    }
                     self.counts.started += 1;
                     if self.counts.listed >= LISTED_MAX as u64 || self.out.full {
                         self.counts.not_listed += 1;
@@ -536,7 +600,8 @@ pub(crate) mod linux {
                     // the kernel stamps events with the monotonic clock, so
                     // T is when the exec happened, not when we got to it
                     let t = Duration::from_nanos(ts.saturating_sub(self.start_ns));
-                    let line = x_line(t, pid, &look(pid));
+                    let e = seen.unwrap_or_else(|| look(pid).0);
+                    let line = x_line(t, pid, &e);
                     if self.out.line(&line) {
                         self.counts.listed += 1;
                         if self.listed.len() < LISTED_MAX {
@@ -547,6 +612,7 @@ pub(crate) mod linux {
                     }
                 }
                 Event::Exit(pid, status) => {
+                    self.job.exit(pid);
                     if self.listed.remove(&pid) {
                         self.out.line(&q_line(pid, status));
                     }
@@ -638,6 +704,7 @@ pub(crate) mod linux {
             own_ns: job_ns
                 .then(|| std::fs::read_link("/proc/self/ns/pid").ok())
                 .flatten(),
+            job: JobNs::default(),
         };
         let mut buf = vec![0u8; 16 << 10];
         // subscribed: guest init waits for this before it starts the job,
@@ -683,6 +750,11 @@ pub(crate) mod linux {
             if Instant::now() >= until {
                 break;
             }
+        }
+        // the job's pid 1 never came, or its exec went by unread: what was
+        // left out as before the job may have been the job's
+        if st.own_ns.is_some() && !st.job.seen() {
+            st.counts.lost += 1;
         }
         st.out.flush();
         write_end(out, &end_line(&st.counts, started.elapsed()));
@@ -796,6 +868,54 @@ mod tests {
         assert_eq!(parse_status(s), (Some(1), Some(1000)));
         assert_eq!(parse_status(b"Name:\tx\xff\n"), (None, None));
         assert_eq!(parse_status(b"PPid:\tzz\nUid:\n"), (None, None));
+    }
+
+    #[test]
+    fn nspid() {
+        let s = b"Name:\tsh\nPid:\t373\nPPid:\t370\nNSpid:\t373\t1\nNSpgid:\t373\t1\n";
+        assert_eq!(parse_nspid(s), [373, 1]);
+        assert_eq!(parse_nspid(b"NSpid:\t9\n"), [9]);
+        assert_eq!(parse_nspid(b"Pid:\t9\n"), Vec::<i32>::new());
+        assert_eq!(parse_nspid(b""), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn only_while_the_jobs_namespace_is_there_is_an_exec_its() {
+        let mut j = JobNs::default();
+        // guest init's own before it, one of them gone when it was read
+        j.exec(370, &[370]);
+        j.exec(371, &[]);
+        assert!(!j.seen(), "nothing before the job's pid 1 is the job's");
+        // the job's pid 1 (guest init's jobns), then what runs under it
+        j.exec(373, &[373, 1]);
+        assert!(j.seen());
+        j.exec(380, &[380, 5]);
+        // a namespace the job made: its pid 1 is further down, not the job's
+        j.exec(390, &[390, 9, 1]);
+        j.exit(390);
+        j.exit(380);
+        // one already gone when it was read has no NSpid to go by
+        j.exec(395, &[]);
+        assert!(j.seen() && !j.over(), "the job's namespace is still there");
+        j.exit(373);
+        assert!(j.over());
+        // and stays over, whatever reuses the pids
+        j.exec(400, &[400, 1]);
+        j.exit(400);
+        assert!(j.over());
+
+        // its pid 1 never seen: never over, and the listener counts a loss
+        let mut j = JobNs::default();
+        j.exec(380, &[380, 5]);
+        j.exec(395, &[]);
+        j.exit(380);
+        j.exit(395);
+        assert!(!j.seen() && !j.over());
+        // a pid 1 a level down that isn't the pid it says
+        j.exec(12, &[13, 1]);
+        j.exit(12);
+        j.exit(13);
+        assert!(!j.over());
     }
 
     #[test]
