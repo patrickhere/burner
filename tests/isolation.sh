@@ -889,6 +889,17 @@ shs=$(grep -ao 'SIG=[0-9a-f]\{16\}=' "$T/shsig.out" | head -n 1 | tr -dc '0-9a-f
   && ok "a shell's commands start with SIGINT, SIGQUIT and SIGPIPE at their defaults" \
   || bad "the shell's signal dispositions" "SigIgn=$shs $(tr -d '\r' < "$T/shsig.out" | tail -n 4 | tr '\n' ' ')"
 
+# 38e the time limit stops the job and nothing but the job writes its
+# stderr: no shell's Terminated after its last line. both streams' last
+# lines are whole and the job's own
+sudo burner run --img "$IMG" --cpus 2 --ttl 8s --status-fd 3 -- 'i=0; while :; do echo "o$i"; echo "e$i" >&2; i=$((i + 1)); sleep 0.05; done' \
+  </dev/null >"$T/tt.out" 2>"$T/tt.err" 3>"$T/tt.st"; rtt=$?
+odd=$(grep -v '^burner:' "$T/tt.err" | grep -cv '^e[0-9]*$')
+oodd=$(grep -cv '^o[0-9]*$' "$T/tt.out")
+[ "$rtt" = 124 ] && [ "$odd" = 0 ] && [ "$oodd" = 0 ] && [ -s "$T/tt.out" ] \
+  && ok "the time limit leaves no line in the job's streams that the job didn't write" \
+  || bad "the time limit's stderr" "rc=$rtt odd_stderr=$odd odd_stdout=$oodd $(grep -v '^[oe][0-9]*$' "$T/tt.err" "$T/tt.out" | head -n 3 | tr '\n' ' ')"
+
 # 39 the run log keeps refused runs: an unknown image shows as refused
 sudo burner run --img nope -- true </dev/null >/dev/null 2>&1; rn=$?
 sudo burner log --list --limit 3 2>/dev/null | grep '  nope  ' | grep -q ' refused ' && [ "$rn" = 2 ] \

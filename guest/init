@@ -228,6 +228,14 @@ run_as() {
     fi
 }
 
+# the job in place of this shell, as the burner user when $1 says so: run.sh
+# through the helper or su, the two shapes run_as has for it
+job_exec() {
+    [ "$1" = burner ] || exec /bin/sh /job/run.sh
+    [ ! -x "$GUEST" ] || exec "$GUEST" as-user burner -- /bin/sh /job/run.sh
+    exec su -s /bin/sh -c '/bin/sh /job/run.sh' burner
+}
+
 # burner shell: runs login shell $1 (as user $4 when given) and waits for it. the shell runs under a
 # small sh in a session of its own, which owns it: that sh checks it got the
 # console as its controlling tty and that the shell runs at all, says the
@@ -295,10 +303,15 @@ fi
 # log and /out. the job's exit code goes in result/jobrc, since unshare
 # passes a pid 1 that reboot(2) ended on as SIGINT or SIGHUP, which looks
 # like a command's 130 or 129
+#
+# the job's stderr comes in on fd 3. this shell's own stderr stays the one
+# unshare got, which goes nowhere: a shell says Terminated (or Killed,
+# Hangup) on the stderr it has when the child it waits on dies of a signal,
+# the watchdog's TERM at the time limit say, and those words aren't the
+# job's. the job gets fd 3 as its stderr in a subshell that execs it
 if [ "${1:-}" = jobns ]; then
-    exec 2>&3 3>&-
     if [ "${2:-}" = 2 ]; then
-        image_start
+        image_start 2>&3
         # protocol 2: the control state is init's alone. this namespace's
         # copy of /result goes before the job (nothing above it is shared
         # with init's, so init's stays), and the exit code goes out on the
@@ -317,34 +330,30 @@ if [ "${1:-}" = jobns ]; then
             && { [ ! -e /result/head ] || { [ -p /result/err.fifo ] && [ ! -e /result/errhead ]; }; }; do
             sleep 0.01; n=$((n + 1))
         done
-        [ -n "${4:-}" ] && [ -S /result/procs.sock ] && "$GUEST" procs-mark /result/procs.sock /result
+        [ -n "${4:-}" ] && [ -S /result/procs.sock ] && "$GUEST" procs-mark /result/procs.sock /result 2>&3
         # still there: no mark, or its unmount failed
         if [ -e /result/proto ]; then
             umount -l /result 2>/dev/null || echo shared > /result/ctl
         fi
-        if [ "${3:-}" = burner ]; then
-            run_as burner job 4>&- 5>&-
-        else
-            /bin/sh /job/run.sh 4>&- 5>&-
-        fi
+        ( exec 2>&3 3>&- 4>&- 5>&-; job_exec "${3:-}" )
         echo $? >&4
         # fd 5 is init's strays file (--report). only as pid 1 of a pid
         # namespace of its own: in unit mode the job shares systemd's, and
         # unit_strays notes what it stops instead
         [ -n "${4:-}" ] && [ "$$" = 1 ] && left_running >&5 2>/dev/null
     else
-        image_start
-        /bin/sh /job/run.sh
+        image_start 2>&3
+        ( exec 2>&3 3>&-; exec /bin/sh /job/run.sh )
         echo $? > /result/jobrc
     fi
     exit 0
 fi
 
 # the job as the burner user (--user) where there are no namespaces for it.
-# jobns does this itself
+# jobns does this itself. its stderr on fd 3 too, as jobns has it
 if [ "${1:-}" = runas ]; then
-    image_start
-    run_as burner job
+    image_start 2>&3
+    ( exec 2>&3 3>&-; job_exec burner )
     exit $?
 fi
 
@@ -954,14 +963,17 @@ run_job() {
                 { $guard setsid $dfl /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns' < "$stdin" 3>&2 2>/dev/null; jobend $?; strays; } 2>&1 | capture
             fi
         elif [ -n "$split" ]; then
+            # the job's stderr on fd 3 and this shell's own nowhere, as in
+            # jobns: the shell says Terminated where its own stderr goes when
+            # the job dies of the watchdog's TERM
             mkfifo /result/err.fifo
             capture_err < /result/err.fifo &
             err_pid=$!
             # shellcheck disable=SC2016,SC2086
-            { setsid $dfl /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; [ ! -x /usr/lib/burner/start ] || /usr/lib/burner/start < /dev/null > /dev/null; exec /bin/sh /job/run.sh' sh "$user" < "$stdin" 2>/result/err.fifo; echo $? > /result/rc; strays; } 2>&1 | capture
+            { setsid $dfl /bin/sh -c 'exec 2>&3 3>&-; echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas 3>&2 2>/dev/null; [ ! -x /usr/lib/burner/start ] || /usr/lib/burner/start < /dev/null > /dev/null; exec /bin/sh /job/run.sh' sh "$user" < "$stdin" 3>/result/err.fifo 2>/dev/null; echo $? > /result/rc; strays; } 2>&1 | capture
         else
             # shellcheck disable=SC2016,SC2086
-            { setsid $dfl /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; [ ! -x /usr/lib/burner/start ] || /usr/lib/burner/start < /dev/null > /dev/null; exec /bin/sh /job/run.sh' sh "$user" < "$stdin"; echo $? > /result/rc; strays; } 2>&1 | capture
+            { setsid $dfl /bin/sh -c 'exec 2>&3 3>&-; echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas 3>&2 2>/dev/null; [ ! -x /usr/lib/burner/start ] || /usr/lib/burner/start < /dev/null > /dev/null; exec /bin/sh /job/run.sh' sh "$user" < "$stdin" 3>&2 2>/dev/null; echo $? > /result/rc; strays; } 2>&1 | capture
         fi
         [ -n "${watchdog:-}" ] && kill "$watchdog" 2>/dev/null
         end_job
