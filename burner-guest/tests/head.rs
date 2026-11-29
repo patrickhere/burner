@@ -268,10 +268,15 @@ fn killed_at(
     let state = std::fs::read_to_string(&state)
         .ok()
         .map(|s| liveview::parse(&s));
+    let seen = liveview::Seen {
+        shown: shown.len() as u64,
+        capped: false,
+        total: kept.len() as u64,
+    };
     let rest = if err {
-        liveview::err_rest(state, true, shown.len() as u64, false)
+        liveview::err_rest(state, true, seen)
     } else {
-        liveview::out_rest(state, true)
+        liveview::out_rest(state, true, seen)
     };
     let kept_len = kept.len();
     let mut user = shown;

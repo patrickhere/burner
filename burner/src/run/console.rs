@@ -52,7 +52,12 @@ pub(super) fn stream(
         Some(_) => Splitter::split(token),
         None => Splitter::new(token),
     };
-    let mut emit = |b: &[u8]| out.put(b, None);
+    // stdout bytes let out, burner's own count of what the console showed
+    let out_shown = std::cell::Cell::new(0u64);
+    let mut emit = |b: &[u8]| {
+        out_shown.set(out_shown.get() + b.len() as u64);
+        out.put(b, None)
+    };
     let mut to_err = |b: &[u8]| {
         if let Some(e) = err {
             e.put(b, None);
@@ -161,15 +166,18 @@ pub(super) fn stream(
     Live {
         outcome,
         capped,
+        stdout_shown: out_shown.get(),
         stderr_shown: sp.stderr_shown(),
     }
 }
 
 /// how the console went: how the VM ended, whether the console hit its cap
-/// (then the live view stopped early), and the stderr bytes shown live
+/// (then the live view stopped early), and the stdout and stderr bytes
+/// shown live
 pub(super) struct Live {
     pub(super) outcome: Outcome,
     pub(super) capped: bool,
+    pub(super) stdout_shown: u64,
     pub(super) stderr_shown: u64,
 }
 
@@ -1417,6 +1425,9 @@ fn rest_of(
     let gap = || {
         if let Some(g) = rest.gap {
             say(g.say(what));
+        }
+        for n in &rest.notes {
+            say(n.say(what));
         }
     };
     let Some(live) = rest.from else {

@@ -932,14 +932,33 @@ fn run_vm(
             *held = None;
             let until = Instant::now() + DELIVER_TIMEOUT;
             let state = |s: &Option<String>| s.as_deref().map(liveview::parse);
-            let rest = liveview::out_rest(state(&meta.out_live), meta.helper);
+            let len = |p: &Path, skipped: u64| {
+                fs::metadata(p)
+                    .map_or(0, |m| m.len())
+                    .saturating_add(skipped)
+            };
+            let seen = |n| liveview::Seen {
+                shown: n,
+                capped: shown.capped,
+                total: 0,
+            };
+            let rest = liveview::out_rest(
+                state(&meta.out_live),
+                meta.helper,
+                liveview::Seen {
+                    total: len(&log, meta.skipped),
+                    ..seen(shown.stdout_shown)
+                },
+            );
             print_rest(&meta, &log, rest, &live, &diag, until);
             if let Some(e) = &err_live {
                 let rest = liveview::err_rest(
                     state(&meta.err_live),
                     meta.helper,
-                    shown.stderr_shown,
-                    shown.capped,
+                    liveview::Seen {
+                        total: len(&err_log, meta.err_skipped),
+                        ..seen(shown.stderr_shown)
+                    },
                 );
                 print_rest_err(&meta, &err_log, rest, e, &diag, until);
             }

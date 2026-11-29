@@ -82,6 +82,8 @@ sudo closes fds above 2, so through sudo use `--json-fd 2`. the fd is checked be
 
 `outcome`, `rc` and `guest_*` are the guest's word. the job runs as root in the VM and can write what guest init reports back, so it can make a poweroff look like a clean exit or pick its own exit code. burner checks what it can from the host: a `timeout` only counts once the host's clock got to the guest's limit, and `killed`, `interrupted`, `busy` and the `-H` outcomes are burner's own.
 
+where each stream's print after the live view starts is the guest's word too: guest init says how much of the first 64K its console took. on debian-systemd a root job can rewrite that (it reaches init's state through `/proc`), and on any image the job's own output is its to write. so burner never goes by it alone: the print never starts past 64K, or past what burner itself showed of the stream live, and stderr goes on from burner's own count of its frames, which is exact. anything but a whole view that agrees with that count is said in a warning of kind `output`, so a stream can repeat or miss at most 64K, and never without one.
+
 
 ### the report
 

@@ -81,65 +81,125 @@ impl Gap {
     }
 }
 
+/// what else is said about where the print starts
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    /// the VM says its console stopped taking the stream after N bytes
+    Stopped(u64),
+    /// what burner showed live and what the VM says it showed don't agree:
+    /// the print goes on from `from`
+    Differs { shown: u64, said: u64, from: u64 },
+}
+
+impl Note {
+    pub fn say(self, what: &str) -> String {
+        match self {
+            Note::Stopped(n) => format!(
+                "the VM says its console stopped taking {what} after the first {n} bytes, the rest is from the copy it kept"
+            ),
+            Note::Differs { shown, said, from } => format!(
+                "burner showed {shown} bytes of {what} live and the VM says {said}, so it goes on from byte {from} and up to {} bytes there may be repeated or missing",
+                shown.abs_diff(said)
+            ),
+        }
+    }
+}
+
 /// where the print of the kept copy starts, as a byte of the stream (None:
 /// print none of it), and what to say
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rest {
     pub from: Option<u64>,
     pub gap: Option<Gap>,
+    pub notes: Vec<Note>,
 }
 
-/// stdout's. burner can't count what the console showed of it, since the
-/// kernel's and systemd's lines share the console, so it's the guest's
-/// state alone. with no state and no helper, the old capture: 64K live
-pub fn out_rest(state: Option<State>, helper: bool) -> Rest {
+/// what burner knows of a stream itself: the bytes of it the console
+/// showed live, whether the console hit its cap first, and the stream's
+/// length as the guest kept it (its kept copy and what was skipped)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub shown: u64,
+    pub capped: bool,
+    pub total: u64,
+}
+
+/// stdout's. burner's count of it is never under what the console really
+/// showed, but can be over it (the kernel's and systemd's lines share the
+/// console), so it goes by the guest's state, and never past its own
+/// count. with no state and no helper, the old capture: 64K live
+pub fn out_rest(state: Option<State>, helper: bool, seen: Seen) -> Rest {
     match (state, helper) {
         (None, false) => Rest {
             from: Some(LIVE),
             gap: None,
+            notes: Vec::new(),
         },
-        (s, _) => rest(s, None, false),
+        (s, _) => rest(s, seen, false),
     }
 }
 
-/// stderr's. `shown` is what burner showed of its frames, `capped` when
-/// the console stopped at its cap first. with no state and no helper there
-/// was no live view: all of it
-pub fn err_rest(state: Option<State>, helper: bool, shown: u64, capped: bool) -> Rest {
+/// stderr's. burner counts its frames exactly (a cut one isn't shown), so
+/// it goes on from its own count, and the guest's state says only what's
+/// missing and what doesn't agree. with no state and no helper there was
+/// no live view: all of it
+pub fn err_rest(state: Option<State>, helper: bool, seen: Seen) -> Rest {
     match (state, helper) {
         (None, false) => Rest {
             from: Some(0),
             gap: None,
+            notes: Vec::new(),
         },
-        (s, _) => rest(s, Some(shown), capped),
+        (s, _) => rest(s, seen, true),
     }
 }
 
-fn rest(state: Option<State>, shown: Option<u64>, capped: bool) -> Rest {
+/// on debian-systemd a root job can rewrite the state, so it's the
+/// guest's word: whatever it says, the print never starts past 64K or past
+/// what burner showed, and any state but a whole view that agrees with
+/// burner's count is said
+fn rest(state: Option<State>, seen: Seen, exact: bool) -> Rest {
     let s = state.unwrap_or(State {
         view: View::Open,
         ended: false,
     });
-    let seen = |guest: u64| match shown {
-        Some(n) if capped => guest.min(n),
-        _ => guest,
-    };
-    let from = match s.view {
-        View::Complete => seen(LIVE),
-        View::Failed(n) => seen(n),
-        // the file has only what the console got, or less: from what
-        // burner showed when it can count it, or past all of the file
-        View::Open => shown.unwrap_or(LIVE),
+    let (guest, said) = match s.view {
+        View::Complete => (LIVE, Some(LIVE.min(seen.total))),
+        View::Failed(n) => (n, Some(n)),
+        // the file has only what the console got, or less
+        View::Open => (LIVE, None),
         View::Lost => {
             return Rest {
                 from: None,
                 gap: Some(Gap::Lost),
+                notes: Vec::new(),
             };
         }
     };
+    let from = if exact {
+        seen.shown
+    } else {
+        guest.min(seen.shown)
+    }
+    .min(LIVE);
+    let mut notes = Vec::new();
+    if let View::Failed(n) = s.view {
+        notes.push(Note::Stopped(n));
+    }
+    if let Some(said) = said
+        && !seen.capped
+        && (said > seen.shown || (exact && said != seen.shown))
+    {
+        notes.push(Note::Differs {
+            shown: seen.shown,
+            said,
+            from,
+        });
+    }
     Rest {
-        from: Some(from.min(LIVE)),
+        from: Some(from),
         gap: (!s.ended).then_some(Gap::Cut),
+        notes,
     }
 }
 
@@ -172,46 +232,147 @@ mod tests {
     #[test]
     fn where_the_print_starts() {
         let st = |v, ended| Some(State { view: v, ended });
-        let r = |from, gap| Rest { from, gap };
+        let r = |from, gap| Rest {
+            from,
+            gap,
+            notes: Vec::new(),
+        };
+        let seen = |shown, total| Seen {
+            shown,
+            capped: false,
+            total,
+        };
+        let big = 200_000;
         // the old capture, no state
-        assert_eq!(out_rest(None, false), r(Some(LIVE), None));
-        assert_eq!(err_rest(None, false, 5, false), r(Some(0), None));
+        assert_eq!(out_rest(None, false, seen(5, big)), r(Some(LIVE), None));
+        assert_eq!(err_rest(None, false, seen(5, big)), r(Some(0), None));
         // a helper and no state: killed before head's first write
-        assert_eq!(out_rest(None, true), r(Some(LIVE), Some(Gap::Cut)));
-        assert_eq!(err_rest(None, true, 0, false), r(Some(0), Some(Gap::Cut)));
+        assert_eq!(
+            out_rest(None, true, seen(0, big)),
+            r(Some(0), Some(Gap::Cut))
+        );
+        assert_eq!(
+            err_rest(None, true, seen(0, big)),
+            r(Some(0), Some(Gap::Cut))
+        );
         // killed with the view open: past what the console got
         assert_eq!(
-            err_rest(st(View::Open, false), true, 900, false),
+            err_rest(st(View::Open, false), true, seen(900, big)),
             r(Some(900), Some(Gap::Cut))
         );
         assert_eq!(
-            out_rest(st(View::Complete, true), true),
+            out_rest(st(View::Open, false), true, seen(LIVE + 50, big)),
+            r(Some(LIVE), Some(Gap::Cut))
+        );
+        // a whole view that agrees: from 64K, or nothing for a short stream
+        assert_eq!(
+            out_rest(st(View::Complete, true), true, seen(LIVE + 300, big)),
             r(Some(LIVE), None)
+        );
+        assert_eq!(
+            out_rest(st(View::Complete, true), true, seen(40, 40)),
+            r(Some(40), None)
+        );
+        assert_eq!(
+            err_rest(st(View::Complete, true), true, seen(40, 40)),
+            r(Some(40), None)
         );
         // killed in the chunks after a good head: never from the start
         assert_eq!(
-            err_rest(st(View::Complete, false), true, LIVE, false),
+            err_rest(st(View::Complete, false), true, seen(LIVE, big)),
             r(Some(LIVE), Some(Gap::Cut))
         );
+        // the console's cap: from what was shown, and nothing more to say
+        let capped = Seen {
+            shown: 100,
+            capped: true,
+            total: big,
+        };
         assert_eq!(
-            err_rest(st(View::Complete, true), true, 100, true),
+            err_rest(st(View::Complete, true), true, capped),
             r(Some(100), None)
         );
         assert_eq!(
-            out_rest(st(View::Failed(70), true), true),
-            r(Some(70), None)
+            out_rest(st(View::Complete, true), true, capped),
+            r(Some(100), None)
+        );
+        // a failed console: from where it stopped, said
+        let stopped = |from, gap| Rest {
+            from,
+            gap,
+            notes: vec![Note::Stopped(70)],
+        };
+        assert_eq!(
+            out_rest(st(View::Failed(70), true), true, seen(70, big)),
+            stopped(Some(70), None)
         );
         assert_eq!(
-            err_rest(st(View::Failed(70), false), true, 70, false),
-            r(Some(70), Some(Gap::Cut))
+            err_rest(st(View::Failed(70), false), true, seen(70, big)),
+            stopped(Some(70), Some(Gap::Cut))
         );
         assert_eq!(
-            err_rest(st(View::Failed(70), true), true, 50, true),
-            r(Some(50), None)
-        );
-        assert_eq!(
-            out_rest(st(View::Lost, true), true),
+            out_rest(st(View::Lost, true), true, seen(9, big)),
             r(None, Some(Gap::Lost))
+        );
+    }
+
+    #[test]
+    fn the_guests_word_is_bounded_by_burners_count() {
+        let st = |v| {
+            Some(State {
+                view: v,
+                ended: true,
+            })
+        };
+        let seen = |shown| Seen {
+            shown,
+            capped: false,
+            total: 200_000,
+        };
+        // a state that says more was shown than burner showed (a root job
+        // on debian-systemd can write one): never past burner's count, said
+        let r = out_rest(st(View::Complete), true, seen(1000));
+        assert_eq!(r.from, Some(1000));
+        assert_eq!(
+            r.notes,
+            [Note::Differs {
+                shown: 1000,
+                said: LIVE,
+                from: 1000
+            }]
+        );
+        let r = err_rest(st(View::Complete), true, seen(1000));
+        assert_eq!(r.from, Some(1000));
+        assert_eq!(r.notes.len(), 1);
+        // one that says less: stderr goes by its own exact count, said
+        let r = err_rest(st(View::Failed(10)), true, seen(5000));
+        assert_eq!(r.from, Some(5000));
+        assert_eq!(
+            r.notes,
+            [
+                Note::Stopped(10),
+                Note::Differs {
+                    shown: 5000,
+                    said: 10,
+                    from: 5000
+                }
+            ]
+        );
+        // stdout's count can be over (other console lines), so it can't
+        // tell: from the state, and the stop is said
+        let r = out_rest(st(View::Failed(10)), true, seen(5000));
+        assert_eq!((r.from, r.notes), (Some(10), vec![Note::Stopped(10)]));
+        // never past 64K, whatever both say
+        let r = err_rest(st(View::Complete), true, seen(LIVE + 9));
+        assert_eq!(r.from, Some(LIVE));
+        assert!(
+            Note::Differs {
+                shown: 3,
+                said: 10,
+                from: 3
+            }
+            .say("stderr")
+            .contains("up to 7 bytes")
         );
     }
 }
