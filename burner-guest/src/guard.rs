@@ -20,8 +20,16 @@
 //! which wakes whatever waited on it as early as the kernel's own kill
 //! would have
 //!
+//! busybox's halt, poweroff and reboot without -f don't call reboot(2):
+//! they send pid 1 USR1, USR2 or TERM, which its init takes for a halt, a
+//! poweroff and a reboot. the job's pid 1 is guest init's shell, which as
+//! pid 1 of a namespace never gets a signal it has no handler for, so the
+//! job went on as if nothing was asked. those kill(2)s go to the helper too
+//! and end the namespace the same way, poweroff for USR1 and USR2, reboot
+//! for TERM
+//!
 //! a call that wouldn't end the namespace (a container's own pid namespace,
-//! no CAP_SYS_BOOT, bad arguments) goes on to the kernel as it was. when the
+//! no CAP_SYS_BOOT or CAP_KILL, bad arguments) goes on to the kernel as it was. when the
 //! filter can't be set up, CMD runs without it and FILE.off says so. on a
 //! kernel before 5.19, which has no WAIT_KILLABLE_RECV, the filter goes on
 //! without it and FILE.off says that too
@@ -117,27 +125,71 @@ fn assemble(ops: &[Op]) -> Vec<Ins> {
     out
 }
 
-/// the filter for an arch: (native audit arch, its reboot, an x32 reboot
-/// too, the compat arch, its reboot)
-pub fn program(native: u32, nr: u32, x32: bool, compat: u32, compat_nr: u32) -> Vec<Ins> {
+/// an arch's numbers: its audit arch, reboot and kill, whether x32 shares
+/// it, and the compat arch with its own two
+pub struct Arch {
+    pub native: u32,
+    pub reboot: u32,
+    pub kill: u32,
+    pub x32: bool,
+    pub compat: u32,
+    pub compat_reboot: u32,
+    pub compat_kill: u32,
+}
+
+pub const X86_64: Arch = Arch {
+    native: AUDIT_ARCH_X86_64,
+    reboot: 169,
+    kill: 62,
+    x32: true,
+    compat: AUDIT_ARCH_I386,
+    compat_reboot: 88,
+    compat_kill: 37,
+};
+
+pub const AARCH64: Arch = Arch {
+    native: AUDIT_ARCH_AARCH64,
+    reboot: 142,
+    kill: 129,
+    x32: false,
+    compat: AUDIT_ARCH_ARM,
+    compat_reboot: 88,
+    compat_kill: 37,
+};
+
+/// what busybox's halt, poweroff and reboot send pid 1 without -f, and
+/// what its init takes them for: USR1 halts, USR2 powers off, TERM reboots
+const SIGUSR1: u32 = 10;
+const SIGUSR2: u32 = 12;
+const SIGTERM: u32 = 15;
+
+/// the filter for an arch: reboot(2) with a command that ends a pid
+/// namespace, and kill(2) of pid 1 with USR1, USR2 or TERM, go to the
+/// watcher
+pub fn program(a: &Arch) -> Vec<Ins> {
     use Op::*;
     let mut ops = vec![
         Ld(ARCH),
-        Jeq(native, "native", ""),
-        Jeq(compat, "compat", "allow"),
+        Jeq(a.native, "native", ""),
+        Jeq(a.compat, "compat", "allow"),
         Label("native"),
         Ld(NR),
-        Jeq(nr, "check", ""),
+        Jeq(a.reboot, "check", ""),
     ];
-    if x32 {
-        ops.push(Jeq(nr | X32_BIT, "check", "allow"));
+    if a.x32 {
+        ops.extend([
+            Jeq(a.kill, "kill", ""),
+            Jeq(a.reboot | X32_BIT, "check", ""),
+            Jeq(a.kill | X32_BIT, "kill", "allow"),
+        ]);
     } else {
-        ops.push(Ret(RET_ALLOW));
+        ops.push(Jeq(a.kill, "kill", "allow"));
     }
     ops.extend([
         Label("compat"),
         Ld(NR),
-        Jeq(compat_nr, "check", "allow"),
+        Jeq(a.compat_reboot, "check", ""),
+        Jeq(a.compat_kill, "kill", "allow"),
         Label("check"),
         Ld(arg(0)),
         Jeq(MAGIC1, "", "allow"),
@@ -152,6 +204,13 @@ pub fn program(native: u32, nr: u32, x32: bool, compat: u32, compat_nr: u32) -> 
         Jeq(RESTART2, "notify", ""),
         Jeq(POWER_OFF, "notify", ""),
         Jeq(HALT, "notify", "allow"),
+        Label("kill"),
+        Ld(arg(0)),
+        Jeq(1, "", "allow"),
+        Ld(arg(1)),
+        Jeq(SIGUSR1, "notify", ""),
+        Jeq(SIGUSR2, "notify", ""),
+        Jeq(SIGTERM, "notify", "allow"),
         Label("notify"),
         Ret(RET_USER_NOTIF),
         Label("allow"),
@@ -163,9 +222,9 @@ pub fn program(native: u32, nr: u32, x32: bool, compat: u32, compat_nr: u32) -> 
 /// this build's filter
 pub fn this_program() -> Option<Vec<Ins>> {
     if cfg!(target_arch = "x86_64") {
-        Some(program(AUDIT_ARCH_X86_64, 169, true, AUDIT_ARCH_I386, 88))
+        Some(program(&X86_64))
     } else if cfg!(target_arch = "aarch64") {
-        Some(program(AUDIT_ARCH_AARCH64, 142, false, AUDIT_ARCH_ARM, 88))
+        Some(program(&AARCH64))
     } else {
         None
     }
@@ -203,14 +262,27 @@ pub fn ending(cmd: u32) -> &'static str {
     }
 }
 
-/// CAP_SYS_BOOT in a CapEff line of /proc/PID/status
-pub fn can_boot(status: &[u8]) -> bool {
+/// what a call the filter handed on asks for: reboot(2)'s first argument
+/// is MAGIC1, kill(2)'s is pid 1. a kill's ending is busybox init's for its
+/// signal, and a kill needs CAP_KILL where a reboot needs CAP_SYS_BOOT
+pub fn asked(args: [u64; 6]) -> (&'static str, u32) {
+    if args[0] as u32 == MAGIC1 {
+        (ending(args[2] as u32), 22)
+    } else if args[1] as u32 == SIGTERM {
+        ("reboot", 5)
+    } else {
+        ("poweroff", 5)
+    }
+}
+
+/// capability `bit` in a CapEff line of /proc/PID/status
+pub fn has_cap(status: &[u8], bit: u32) -> bool {
     status
         .split(|c| *c == b'\n')
         .find_map(|l| l.strip_prefix(b"CapEff:"))
         .and_then(|v| std::str::from_utf8(v).ok())
         .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
-        .is_some_and(|caps| caps & (1 << 22) != 0)
+        .is_some_and(|caps| caps & (1 << bit) != 0)
 }
 
 fn usage() -> ExitCode {
@@ -380,15 +452,17 @@ mod linux {
         unsafe { libc::ioctl(notif, libc::SECCOMP_IOCTL_NOTIF_SEND, &mut r) };
     }
 
-    /// whether a reboot(2) by PID ends the job's namespace: it's in that
-    /// namespace (not one the job made), in the first user namespace, and
-    /// has CAP_SYS_BOOT, which is what the kernel checks
-    fn ends_the_namespace(pid: i32, init: i32) -> bool {
+    /// whether a call by PID ends the job's namespace: it's in that
+    /// namespace (not one the job made, where pid 1 is someone else's), in
+    /// the first user namespace, and has capability `cap`, which is what
+    /// the kernel checks: CAP_SYS_BOOT for a reboot(2), CAP_KILL for a
+    /// signal to the job's pid 1, which is root's
+    fn ends_the_namespace(pid: i32, init: i32, cap: u32) -> bool {
         let own = link(&format!("/proc/{pid}/ns/pid"));
         own.is_some()
             && own == link(&format!("/proc/{init}/ns/pid"))
             && link(&format!("/proc/{pid}/ns/user")) == link("/proc/self/ns/user")
-            && can_boot(&read(&format!("/proc/{pid}/status")))
+            && has_cap(&read(&format!("/proc/{pid}/status")), cap)
     }
 
     fn watch(notif: i32, cmd: i32, file: &OsString) {
@@ -442,7 +516,8 @@ mod linux {
             }
             let pid = req.pid as i32;
             let init = pid_1(cmd);
-            let ends = init.is_some_and(|i| ends_the_namespace(pid, i));
+            let (word, cap) = asked(req.data.args);
+            let ends = init.is_some_and(|i| ends_the_namespace(pid, i, cap));
             // the caller is still in the call, so pid was its. received,
             // it waits killable: from here only a fatal signal ends it,
             // and nothing of the caller's runs again before the kill
@@ -450,7 +525,6 @@ mod linux {
                 go_on(notif, req.id);
                 continue;
             }
-            let word = ending(req.data.args[2] as u32);
             let _ = std::fs::write(file, format!("{word}\n").as_bytes());
             let init = init.unwrap_or(0);
             // SAFETY: a signal to the job's pid 1, which this one's
@@ -479,20 +553,9 @@ mod tests {
 
     #[test]
     fn the_filter_hands_on_only_a_reboot_that_ends_a_namespace() {
-        for (prog, native, nr, compat) in [
-            (
-                program(AUDIT_ARCH_X86_64, 169, true, AUDIT_ARCH_I386, 88),
-                AUDIT_ARCH_X86_64,
-                169,
-                AUDIT_ARCH_I386,
-            ),
-            (
-                program(AUDIT_ARCH_AARCH64, 142, false, AUDIT_ARCH_ARM, 88),
-                AUDIT_ARCH_AARCH64,
-                142,
-                AUDIT_ARCH_ARM,
-            ),
-        ] {
+        for a in [&X86_64, &AARCH64] {
+            let prog = program(a);
+            let (native, nr, compat) = (a.native, a.reboot, a.compat);
             for cmd in [RESTART, RESTART2, POWER_OFF, HALT] {
                 for m2 in MAGIC2 {
                     assert_eq!(
@@ -540,7 +603,7 @@ mod tests {
             );
         }
         // x32's reboot on x86_64
-        let prog = program(AUDIT_ARCH_X86_64, 169, true, AUDIT_ARCH_I386, 88);
+        let prog = program(&X86_64);
         assert_eq!(
             run(
                 &prog,
@@ -548,7 +611,7 @@ mod tests {
             ),
             RET_USER_NOTIF
         );
-        let prog = program(AUDIT_ARCH_AARCH64, 142, false, AUDIT_ARCH_ARM, 88);
+        let prog = program(&AARCH64);
         assert_eq!(
             run(
                 &prog,
@@ -559,6 +622,56 @@ mod tests {
         assert!(
             this_program().is_some() || !cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
         );
+    }
+
+    #[test]
+    fn the_filter_hands_on_busybox_inits_three_signals_to_pid_1() {
+        for a in [&X86_64, &AARCH64] {
+            let prog = program(a);
+            for sig in [SIGUSR1, SIGUSR2, SIGTERM] {
+                assert_eq!(
+                    run(&prog, call(a.native, a.kill, [1, sig, 0])),
+                    RET_USER_NOTIF
+                );
+                assert_eq!(
+                    run(&prog, call(a.compat, a.compat_kill, [1, sig, 0])),
+                    RET_USER_NOTIF
+                );
+                // another pid, a group, everyone
+                for pid in [2, 0, u32::MAX, 1 << 16 | 1] {
+                    assert_eq!(run(&prog, call(a.native, a.kill, [pid, sig, 0])), RET_ALLOW);
+                }
+            }
+            // any other signal to pid 1, and kill's number on the other arch
+            for sig in [0, 1, 2, 9, 17, 19] {
+                assert_eq!(run(&prog, call(a.native, a.kill, [1, sig, 0])), RET_ALLOW);
+            }
+            assert_eq!(
+                run(&prog, call(a.compat, a.kill, [1, SIGTERM, 0])),
+                RET_ALLOW
+            );
+        }
+        let prog = program(&X86_64);
+        assert_eq!(
+            run(
+                &prog,
+                call(AUDIT_ARCH_X86_64, 62 | X32_BIT, [1, SIGUSR2, 0])
+            ),
+            RET_USER_NOTIF
+        );
+        assert_eq!(
+            asked([MAGIC1.into(), 0, POWER_OFF.into(), 0, 0, 0]),
+            ("poweroff", 22)
+        );
+        assert_eq!(
+            asked([MAGIC1.into(), 0, RESTART2.into(), 0, 0, 0]),
+            ("reboot", 22)
+        );
+        assert_eq!(asked([1, 15, 0, 0, 0, 0]), ("reboot", 5));
+        assert_eq!(asked([1, 12, 0, 0, 0, 0]), ("poweroff", 5));
+        assert_eq!(asked([1, 10, 0, 0, 0, 0]), ("poweroff", 5));
+        assert!(has_cap(b"CapEff:\t0000000000000020\n", 5));
+        assert!(!has_cap(b"CapEff:\t0000000000400000\n", 5));
     }
 
     /// a call the watcher has received stays in the kernel through
@@ -689,15 +802,16 @@ mod tests {
 
     #[test]
     fn what_the_guard_reads() {
+        let has_cap_22 = |s: &[u8]| has_cap(s, 22);
         assert_eq!(ending(POWER_OFF), "poweroff");
         assert_eq!(ending(HALT), "poweroff");
         assert_eq!(ending(RESTART), "reboot");
         assert_eq!(ending(RESTART2), "reboot");
-        assert!(can_boot(b"Name:\tsh\nCapEff:\t000001ffffffffff\n"));
-        assert!(can_boot(b"CapEff:\t0000000000400000\n"));
-        assert!(!can_boot(b"CapEff:\t0000000000000000\n"));
-        assert!(!can_boot(b"CapEff:\t00000000003fffff\n"));
-        assert!(!can_boot(b"CapEff:\tzz\n"));
-        assert!(!can_boot(b""));
+        assert!(has_cap_22(b"Name:\tsh\nCapEff:\t000001ffffffffff\n"));
+        assert!(has_cap_22(b"CapEff:\t0000000000400000\n"));
+        assert!(!has_cap_22(b"CapEff:\t0000000000000000\n"));
+        assert!(!has_cap_22(b"CapEff:\t00000000003fffff\n"));
+        assert!(!has_cap_22(b"CapEff:\tzz\n"));
+        assert!(!has_cap_22(b""));
     }
 }

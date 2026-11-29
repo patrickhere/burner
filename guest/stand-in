@@ -1,7 +1,8 @@
 #!/bin/sh
 # burner's systemctl and service stand-in, /usr/lib/burner/stand-in in the
 # images whose pid 1 is guest init, on PATH for protocol 2 only. nothing
-# here starts anything: it says yes, keeps a pretend state so the checks an
+# here starts anything (poweroff, halt and reboot go to the image's own
+# commands): it says yes, keeps a pretend state so the checks an
 # installer makes after enable --now agree with it, and writes down every
 # call. burner shows the calls after the run, so an install that "worked"
 # because this said yes is never silent about it
@@ -94,12 +95,13 @@ case ${0##*/} in
 esac
 
 # the verb and the units, past the options; --now and -p/--property kept
-verb="" now="" props="" names=""
+verb="" now="" props="" names="" force=""
 want_prop=""
 for a in "$@"; do
     if [ -n "$want_prop" ]; then props="$props,$a"; want_prop=""; continue; fi
     case $a in
         --now) now=1 ;;
+        -f|-ff|--force) force=1 ;;
         -p|--property) want_prop=1 ;;
         --property=*) props="$props,${a#--property=}" ;;
         --version) record - "$@"; echo "systemd 257 (burner stand-in)"; exit 0 ;;
@@ -112,6 +114,14 @@ case $verb in
     is-active|is-enabled|is-failed|is-system-running|status|show|list-units|list-unit-files|list-timers|cat|get-default|"")
         record - "$@" ;;
     *) record asked "$@" ;;
+esac
+
+# poweroff, halt and reboot are the one thing here that does what it says:
+# the image's own commands, which guest init takes as the end of the run, -f
+# or not
+case $verb in
+    poweroff|halt|reboot)
+        if [ -n "$force" ]; then exec "$verb" -f; else exec "$verb"; fi ;;
 esac
 
 rc=0

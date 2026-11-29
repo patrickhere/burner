@@ -64,6 +64,21 @@ for c in poweroff:poweroff 'systemctl reboot:reboot' halt:poweroff 'systemctl po
     fi
 done
 
+# 4b the same four when the job ends right after asking, before systemd's
+# stop gets to it: still the outcome, never an ordinary exit
+wrong=""
+for c in poweroff:poweroff reboot:reboot 'systemctl poweroff -f:poweroff' 'systemctl reboot -f:reboot'; do
+    cmd=${c%:*} want=${c##*:}
+    for i in 1 2 3; do
+        run --cpus 2 --ttl 60s --status-fd 2 -- "echo before; $cmd" > "$T/off.out" 2>"$T/off.err"; rc=$?
+        got=$(st "$T/off.err")
+        { [ "$rc" = 125 ] && [ "$got" = "$want" ] && [ "$(head -n 1 "$T/off.out")" = before ]; } \
+          || wrong="$wrong [$cmd]$i=$rc:$got"
+    done
+done
+[ -z "$wrong" ] && ok "poweroff and reboot right before the job ends: the outcome every time" \
+  || bad "a shutdown right before the end" "$wrong"
+
 # 5 the time limit with a service still running
 s=$(date +%s)
 run --ttl 15s --status-fd 2 -- 'systemd-run --unit=bg /bin/sleep 600 >/dev/null 2>&1; sleep 300' >/dev/null 2>"$T/ttl.err"; rc=$?

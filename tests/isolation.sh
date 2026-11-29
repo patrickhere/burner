@@ -497,6 +497,26 @@ else
       || bad "run poweroff" "off=$r1:$(st "$T/off.err") halt=$r2:$(st "$T/halt.err") reboot=$r3:$(st "$T/rb.err"):$o3 own=$r4:$(st "$T/own.err") secs=$((e - s)) smp:${after:- ok} $(tr '\n' ' ' < "$T/off.err" | head -c 200)"
 fi
 
+# 25d poweroff and reboot without -f, and the stand-in's systemctl poweroff
+# and reboot with -f or not, end a run with their outcome and nothing after
+# them, on 2 vcpus. busybox's send the job's pid 1 USR2 or TERM, which guest
+# init takes as its init would. debian-systemd's go through systemd, so
+# systemd.sh has them
+if [ "$IMG" != debian-systemd ]; then
+    wrong=""
+    for c in poweroff:poweroff reboot:reboot 'systemctl poweroff:poweroff' 'systemctl reboot:reboot' \
+        'systemctl poweroff -f:poweroff' 'systemctl reboot -f:reboot'; do
+        cmd=${c%:*} want=${c##*:}
+        for i in 1 2 3; do
+            o=$(sudo burner run --img "$IMG" --cpus 2 --ttl 60s --status-fd 2 -- "echo before; $cmd; echo after" </dev/null 2>"$T/pw.err"); r=$?
+            { [ "$r" = 125 ] && [ "$(st "$T/pw.err")" = "$want" ] && [ "$o" = before ]; } \
+              || wrong="$wrong [$cmd]$i=$r:$(st "$T/pw.err"):$(printf '%s' "$o" | tr '\n' '|')"
+        done
+    done
+    [ -z "$wrong" ] && ok "poweroff and reboot without -f, and systemctl's, end a run with their outcome, nothing after" \
+      || bad "run poweroff without -f" "$wrong"
+fi
+
 # 25c a signal can't make a held poweroff(2) return: the caller has a handler
 # without SA_RESTART, and a child signals it nonstop from 0 to 200us after the
 # call is in the kernel. a call that comes back (the signal came before guest

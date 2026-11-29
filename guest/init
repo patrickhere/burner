@@ -546,6 +546,12 @@ shell_mode() {
         # no pid namespaces: poweroff -f and the like stop the kernel here
         run_shell "$sh" "$st" "$token" "$user"
     fi
+    # the same for a login shell that exited right after systemctl
+    # poweroff -f or the like, before systemd got to burner.service
+    if [ -n "${UNIT:-}" ] && [ ! -s "$st/how" ] && [ ! -s "$st/fail" ]; then
+        h=$(unit_asked)
+        [ -z "$h" ] || echo "$h" > "$st/how"
+    fi
     kill "$sizer" 2>/dev/null
     # how the shell ended, as burner reads it: its exit code, p or r, f when it
     # couldn't start, l when it went away without an exit code
@@ -1086,6 +1092,34 @@ unit_ending() {
     case $e in poweroff) echo p ;; reboot) echo r ;; *) echo l ;; esac
 }
 
+# a job that ended on its own may have asked systemd for a poweroff or a
+# reboot first, and systemd's stop may not have got here yet. queued
+# (poweroff, systemctl reboot) it's one of systemd's jobs. forced
+# (systemctl poweroff -f) systemd leaves its loop for systemd-shutdown once
+# it has answered that call and answers nothing after, so since the job's
+# call was answered before the job ended, an answer to this one means no
+# forced one came first. p or r, nothing for an ordinary end, l when
+# systemd neither answers nor hands over to systemd-shutdown
+unit_asked() {
+    if jobs=$(timeout 10 systemctl list-jobs --no-legend --plain 2>/dev/null); then
+        jobs=" $(printf '%s\n' "$jobs" | awk '{ printf "%s ", $2 }')"
+        case $jobs in
+            *" poweroff.target "* | *" halt.target "*) echo p ;;
+            *" reboot.target "* | *" kexec.target "*) echo r ;;
+        esac
+        return 0
+    fi
+    n=0
+    while [ "$n" -lt 100 ]; do
+        case $(tr '\0' ' ' < /proc/1/cmdline 2>/dev/null) in
+            *systemd-shutdown\ poweroff* | *systemd-shutdown\ halt*) echo p; return 0 ;;
+            *systemd-shutdown\ reboot* | *systemd-shutdown\ kexec*) echo r; return 0 ;;
+        esac
+        sleep 0.1; n=$((n + 1))
+    done
+    echo l
+}
+
 # the strays of unit mode: everything else in burner.service's cgroup
 # outside this init's session, and anything anywhere (moved out of the
 # cgroup, say) that holds the job's output for writing. services the job
@@ -1194,6 +1228,9 @@ unit_mode() {
     # systemd-shutdown killed (-f) makes wait say Terminated on stderr, which
     # is the console here and would land in the job's output
     while ! wait "$rj" 2>/dev/null && kill -0 "$rj" 2>/dev/null; do :; done
+    # a poweroff or reboot the job asked for that came after its end is
+    # still the run's end, never an ordinary exit
+    [ -n "$ending" ] || ending=$(unit_asked)
     case $ending in
         l) halt ;;
         p | r)
