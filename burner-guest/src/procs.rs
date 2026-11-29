@@ -351,7 +351,10 @@ pub fn init_gone(status: Result<&[u8], std::io::ErrorKind>, init: i32) -> Option
     };
     let threads: u32 = field(b"Threads:")?.parse().ok()?;
     let state = field(b"State:")?;
-    Some(threads == 1 && (state == "Z" || state == "X"))
+    // a zombie leader with no other thread reads Threads 1, or 0 while its
+    // parent reaps it (seen at a job's end). 2 or more is a thread still
+    // running
+    Some(threads <= 1 && (state == "Z" || state == "X"))
 }
 
 /// pids with an exec left out as guest init's, at most
@@ -1550,6 +1553,9 @@ mod tests {
         // its leader a zombie, another thread still running
         assert_eq!(gone(&st("Z (zombie)", 2)), Some(false));
         assert_eq!(gone(&st("Z (zombie)", 1)), Some(true));
+        // as a VM showed it at pid 1's exit, its release under way
+        assert_eq!(gone(&st("Z (zombie)", 0)), Some(true));
+        assert_eq!(gone(&st("S (sleeping)", 0)), Some(false));
         assert_eq!(gone(&st("X (dead)", 1)), Some(true));
         // reaped, or the pid taken by another process since
         assert_eq!(init_gone(Err(ErrorKind::NotFound), 373), Some(true));
