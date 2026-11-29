@@ -230,8 +230,8 @@ fn marked_connect(
     opt(fd, libc::SO_MARK, &mark)?;
     // a blocking connect gives up after SO_SNDTIMEO
     let tv = |d: Duration| libc::timeval {
-        tv_sec: d.as_secs() as libc::time_t,
-        tv_usec: d.subsec_micros() as libc::suseconds_t,
+        tv_sec: d.as_secs() as _,
+        tv_usec: d.subsec_micros() as _,
     };
     opt(fd, libc::SO_SNDTIMEO, &tv(wait))?;
     let sa = libc::sockaddr_in {
