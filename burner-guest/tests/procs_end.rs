@@ -29,12 +29,15 @@ fn the_count_runs_from_the_start_mark_to_the_end_mark() {
         eprintln!("not root: skipped");
         return;
     }
-    // the connector only takes listeners in the first pid namespace, and
-    // a burner run's job has one of its own except on debian-systemd
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let nspid = status.lines().find(|l| l.starts_with("NSpid:")).unwrap();
-    if nspid.split_whitespace().count() != 2 {
-        eprintln!("not in the first pid namespace: skipped");
+    // the connector only takes listeners in the first pid and user
+    // namespaces (the kernel's fixed inode numbers for them), and a burner
+    // run's job has a pid namespace of its own except on debian-systemd.
+    // NSpid can't tell: a job with its own /proc sees only its own level
+    let ns = |n: &str| std::fs::read_link(format!("/proc/self/ns/{n}")).unwrap();
+    if ns("pid") != std::path::Path::new("pid:[4026531836]")
+        || ns("user") != std::path::Path::new("user:[4026531837]")
+    {
+        eprintln!("not in the first pid and user namespaces: skipped");
         return;
     }
     let dir = std::env::temp_dir().join(format!("burner-procs-end-{}", std::process::id()));
