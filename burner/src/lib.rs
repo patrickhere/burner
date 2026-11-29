@@ -37,6 +37,8 @@ pub mod krun;
 #[doc(hidden)]
 pub mod ledger;
 #[doc(hidden)]
+pub mod liveview;
+#[doc(hidden)]
 #[cfg(target_os = "macos")]
 pub mod macnet;
 #[doc(hidden)]

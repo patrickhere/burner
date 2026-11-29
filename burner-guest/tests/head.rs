@@ -145,61 +145,194 @@ fn the_rest_goes_in_chunks_with_the_newest_kept() {
     assert_eq!(total, "100 0\n");
 }
 
-/// waits up to 5s for `p` to be there
-fn appears(p: &std::path::Path) -> bool {
-    for _ in 0..100 {
-        if p.exists() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+/// `n` bytes of 61-byte lines, each with its own number: a byte twice or
+/// out of place never looks right
+fn numbered(n: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while v.len() < n {
+        v.extend_from_slice(format!("{i:010} {}\n", "x".repeat(49)).as_bytes());
+        i += 1;
     }
-    false
+    v.truncate(n);
+    v
 }
 
-#[test]
-fn a_failed_live_view_is_said_before_a_shutdown_kills_head() {
-    let dir = std::env::temp_dir().join(format!("burner-head-kill-{}", std::process::id()));
+// burner's side of the live view's state, the file itself
+#[allow(dead_code)]
+#[path = "../../burner/src/liveview.rs"]
+mod liveview;
+
+/// stderr's frames as burner reads them back into the stream's bytes
+fn unframe(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for line in raw.split_inclusive(|&b| b == b'\n') {
+        if let Some(body) = line.strip_prefix(b"BURNER-t0k-FD2:") {
+            out.extend_from_slice(body);
+        } else if let Some(body) = line.strip_prefix(b"BURNER-t0k-FD2N:") {
+            out.extend_from_slice(body.strip_suffix(b"\n").unwrap_or(body));
+        }
+    }
+    out
+}
+
+/// what the user got of one stream when head was killed at `point` (None:
+/// not killed), with the console gone after its first `breaks` bytes when
+/// given: what the console showed, then what burner printed after it as
+/// the state says, and what it said it couldn't give
+fn killed_at(
+    err: bool,
+    point: Option<&str>,
+    breaks: Option<usize>,
+) -> (Vec<u8>, Option<liveview::Gap>) {
+    let tag = format!(
+        "{}-{}-{}",
+        if err { "e" } else { "o" },
+        point.unwrap_or("none"),
+        breaks.is_some()
+    );
+    let dir = std::env::temp_dir().join(format!("burner-head-kp-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let chunks = dir.join("chunks");
     std::fs::create_dir_all(&chunks).unwrap();
-    let (error, partial) = (dir.join("error"), dir.join("err_partial"));
-    // the console: a pipe nobody reads, so head's first write to it fails
+    let (headf, total, state) = (dir.join("head"), dir.join("total"), dir.join("state"));
+    let all = numbered(N + 20000);
     let (rd, wr) = std::io::pipe().unwrap();
-    drop(rd);
-    let mut head = Command::new(env!("CARGO_BIN_EXE_burner-guest"))
-        .arg("head")
-        .arg("65536")
-        .arg(dir.join("errhead"))
-        .args(["--frames", "t0k", "--rest"])
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_burner-guest"));
+    cmd.arg("head").arg("65536").arg(&headf);
+    if err {
+        cmd.args(["--frames", "t0k"]);
+    }
+    cmd.arg("--rest")
         .arg(&chunks)
-        .args(["1048576", "4"])
-        .arg(dir.join("errtotal"))
+        .args(["4096", "100"])
+        .arg(&total)
         .arg("--error")
-        .arg(&error)
-        .arg("stderr capture failed")
-        .arg("--partial")
-        .arg(&partial)
+        .arg(dir.join("error"))
+        .arg("capture failed")
+        .arg("--state")
+        .arg(&state)
         .stdin(Stdio::piped())
-        .stdout(wr)
-        .spawn()
-        .unwrap();
-    // past the head and into the first chunk, with the stream still open
+        .stdout(wr);
+    if let Some(p) = point {
+        cmd.env("BURNER_HEAD_KILL_AT", p);
+    }
+    let mut head = cmd.spawn().unwrap();
+    drop(cmd);
+    // the console: read and decoded as it comes, and closed once it has
+    // `breaks` bytes of the stream, so head's next write to it fails
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut rd = rd;
+        let (mut raw, mut buf) = (Vec::new(), [0u8; 8192]);
+        loop {
+            let shown = if err { unframe(&raw) } else { raw.clone() };
+            if breaks.is_some_and(|b| shown.len() >= b) {
+                drop(rd);
+                let _ = tx.send(());
+                return shown;
+            }
+            match std::io::Read::read(&mut rd, &mut buf) {
+                Ok(0) | Err(_) => return shown,
+                Ok(k) => raw.extend_from_slice(&buf[..k]),
+            }
+        }
+    });
     let mut w = head.stdin.take().unwrap();
-    w.write_all(&bytes(N + 5000, 5)).unwrap();
-    w.flush().unwrap();
-    let (said, marked) = (appears(&error), appears(&partial));
-    // systemd-shutdown's kill, mid-chunk: the first chunk started, the
-    // stream not at its end
-    let mid = appears(&chunks.join("0"));
-    head.kill().unwrap();
-    head.wait().unwrap();
+    let cut = breaks.unwrap_or(0);
+    let mut alive = w.write_all(&all[..cut]).is_ok();
+    if breaks.is_some() {
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the console never got its bytes");
+    }
+    for p in all[cut..].chunks(8192) {
+        alive = alive && w.write_all(p).is_ok();
+    }
     drop(w);
-    let err = std::fs::read_to_string(&error).unwrap_or_default();
-    let kept = std::fs::read(dir.join("errhead")).unwrap_or_default();
+    let st = head.wait().unwrap();
+    let shown = reader.join().unwrap();
+    assert_eq!(
+        point.is_some(),
+        std::os::unix::process::ExitStatusExt::signal(&st) == Some(9),
+        "{tag}: {st:?}"
+    );
+    // guest init's end_job: the head, then the chunks if the total says
+    // how many (none dropped here)
+    let mut kept = std::fs::read(&headf).unwrap_or_default();
+    if let Ok(t) = std::fs::read_to_string(&total) {
+        let n: u32 = t.split_whitespace().nth(1).unwrap().parse().unwrap();
+        for i in 0..n {
+            kept.extend(std::fs::read(chunks.join(i.to_string())).unwrap());
+        }
+    }
+    let state = std::fs::read_to_string(&state)
+        .ok()
+        .map(|s| liveview::parse(&s));
+    let rest = if err {
+        liveview::err_rest(state, true, shown.len() as u64, false)
+    } else {
+        liveview::out_rest(state, true)
+    };
+    let kept_len = kept.len();
+    let mut user = shown;
+    if let Some(f) = rest.from {
+        user.extend_from_slice(&kept[(f as usize).min(kept.len())..]);
+    }
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(mid, "never got to the chunks");
-    assert!(marked, "no err_partial while head still read");
-    assert!(said && err == "stderr capture failed\n", "error: {err:?}");
-    // the file still has the head, which the host prints from the start
-    assert!(kept == bytes(N, 5));
+    let _ = alive;
+    assert!(
+        user == all[..user.len().min(all.len())],
+        "{tag}: not the stream once, in order ({} bytes)",
+        user.len()
+    );
+    // and every byte the guest kept is given, live or after
+    assert!(
+        user.len() >= kept_len,
+        "{tag}: {} bytes given of {kept_len} kept",
+        user.len()
+    );
+    (user, rest.gap)
+}
+
+#[test]
+fn every_kill_point_leaves_burner_the_true_view() {
+    let whole = N + 20000;
+    let broken = Some(61 * 100);
+    for err in [false, true] {
+        let what = if err { "stderr" } else { "stdout" };
+        // not killed: all of it once, and nothing to say
+        for b in [None, broken] {
+            let (user, gap) = killed_at(err, None, b);
+            assert_eq!((user.len(), gap), (whole, None), "{what} {b:?}");
+        }
+        // killed: never a byte twice or out of place (killed_at checks
+        // that), and short only where it says so
+        for (point, b) in [
+            ("start", None),
+            ("console-failed", broken),
+            ("head-out", None),
+            ("head-out", broken),
+            ("mid-chunk", None),
+            ("mid-chunk", broken),
+            ("chunk-done", None),
+            ("chunk-done", broken),
+            ("total", None),
+            ("total", broken),
+        ] {
+            let (user, gap) = killed_at(err, Some(point), b);
+            assert_eq!(gap, Some(liveview::Gap::Cut), "{what} {point} {b:?}");
+            // what was in the head when it died is all there
+            let least = match point {
+                "start" => 0,
+                "console-failed" => 61 * 100,
+                "total" => whole,
+                _ => N,
+            };
+            assert!(
+                user.len() >= least,
+                "{what} {point} {b:?}: {} bytes",
+                user.len()
+            );
+        }
+    }
 }

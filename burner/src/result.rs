@@ -68,9 +68,12 @@ pub struct Meta {
     /// inspector VM can list its files (--report)
     #[serde(default)]
     pub helper: bool,
-    /// stderr's live view didn't get out whole (result/err_partial)
+    /// stdout's and stderr's live views as head left them, the raw lines of
+    /// result/live.out and result/live.err, read by [`crate::liveview::parse`]
     #[serde(default)]
-    pub err_partial: bool,
+    pub out_live: Option<String>,
+    #[serde(default)]
+    pub err_live: Option<String>,
     /// guest init couldn't put its reboot guard on the job's namespace, or
     /// the guest kernel lets a signal end the held call (result/reboot.off):
     /// a poweroff -f or reboot -f there may have let the job's next command
@@ -325,6 +328,9 @@ pub fn accept_meta(out: &str) -> io::Result<Meta> {
     meta.fail = meta.fail.map(word);
     meta.ended = meta.ended.map(word);
     meta.ctl = meta.ctl.map(word);
+    let line = |l: String| l.chars().take(32).collect();
+    meta.out_live = meta.out_live.map(line);
+    meta.err_live = meta.err_live.map(line);
     // the guest's counts of what it didn't keep: never more than a VM can
     // write in its time, so no sum with them can overflow
     meta.skipped = meta.skipped.min(SKIPPED_MAX);
@@ -769,7 +775,12 @@ fn walk_guest<W: Write>(
                 guest.t0 = crate::run::report::t0_of(&read_small(&mut e)?)
             }
             "result/services_cut" if layout == Layout::Guest => guest.services_cut = true,
-            "result/err_partial" if layout == Layout::Guest => meta.err_partial = true,
+            "result/live.out" if size <= 32 && layout == Layout::Guest => {
+                meta.out_live = Some(read_lossy(&mut e)?)
+            }
+            "result/live.err" if size <= 32 && layout == Layout::Guest => {
+                meta.err_live = Some(read_lossy(&mut e)?)
+            }
             "result/reboot.off" if layout == Layout::Guest => meta.unguarded = true,
             "result/helper" if size <= 8 && layout == Layout::Guest => {
                 meta.helper = read_small(&mut e)?.trim() == "yes"
@@ -883,6 +894,14 @@ fn walk_guest<W: Write>(
     }
     errf.flush()?;
     logf.flush()
+}
+
+/// read_small for a line that's parsed strictly after: bytes that aren't
+/// utf-8 make it unreadable there, not the whole result
+fn read_lossy(e: &mut impl Read) -> io::Result<String> {
+    let mut b = Vec::new();
+    e.take(1024).read_to_end(&mut b)?;
+    Ok(String::from_utf8_lossy(&b).into_owned())
 }
 
 fn read_small(e: &mut impl Read) -> io::Result<String> {
@@ -1034,20 +1053,35 @@ mod tests {
         ]))
         .unwrap();
         assert!(ug.unguarded && !ok.unguarded && !off.unguarded);
-        // a poweroff -f that killed stderr's capture after its live view
-        // failed: the helper's marks are all that says so
+        // a poweroff -f that killed both captures, stderr's after its live
+        // view failed: the helper's states are all that says so
         let cut = walk_bytes(&tar_of(&[
             ("result/rc", b"125\n"),
             ("result/ended", b"poweroff\n"),
             ("result/helper", b"yes\n"),
             ("result/error", b"stderr capture failed\n"),
-            ("result/err_partial", b""),
+            ("result/live.out", b"complete\n"),
+            ("result/live.err", b"failed 3\n"),
             ("result/err.txt", b"err"),
         ]))
         .unwrap();
-        assert!(cut.err_partial && cut.guest_error && cut.helper);
+        assert!(cut.guest_error && cut.helper);
+        assert_eq!(cut.out_live.as_deref(), Some("complete\n"));
+        assert_eq!(cut.err_live.as_deref(), Some("failed 3\n"));
         assert_eq!(cut.problem.as_deref(), Some("stderr capture failed"));
-        assert!(!off.err_partial);
+        assert!(off.out_live.is_none() && off.err_live.is_none());
+        // one past its size, or not utf-8, is no state: it reads as open
+        let odd = walk_bytes(&tar_of(&[
+            ("result/rc", b"0\n"),
+            ("result/live.out", &[b'x'; 33]),
+            ("result/live.err", b"complete\xff\n"),
+        ]))
+        .unwrap();
+        assert!(odd.out_live.is_none());
+        assert_eq!(
+            crate::liveview::parse(odd.err_live.as_deref().unwrap()).view,
+            crate::liveview::View::Open
+        );
         let m = accept_meta(
             r#"{"rc":0,"problem":null,"skipped":0,"fatal":false,"ctl":"sha red\u001b"}"#,
         )

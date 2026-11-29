@@ -7,9 +7,10 @@
 //! - `default-signals -- CMD...`: CMD with every signal at its default,
 //!   how guest init starts the job
 //! - `head N FILE [--frames TOKEN] [--rest DIR SIZE KEEP TOTAL] [--error
-//!   FILE MSG] [--partial FILE]`: the first N bytes of the job's stdout (or
+//!   FILE MSG] [--state FILE]`: the first N bytes of the job's stdout (or
 //!   as frames its stderr) onto the console a line at a time, and FILE, and
-//!   the rest in rolling chunks, a failure said as it happens
+//!   the rest in rolling chunks, a failure and the live view's state said
+//!   as they happen
 //! - `procs [--job-ns] [--mark SOCK [--end SOCK]] OUT`: the exec listener
 //!   for --report
 //! - `procs-mark SOCK [DIR]`: guest init's mark that its own setup is done,
@@ -38,7 +39,7 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: burner-guest as-user NAME [--home] -- CMD...
        burner-guest default-signals -- CMD...
-       burner-guest head N FILE [--frames TOKEN] [--rest DIR SIZE KEEP TOTAL] [--error FILE MSG] [--partial FILE]
+       burner-guest head N FILE [--frames TOKEN] [--rest DIR SIZE KEEP TOTAL] [--error FILE MSG] [--state FILE]
        burner-guest procs [--job-ns] [--mark SOCK [--end SOCK]] OUT
        burner-guest procs-mark SOCK [DIR]
        burner-guest procs-end SOCK

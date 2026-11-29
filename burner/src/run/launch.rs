@@ -31,6 +31,7 @@ use crate::cgroup;
 use crate::config::{self, Config};
 use crate::json::{self, Kind, Problem};
 use crate::ledger::{self, Ident, Ledger, Status, Vm};
+use crate::liveview;
 use crate::net;
 use crate::output::{Dest, Out, escape_controls};
 use crate::result;
@@ -930,10 +931,17 @@ fn run_vm(
             timed_teardown(cfg, id, Some(&mut child));
             *held = None;
             let until = Instant::now() + DELIVER_TIMEOUT;
-            print_rest(&meta, &log, &live, &diag, until);
+            let state = |s: &Option<String>| s.as_deref().map(liveview::parse);
+            let rest = liveview::out_rest(state(&meta.out_live), meta.helper);
+            print_rest(&meta, &log, rest, &live, &diag, until);
             if let Some(e) = &err_live {
-                let from = err_from(&meta, shown.capped, shown.stderr_shown);
-                print_rest_err(&meta, &err_log, from, e, &diag, until);
+                let rest = liveview::err_rest(
+                    state(&meta.err_live),
+                    meta.helper,
+                    shown.stderr_shown,
+                    shown.capped,
+                );
+                print_rest_err(&meta, &err_log, rest, e, &diag, until);
             }
             if !meta.fatal {
                 bytes = Some(
@@ -2119,37 +2127,9 @@ fn tail_of(path: &Path, n: u64) -> Vec<u8> {
     v
 }
 
-/// where the rest of err.txt starts after the live view: all of it with
-/// no helper or a live view that failed, since what was shown can't be
-/// trusted to be the first 64K; what was shown when the console hit its
-/// cap; nothing more otherwise
-fn err_from(meta: &result::Meta, capped: bool, shown: u64) -> u64 {
-    if !meta.helper || meta.err_partial {
-        0
-    } else if capped {
-        shown
-    } else {
-        u64::MAX
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_failed_live_view_prints_all_of_err_txt() {
-        let mut m = result::Meta {
-            helper: true,
-            ..Default::default()
-        };
-        assert_eq!(err_from(&m, false, 100), u64::MAX);
-        assert_eq!(err_from(&m, true, 100), 100);
-        m.err_partial = true;
-        assert_eq!((err_from(&m, false, 100), err_from(&m, true, 100)), (0, 0));
-        m = result::Meta::default();
-        assert_eq!(err_from(&m, false, 100), 0);
-    }
 
     /// the CA goes in a job as ca.pem either way, and run.sh installs it
     /// itself only for an image whose init doesn't

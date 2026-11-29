@@ -11,12 +11,13 @@ use crate::cgroup;
 use crate::config::Config;
 use crate::json::{self, Kind};
 use crate::ledger;
+use crate::liveview;
 use crate::output::{Out, escape_controls};
 use crate::result;
 use crate::sys;
 
 const SERIAL_CAP: u64 = 1 << 20;
-const LIVE_BYTES: u64 = 65536;
+const LIVE_BYTES: u64 = liveview::LIVE;
 /// input the shell holds for a VM that isn't taking it; past this it's dropped
 const TO_VM_CAP: usize = 16 << 20;
 /// how long after guest init's end marker the VM gets to stop on its own
@@ -1366,32 +1367,30 @@ pub(super) fn supervise(child: &mut Child, deadline: Deadline, cfg: &Config, id:
     }
 }
 
-/// what the guest didn't stream live: log bytes past the first LIVE_BYTES
-pub(super) fn print_rest(meta: &result::Meta, log: &Path, out: &Out, diag: &Out, until: Instant) {
-    rest_of(
-        meta.skipped,
-        LIVE_BYTES,
-        log,
-        out,
-        diag,
-        until,
-        ("output", "16M"),
-    );
+/// what the guest didn't stream live: the log from where `rest` says
+pub(super) fn print_rest(
+    meta: &result::Meta,
+    log: &Path,
+    rest: liveview::Rest,
+    out: &Out,
+    diag: &Out,
+    until: Instant,
+) {
+    rest_of(meta.skipped, rest, log, out, diag, until, ("output", "16M"));
 }
 
-/// the same for stderr's err.txt. `live` is what the console showed of it:
-/// all of the first 64K, unless the console hit its cap first
+/// the same for stderr's err.txt
 pub(super) fn print_rest_err(
     meta: &result::Meta,
     err: &Path,
-    live: u64,
+    rest: liveview::Rest,
     out: &Out,
     diag: &Out,
     until: Instant,
 ) {
     rest_of(
         meta.err_skipped,
-        live.min(LIVE_BYTES),
+        rest,
         err,
         out,
         diag,
@@ -1400,35 +1399,56 @@ pub(super) fn print_rest_err(
     );
 }
 
+/// `rest.from` is a byte of the stream, and the kept copy starts at byte
+/// `skipped` of it when that's past the live view
 fn rest_of(
     skipped: u64,
-    live: u64,
+    rest: liveview::Rest,
     log: &Path,
     out: &Out,
     diag: &Out,
     until: Instant,
     (what, last): (&str, &str),
 ) {
-    let Ok(mut f) = File::open(log) else { return };
+    let say = |msg: String| {
+        json::note_warning(Kind::Output, &msg, false);
+        diag.put(format!("burner: {msg}\n").as_bytes(), None);
+    };
+    let gap = || {
+        if let Some(g) = rest.gap {
+            say(g.say(what));
+        }
+    };
+    let Some(live) = rest.from else {
+        gap();
+        return;
+    };
+    let Ok(mut f) = File::open(log) else {
+        gap();
+        return;
+    };
     let size = f.metadata().map(|m| m.len()).unwrap_or(0);
     let start = match skipped {
         0 => live,
         s if s <= live => live - s,
         s => {
-            let msg = format!(
-                "{what} was {} bytes; the {} bytes after the first 64K are not kept, showing the last {last}",
+            let first = if live == LIVE_BYTES {
+                "64K".to_string()
+            } else {
+                format!("{live} bytes")
+            };
+            say(format!(
+                "{what} was {} bytes; the {} bytes after the first {first} are not kept, showing the last {last}",
                 s.saturating_add(size),
-                s.saturating_sub(LIVE_BYTES)
-            );
-            json::note_warning(Kind::Output, &msg, false);
-            diag.put(format!("burner: {msg}\n").as_bytes(), None);
+                s.saturating_sub(live)
+            ));
             0
         }
     };
-    if size <= start || f.seek(SeekFrom::Start(start)).is_err() {
-        return;
+    if size > start && f.seek(SeekFrom::Start(start)).is_ok() {
+        deliver_from(&mut f, out, until);
     }
-    deliver_from(&mut f, out, until);
+    gap();
 }
 
 /// false when the file couldn't be read in full before the deadline

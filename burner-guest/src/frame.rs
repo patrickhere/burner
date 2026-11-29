@@ -21,10 +21,24 @@
 //! the job never gets SIGPIPE. exit 1 when the head failed, 3 when only
 //! the rest did
 //!
-//! `--error FILE MSG` puts MSG in FILE at the first failure of either, and
-//! `--partial FILE` makes FILE once the head has failed, both the moment
-//! it happens: a shutdown that kills head mid-chunk leaves the failure
-//! said, where an exit code after the whole stream would never come
+//! `--error FILE MSG` puts MSG in FILE at the first failure of either, the
+//! moment it happens: a shutdown that kills head mid-chunk leaves the
+//! failure said, where an exit code after the whole stream would never come
+//!
+//! `--state FILE` is the live view's state, the one place guest init and
+//! burner learn it from, replaced whole (written aside, then renamed) at
+//! each change, so a kill at any point leaves one of these:
+//! - `open`: written before the first read. the head file has no byte the
+//!   console didn't get, so nothing of it is left to show
+//! - `complete`: the head (N bytes, or all of a shorter stream) is out on
+//!   the console and in the head file
+//! - `failed B`: a console write failed with the stream's first B bytes
+//!   out. said before anything else is done, the head file goes on
+//! - `lost`: the head file couldn't be written, so what comes after it
+//!   can't be put in its place
+//!
+//! ` end` follows once the stream is all read and the total written: a
+//! state without it is a head killed before the end of its input
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -85,28 +99,52 @@ fn send(out: &mut impl Write, f: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
+/// test builds only: head SIGKILLs itself at `point` when
+/// BURNER_HEAD_KILL_AT names it, for the tests of what each kill leaves
+fn kill_point(point: &str) {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("BURNER_HEAD_KILL_AT").is_some_and(|p| p == point) {
+        // SAFETY: a signal to itself
+        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = point;
+}
+
 /// head's output: the console, until a write to it fails, and FILE
 struct Head {
     frames: Option<String>,
     file: Option<File>,
     live: bool,
+    /// the stream's bytes the console got
+    shown: u64,
 }
 
 impl Head {
-    /// one piece out: the console first, then FILE. false once either
-    /// failed; the other goes on
-    fn put(&mut self, out: &mut impl Write, piece: &[u8]) {
+    /// one piece out: the console first, then FILE, so FILE never has a
+    /// byte the console didn't get while the view is open. a failure of
+    /// either is in `marks` before the next step; the other goes on
+    fn put(&mut self, out: &mut impl Write, piece: &[u8], marks: &mut Marks) {
         if self.live {
             let w = match &self.frames {
                 Some(t) => send(out, &frame_of(t, piece)),
                 None => send(out, piece),
             };
-            self.live = w.is_ok();
+            if w.is_ok() {
+                self.shown += piece.len() as u64;
+            } else {
+                self.live = false;
+                kill_point("console-failed");
+                marks.set(View::Failed(self.shown));
+                marks.failed();
+            }
         }
         if let Some(f) = &mut self.file
             && f.write_all(piece).is_err()
         {
             self.file = None;
+            marks.set(View::Lost);
+            marks.failed();
         }
     }
 
@@ -115,26 +153,79 @@ impl Head {
     }
 }
 
-/// `--error` and `--partial`: where a failure is said, each once
-#[derive(Default)]
+/// the live view's state, as `--state` says
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum View {
+    Open,
+    Complete,
+    Failed(u64),
+    Lost,
+}
+
+/// `--error` and `--state`: where a failure is said, and the live view's
+/// state
 pub struct Marks {
     pub error: Option<(std::path::PathBuf, String)>,
-    pub partial: Option<std::path::PathBuf>,
+    pub state: Option<std::path::PathBuf>,
+    pub view: View,
+}
+
+impl Default for Marks {
+    fn default() -> Self {
+        Marks {
+            error: None,
+            state: None,
+            view: View::Open,
+        }
+    }
 }
 
 impl Marks {
-    /// a failure of the chunks or the total
+    /// a failure, said once
     pub fn failed(&mut self) {
         if let Some((f, msg)) = self.error.take() {
             let _ = std::fs::write(f, format!("{msg}\n"));
         }
     }
 
-    /// a failure of the head: the console or its file
-    pub fn head_failed(&mut self) {
-        self.failed();
-        if let Some(f) = self.partial.take() {
-            let _ = File::create(f);
+    /// the view moves on: open to complete, anything to failed once, and
+    /// anything to lost, which stays
+    pub fn set(&mut self, v: View) {
+        let next = match (self.view, v) {
+            (View::Lost, _) => return,
+            (_, View::Lost) => v,
+            (View::Failed(_), _) => return,
+            (_, View::Failed(_)) => v,
+            (View::Open, View::Complete) => v,
+            _ => return,
+        };
+        self.view = next;
+        self.write(false);
+    }
+
+    /// the state file, whole: written aside and renamed over, so a kill
+    /// leaves the old state or the new one. one that can't be written is
+    /// a failure
+    pub fn write(&mut self, end: bool) {
+        let Some(path) = &self.state else { return };
+        let mut line = match self.view {
+            View::Open => "open".to_string(),
+            View::Complete => "complete".to_string(),
+            View::Failed(b) => format!("failed {b}"),
+            View::Lost => "lost".to_string(),
+        };
+        if end {
+            line.push_str(" end");
+        }
+        line.push('\n');
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(".new");
+        let tmp = std::path::PathBuf::from(tmp);
+        if std::fs::write(&tmp, line)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .is_err()
+        {
+            self.failed();
         }
     }
 }
@@ -183,6 +274,9 @@ pub fn rest(input: &mut impl Read, r: &Rest, read: u64, marks: &mut Marks) -> bo
                 drain(input, &mut buf);
                 break 'chunks;
             }
+            if n == 0 && got == 0 {
+                kill_point("mid-chunk");
+            }
             got += k as u64;
         }
         if got == 0 {
@@ -193,6 +287,9 @@ pub fn rest(input: &mut impl Read, r: &Rest, read: u64, marks: &mut Marks) -> bo
         }
         total += got;
         n += 1;
+        if n == 1 {
+            kill_point("chunk-done");
+        }
         if got < r.size {
             break;
         }
@@ -218,7 +315,7 @@ fn drain(input: &mut impl Read, buf: &mut [u8]) {
 pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
     let usage = || {
         eprintln!(
-            "usage: burner-guest head N FILE [--frames TOKEN] [--rest DIR SIZE KEEP TOTAL] [--error FILE MSG] [--partial FILE]"
+            "usage: burner-guest head N FILE [--frames TOKEN] [--rest DIR SIZE KEEP TOTAL] [--error FILE MSG] [--state FILE]"
         );
         ExitCode::from(2)
     };
@@ -257,8 +354,8 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
                 marks.error = Some((f.into(), msg.to_string()));
                 more = tail;
             }
-            [o, f, tail @ ..] if o == "--partial" && marks.partial.is_none() => {
-                marks.partial = Some(f.into());
+            [o, f, tail @ ..] if o == "--state" && marks.state.is_none() => {
+                marks.state = Some(f.into());
                 more = tail;
             }
             _ => return usage(),
@@ -267,11 +364,18 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
     let Some(mut left) = num(n) else {
         return usage();
     };
+    kill_point("start");
+    marks.write(false);
     let mut h = Head {
         frames,
         file: File::create(file).ok(),
         live: true,
+        shown: 0,
     };
+    if h.file.is_none() {
+        marks.set(View::Lost);
+        marks.failed();
+    }
     // fd 1 itself, not std's line buffer: one write(2) per piece
     // SAFETY: fd 1 is open for the life of the process, and ManuallyDrop
     // keeps it from being closed here
@@ -284,17 +388,11 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
         std::mem::ManuallyDrop::new(unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(0) });
     let (mut buf, mut chunk) = (Vec::new(), vec![0u8; CHUNK]);
     let mut read = 0u64;
-    if !h.ok() {
-        marks.head_failed();
-    }
     while left > 0 {
         if !buf.is_empty() && !readable(QUIET_MS) {
             for p in pieces(&mut buf, true) {
-                h.put(&mut *out, &p);
+                h.put(&mut *out, &p, &mut marks);
             }
-        }
-        if !h.ok() {
-            marks.head_failed();
         }
         // never past N: what follows is the next reader's
         let want = chunk.len().min(usize::try_from(left).unwrap_or(usize::MAX));
@@ -304,6 +402,8 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {
                 h.live = false;
+                marks.set(View::Failed(h.shown));
+                marks.failed();
                 break;
             }
         };
@@ -311,16 +411,17 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
         read += got as u64;
         buf.extend_from_slice(&chunk[..got]);
         for p in pieces(&mut buf, false) {
-            h.put(&mut *out, &p);
+            h.put(&mut *out, &p, &mut marks);
         }
     }
     for p in pieces(&mut buf, true) {
-        h.put(&mut *out, &p);
+        h.put(&mut *out, &p, &mut marks);
     }
-    if !h.ok() {
-        marks.head_failed();
-    }
+    kill_point("head-out");
+    marks.set(View::Complete);
     let rest_ok = rest_to.is_none_or(|r| rest(&mut *input, &r, read, &mut marks));
+    kill_point("total");
+    marks.write(true);
     match (h.ok(), rest_ok) {
         (true, true) => ExitCode::SUCCESS,
         (false, _) => ExitCode::from(1),
@@ -396,16 +497,42 @@ mod tests {
             frames: Some("t0k".into()),
             file: File::create(&path).ok(),
             live: true,
+            shown: 0,
         };
         let mut con = Vec::new();
-        h.put(&mut con, b"err\n");
-        h.put(&mut con, b"open");
+        let mut m = Marks {
+            state: Some(dir.join("state")),
+            ..Default::default()
+        };
+        h.put(&mut con, b"err\n", &mut m);
+        h.put(&mut con, b"open", &mut m);
         assert!(h.ok());
         assert_eq!(con, b"BURNER-t0k-FD2:err\nBURNER-t0k-FD2N:open\n");
-        // the console goes: the file still gets everything, and it says so
-        h.put(&mut Broken, b"more\n");
-        h.put(&mut con, b"last\n");
+        // the console goes: the file still gets everything, and the state
+        // says where the console stopped, in the stream's bytes
+        h.put(&mut Broken, b"more\n", &mut m);
+        h.put(&mut con, b"last\n", &mut m);
         assert!(!h.ok());
+        assert_eq!(m.view, View::Failed(8));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("state")).unwrap(),
+            "failed 8\n"
+        );
+        // it stays failed, and lost only takes over
+        m.set(View::Complete);
+        m.set(View::Failed(20));
+        assert_eq!(m.view, View::Failed(8));
+        m.write(true);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("state")).unwrap(),
+            "failed 8 end\n"
+        );
+        m.set(View::Lost);
+        m.set(View::Failed(1));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("state")).unwrap(),
+            "lost\n"
+        );
         assert_eq!(
             con.len(),
             "BURNER-t0k-FD2:err\nBURNER-t0k-FD2N:open\n".len()
@@ -417,9 +544,10 @@ mod tests {
             frames: None,
             file: File::create(&path).ok(),
             live: true,
+            shown: 0,
         };
         let mut con = Vec::new();
-        h.put(&mut con, b"out\n");
+        h.put(&mut con, b"out\n", &mut Marks::default());
         assert!(h.ok());
         drop(h);
         assert_eq!(con, b"out\n");
@@ -440,7 +568,8 @@ mod tests {
         let mut input = io::Cursor::new(vec![b'x'; 1000]);
         let mut marks = Marks {
             error: Some((dir.join("error"), "log capture failed".into())),
-            partial: Some(dir.join("partial")),
+            state: Some(dir.join("state")),
+            view: View::Complete,
         };
         assert!(!rest(&mut input, &r, 10, &mut marks));
         assert_eq!(input.position(), 1000, "the rest is read to its end");
@@ -450,7 +579,7 @@ mod tests {
             std::fs::read_to_string(dir.join("error")).unwrap(),
             "log capture failed\n"
         );
-        assert!(!dir.join("partial").exists());
+        assert!(!dir.join("state").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
