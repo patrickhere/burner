@@ -45,9 +45,13 @@ pub const VMM: &str = "firecracker";
 #[cfg(target_os = "macos")]
 pub const VMM: &str = "libkrun";
 /// the guest init protocol this burner speaks (guest/init has the same number)
-pub const GUEST_PROTO: u32 = 2;
+pub const GUEST_PROTO: u32 = 3;
 /// the oldest one it still boots
 pub const GUEST_PROTO_MIN: u32 = 1;
+/// every one it boots. 2 was only in 0.4's trees before release, where
+/// stderr's frames went by the token: an image on it is refused, never read
+/// as 3 (its frames would come back as stdout, and stderr twice)
+pub const GUEST_PROTOS: [u32; 2] = [GUEST_PROTO_MIN, GUEST_PROTO];
 
 /// what guest init reads off the kernel line about the run, after the token
 fn guest_words(p: &Plan) -> String {
@@ -535,7 +539,7 @@ fn run_vm(
         Dest::Stdout
     });
     let tar_out = a.result.map(|_| Out::new(Dest::Stdout));
-    // protocol 2 without --merge-output: the command's stderr on stderr,
+    // protocol 3 without --merge-output: the command's stderr on stderr,
     // live like stdout, and from err.txt after. when stdout's live view is
     // on stderr too, both go out through one writer in the console's order,
     // so a line of one can't get the other's bytes inside it
@@ -1002,7 +1006,7 @@ fn run_vm(
             if let Some(w) = r.warning {
                 json::note_warning(Kind::Result, w, false);
             }
-            // protocol 2 keeps the control state out of the job's mount
+            // protocol 3 keeps the control state out of the job's mount
             // namespace. an image where it couldn't says so, and the job's
             // word on how it ended counts for less there
             // the job's reboot(2) without the guard: its processes may have
@@ -1086,7 +1090,7 @@ fn run_vm(
             // fails here too, never falls back to less
             if meta.rc.is_some() && meta.proto != Some(p.proto) {
                 let msg = match meta.proto {
-                    Some(n) if (GUEST_PROTO_MIN..=GUEST_PROTO).contains(&n) => format!(
+                    Some(n) if GUEST_PROTOS.contains(&n) => format!(
                         "image {} says protocol {} but its init speaks {n}, {}",
                         p.img,
                         p.proto,
@@ -1758,7 +1762,7 @@ pub(super) const JOB_CA_MAX: usize = 8 << 10;
 
 /// a shell's job disk: its first line is the caller's terminal size, which
 /// relay rewrites when the terminal is resized and guest init polls. with
-/// --net fake the run's CA sits at JOB_CA_AT, where a protocol 2 init reads
+/// --net fake the run's CA sits at JOB_CA_AT, where a protocol 3 init reads
 /// it once before the login shell
 fn tty_disk(path: &Path, size: (u16, u16), ca: Option<&str>) -> Result<()> {
     use std::os::unix::fs::FileExt;
@@ -1780,7 +1784,7 @@ fn tty_disk(path: &Path, size: (u16, u16), ca: Option<&str>) -> Result<()> {
 /// command: into the system bundle (or, when the job can't write it, a
 /// bundle of its own), where an installer's update-ca-certificates keeps it,
 /// and named in the variables tools read. a tool that's missing never fails
-/// the job. a protocol 2 init does the same as root before the job starts
+/// the job. a protocol 3 init does the same as root before the job starts
 /// (guest/init set_ca), so the job's user and namespace don't matter
 const CA_PROLOGUE: &str = r#"if [ -f /job/ca.pem ]; then
 b=/etc/ssl/certs/ca-certificates.crt

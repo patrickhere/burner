@@ -24,7 +24,7 @@ pub const CLEAN_SIZE: u64 = RESULT_SIZE + (4 << 20);
 pub const LOG_CAP: u64 = 16 << 20;
 /// the most a guest's skipped counts are taken at: 1 TiB
 const SKIPPED_MAX: u64 = 1 << 40;
-/// protocol 2's err.txt: the 64K head and the newest 4 1M chunks
+/// protocol 3's err.txt: the 64K head and the newest 4 1M chunks
 pub const ERR_CAP: u64 = (4 << 20) + (64 << 10);
 const MEMBERS: u32 = 20_000;
 const PARSE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -58,10 +58,10 @@ pub struct Meta {
     #[serde(default)]
     pub ended: Option<String>,
     /// `shared` when guest init couldn't keep its control state out of the
-    /// job's reach (protocol 2 without a mount namespace), from result/ctl
+    /// job's reach (protocol 3 without a mount namespace), from result/ctl
     #[serde(default)]
     pub ctl: Option<String>,
-    /// stderr's bytes past err.txt's cap, not kept (protocol 2, split)
+    /// stderr's bytes past err.txt's cap, not kept (protocol 3, split)
     #[serde(default)]
     pub err_skipped: u64,
     /// the image has the burner-guest helper, from result/helper: an

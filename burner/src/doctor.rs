@@ -529,7 +529,17 @@ fn install(r: &mut Report, cfg: &Config) {
         images += 1;
         let name = e.file_name().to_string_lossy().into_owned();
         let init = crate::run::image_proto(cfg, &name);
-        if init.proto < 2 {
+        if !crate::run::GUEST_PROTOS.contains(&init.proto) {
+            r.line(
+                Level::Warn,
+                "images",
+                format!(
+                    "{}. {}",
+                    crate::run::proto_gone(&name, init.proto),
+                    crate::run::image_fix(&name)
+                ),
+            );
+        } else if init.proto < 2 {
             r.line(
                 Level::Warn,
                 "images",

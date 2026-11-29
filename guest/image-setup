@@ -40,7 +40,7 @@ install -d -m 0755 -o 1000 -g 1000 "$r/home/burner"
 # passwordless sudo: --user is for installers that won't run as root, not a
 # sandbox inside the sandbox
 install -d -m 0750 "$r/etc/sudoers.d"
-# sudo resets PATH and the environment: in protocol 2 the stand-in's dir
+# sudo resets PATH and the environment: in protocol 3 the stand-in's dir
 # stays first, and apt keeps the config that puts it in package scripts'
 # PATH. in protocol 1 the dir isn't there and this changes nothing
 {
@@ -70,7 +70,7 @@ else
 fi
 
 # the systemctl stand-in, never on an image whose pid 1 is systemd. it's
-# only a file here: guest init puts it on PATH for protocol 2 runs and
+# only a file here: guest init puts it on PATH for protocol 3 runs and
 # shells, so an image booted as protocol 1 has the commands it had before
 if [ -f "$here/stand-in" ] && [ "${PID1:-}" != systemd ]; then
     install -d -m 0755 "$r/usr/lib/burner"

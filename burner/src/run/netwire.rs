@@ -109,7 +109,7 @@ fn notice(c: &mut Collector) {
 
 /// `--net fake` for a run: the run's own CA (stream-x.md 2.7), held here
 /// for the process that answers the guest's tls, and its cert for the job.
-/// a shell gets it on its job disk, which only a protocol 2 init reads, so
+/// a shell gets it on its job disk, which only a protocol 3 init reads, so
 /// a shell on an older image shows https names only, as with fake=sni.
 /// None for anything else. it's made before the run queues for a slot, so
 /// it's good for the longest wait as well as the run's time limit
@@ -136,7 +136,7 @@ pub(super) fn make_ca(id: &str, p: &super::plan::Plan) -> anyhow::Result<Option<
 /// the guest protocol whose init installs the run's CA itself, as root
 /// before the job or the login shell (a run's from its job tar, a shell's
 /// from its job disk). older images get run.sh's prologue, shells nothing
-pub(super) const INIT_CA_PROTO: u32 = 2;
+pub(super) const INIT_CA_PROTO: u32 = super::GUEST_PROTO;
 
 /// whether a run gets the run's CA: --net fake, and for a shell an init
 /// that installs it

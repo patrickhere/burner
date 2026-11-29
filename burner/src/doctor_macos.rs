@@ -554,7 +554,18 @@ fn images(r: &mut Report, cfg: &Config) {
         );
     }
     for n in crate::run::images(cfg) {
-        if crate::run::image_proto(cfg, &n).proto < 2 {
+        let proto = crate::run::image_proto(cfg, &n).proto;
+        if !crate::run::GUEST_PROTOS.contains(&proto) {
+            r.line(
+                Level::Warn,
+                "images",
+                format!(
+                    "{}. {}",
+                    crate::run::proto_gone(&n, proto),
+                    crate::setup::fix_hint(std::slice::from_ref(&n))
+                ),
+            );
+        } else if proto < 2 {
             r.line(
                 Level::Warn,
                 "images",

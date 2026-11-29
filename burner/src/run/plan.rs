@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "linux")]
 use super::admin::reaper_alive;
-use super::launch::{GUEST_PROTO, GUEST_PROTO_MIN, main, refuse};
+use super::launch::{GUEST_PROTO, GUEST_PROTO_MIN, GUEST_PROTOS, main, refuse};
 use super::{EXIT_SANDBOX, EXIT_USAGE, exit, usage};
 use crate::config::Config;
 use crate::json::{self, Kind};
@@ -270,7 +270,7 @@ impl RunArgs {
         self.unbuilt_guest().or_else(|| self.unbuilt_net())
     }
 
-    /// what guest protocol 2 and the report bring: all built
+    /// what guest protocol 3 and the report bring: all built
     fn unbuilt_guest(&self) -> Option<&'static str> {
         None
     }
@@ -389,7 +389,7 @@ impl RunArgs {
 }
 
 impl Plan {
-    /// stdout and stderr come back apart: protocol 2, not --merge-output,
+    /// stdout and stderr come back apart: protocol 3, not --merge-output,
     /// and not a shell (which has the terminal)
     pub(super) fn split(&self) -> bool {
         self.proto >= 2 && !self.merge && !self.shell
@@ -616,6 +616,15 @@ fn proto_of(init: &[u8]) -> u32 {
             digits.then(|| n.parse::<u32>().ok())?
         })
         .map_or(GUEST_PROTO_MIN, |n| n.clamp(GUEST_PROTO_MIN, GUEST_PROTO))
+}
+
+/// an image whose init copy says a protocol this burner doesn't boot: only
+/// 2, from 0.4's trees before release, can be one
+pub(crate) fn proto_gone(img: &str, proto: u32) -> String {
+    format!(
+        "image {img} was built from a 0.4 tree before release (guest protocol {proto}), \
+         which this burner won't run: rebuild it"
+    )
 }
 
 /// an image without a defaults.toml uses the config's. one that doesn't parse
@@ -980,6 +989,13 @@ pub(super) fn plan(cfg: &Config, a: &RunArgs) -> Result<Plan> {
         ));
     }
     let init = image_proto(cfg, &a.img);
+    if !GUEST_PROTOS.contains(&init.proto) {
+        return Err(exit(
+            EXIT_USAGE,
+            Kind::OldImage,
+            format!("{} ({})", proto_gone(&a.img, init.proto), image_fix(&a.img)),
+        ));
+    }
     if a.user && init.proto < 2 {
         return Err(exit(
             EXIT_USAGE,
@@ -1166,6 +1182,56 @@ mod tests {
     }
 
     #[test]
+    fn an_image_on_protocol_2_is_refused_before_a_vm() {
+        let d = std::env::temp_dir().join(format!("burner-proto2-{}", std::process::id()));
+        let img = d.join("images/x");
+        fs::create_dir_all(&img).unwrap();
+        fs::write(img.join("rootfs.ext4"), b"").unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.root = d.clone();
+        let init = String::from_utf8_lossy(include_bytes!("../../../guest/init")).into_owned();
+        let says = |n: u32| {
+            init.replacen(
+                &format!("\nPROTO={GUEST_PROTO}\n"),
+                &format!("\nPROTO={n}\n"),
+                1,
+            )
+        };
+        let run = parse(&["--img", "x", "--net", "none", "--", "true"]);
+        let shell = {
+            let s = <Sh as clap::Parser>::try_parse_from(["shell", "--net", "none", "x"]).unwrap();
+            shell_run_args(&s.a)
+        };
+        let kind = |a: &RunArgs| match plan(&cfg, a) {
+            Ok(p) => Ok(p.proto),
+            Err(e) => {
+                let e = e.downcast::<super::super::Exit>().unwrap();
+                Err((e.0, e.1, e.2))
+            }
+        };
+        // 2 from a 0.4 tree before release: framed stderr by the token and
+        // no key line, which this burner would read as stdout, then print
+        // the kept stderr again. no VM for a run or a shell
+        fs::write(img.join("init"), says(2)).unwrap();
+        for a in [&run, &shell] {
+            let (code, k, msg) = kind(a).unwrap_err();
+            assert_eq!((code, k), (EXIT_USAGE, Kind::OldImage));
+            assert!(
+                msg.contains("guest protocol 2") && msg.contains("rebuild"),
+                "{msg}"
+            );
+        }
+        // 1 (0.3.x) and this burner's own boot as before
+        fs::write(img.join("init"), says(1)).unwrap();
+        assert_eq!(kind(&run), Ok(1));
+        assert_eq!(kind(&shell), Ok(1));
+        fs::write(img.join("init"), &init).unwrap();
+        assert_eq!(kind(&run), Ok(GUEST_PROTO));
+        assert_eq!(kind(&shell), Ok(GUEST_PROTO));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn protocols() {
         use std::os::unix::fs::PermissionsExt;
         let init = include_bytes!("../../../guest/init");
@@ -1174,6 +1240,7 @@ mod tests {
             ("", GUEST_PROTO_MIN),
             ("#!/bin/sh\necho hi\n", GUEST_PROTO_MIN),
             ("x\nPROTO=1\nPROTO=9\n", 1),
+            ("PROTO=2\n", 2),
             ("PROTO=999\n", GUEST_PROTO),
             ("PROTO=0\n", GUEST_PROTO_MIN),
             ("PROTO=1000\nPROTO=1\n", 1),

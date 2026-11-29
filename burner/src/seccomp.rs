@@ -616,7 +616,7 @@ pub(crate) mod tests {
     }
 
     /// every saved result tar, parsed by the real parser child under its
-    /// filter in each mode a run uses, and a protocol 2 disk and an
+    /// filter in each mode a run uses, and a protocol 3 disk and an
     /// inspector's that write stderr's log and the report's records: it
     /// never needs a syscall the filter doesn't have
     #[test]

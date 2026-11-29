@@ -1,4 +1,4 @@
-//! the guest side's fuzz checks: guest protocol 2's records, the report's
+//! the guest side's fuzz checks: guest protocol 3's records, the report's
 //! parsers and the text they keep
 
 use super::Check;
@@ -26,7 +26,7 @@ pub fn guest_text(data: &[u8]) {
     }
 }
 
-/// a protocol 2 console with stderr frames: the first byte picks where the
+/// a protocol 3 console with stderr frames: the first byte picks where the
 /// reads are cut, the rest is the console. the same bytes give the same two
 /// streams however they're cut, nothing comes out that didn't go in, and
 /// the stderr count is what went to stderr

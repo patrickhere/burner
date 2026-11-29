@@ -1,5 +1,5 @@
 //! `head N FILE [--frames TOKEN]`: guest init's live view of the job's
-//! stdout, or with --frames its stderr (protocol 2): the first N bytes of
+//! stdout, or with --frames its stderr (protocol 3): the first N bytes of
 //! stdin and never more, onto stdout (the console) and FILE. stdout and
 //! stderr share the console, so each line goes out in one write, which a
 //! tty keeps whole: the other stream's can only come between lines. a line

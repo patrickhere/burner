@@ -183,7 +183,7 @@ pub struct OutputInfo {
     pub skipped_bytes: u64,
     /// a reader too slow for the live output lost some
     pub dropped: bool,
-    /// split (protocol 2) or merged (protocol 1, --merge-output). null in a
+    /// split (protocol 3) or merged (protocol 1, --merge-output). null in a
     /// record from before 0.4, which was merged
     #[serde(default)]
     pub streams: Option<Streams>,

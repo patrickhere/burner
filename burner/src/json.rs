@@ -36,7 +36,8 @@ pub enum Kind {
     ResultLost,
     NotFound,
     NotOwner,
-    /// the image is from before what was asked for (--user on protocol 1)
+    /// the image is from before what was asked for (--user on protocol 1,
+    /// anything on protocol 2)
     OldImage,
     StillStopping,
     DoctorFailed,
@@ -127,7 +128,7 @@ impl Version {
             version: env!("CARGO_PKG_VERSION"),
             schema: SCHEMA,
             guest_proto: crate::run::GUEST_PROTO,
-            guest_protos: (crate::run::GUEST_PROTO_MIN..=crate::run::GUEST_PROTO).collect(),
+            guest_protos: crate::run::GUEST_PROTOS.to_vec(),
             remote_proto: crate::run::REMOTE_PROTO,
             backend: crate::run::VMM,
             os: std::env::consts::OS,
@@ -267,8 +268,8 @@ mod tests {
             ]
         );
         assert_eq!(v["schema"], SCHEMA);
-        assert_eq!(v["guest_proto"], 2);
-        assert_eq!(v["guest_protos"], serde_json::json!([1, 2]));
+        assert_eq!(v["guest_proto"], 3);
+        assert_eq!(v["guest_protos"], serde_json::json!([1, 3]));
     }
 
     #[test]

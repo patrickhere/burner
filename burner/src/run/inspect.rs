@@ -1,4 +1,4 @@
-//! the inspector VM (--report): after a run on a protocol 2 image, a second
+//! the inspector VM (--report): after a run on a protocol 3 image, a second
 //! VM boots the same image with the job's scratch disk attached read-only at
 //! the VMM, lists what the job left in the overlay's upper dir and writes it
 //! to a fresh result disk. the host never mounts, opens or reads the scratch
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+use super::GUEST_PROTO;
 use super::plan::Plan;
 use super::record::Files;
 use super::{is_interrupted, launch};
@@ -186,7 +187,7 @@ fn cleanup(cfg: &Config, name: &str) {
 fn boot_line(console: &str, token: &str, dns: &str) -> String {
     format!(
         "console={console} reboot=k panic=1 pci=off quiet loglevel=1{} init=/sbin/burner-init \
-         burner.token={token} burner.proto=2 burner.inspect=files burner.limit={GUEST_SECS}{dns}",
+         burner.token={token} burner.proto={GUEST_PROTO} burner.inspect=files burner.limit={GUEST_SECS}{dns}",
         if console == "hvc0" {
             " root=/dev/vda ro"
         } else {
@@ -418,7 +419,9 @@ mod tests {
     fn boot_lines() {
         let l = boot_line("ttyS0", "abc", " burner.dns=1.1.1.1");
         assert!(l.contains(" burner.inspect=files burner.limit=80 burner.dns=1.1.1.1"));
-        assert!(l.contains("burner.proto=2") && !l.contains("burner.report"));
+        assert!(
+            l.contains(&format!("burner.proto={GUEST_PROTO} ")) && !l.contains("burner.report")
+        );
         assert!(boot_line("hvc0", "abc", "").contains(" root=/dev/vda ro init="));
     }
 }

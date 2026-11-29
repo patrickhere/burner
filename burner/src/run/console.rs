@@ -211,7 +211,7 @@ pub(crate) struct Splitter {
     /// a newline held back in case ENDN comes next
     held_nl: bool,
     at_line_start: bool,
-    /// protocol 2 without --merge-output: stderr's frames inside the body,
+    /// protocol 3 without --merge-output: stderr's frames inside the body,
     /// once the key line before BEGIN gave their key
     fd2: Option<Fd2>,
     /// stderr comes in frames: their key is read off the console
@@ -276,7 +276,7 @@ impl Splitter {
         }
     }
 
-    /// a protocol 2 console whose stderr comes in frames. their key isn't
+    /// a protocol 3 console whose stderr comes in frames. their key isn't
     /// the token, which the job can read on /proc/cmdline: guest init makes
     /// one and says it on the line before BEGIN, where nothing of the
     /// job's has run yet. with no key line no frame is read as one
@@ -1521,7 +1521,7 @@ mod tests {
         }
     }
 
-    /// a protocol 2 console through the splitter, cut into these reads:
+    /// a protocol 3 console through the splitter, cut into these reads:
     /// (stdout, stderr)
     fn split2(parts: &[&[u8]]) -> (Vec<u8>, Vec<u8>) {
         let mut sp = Splitter::split_keyed("t0k", "t0k");

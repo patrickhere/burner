@@ -1,6 +1,6 @@
 #!/bin/sh
 # burner's systemctl and service stand-in, /usr/lib/burner/stand-in in the
-# images whose pid 1 is guest init, on PATH for protocol 2 only. nothing
+# images whose pid 1 is guest init, on PATH for protocol 3 only. nothing
 # here starts anything (poweroff, halt and reboot go to the image's own
 # commands): it says yes, keeps a pretend state so the checks an
 # installer makes after enable --now agree with it, and writes down every

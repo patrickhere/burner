@@ -2,16 +2,17 @@
 # burner guest init (pid 1). everything here runs inside the VM.
 # drives: vda base (ro), vdb scratch ext4 (rw), vdc job tar (raw, ro), vdd result tar (raw, rw)
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-# the systemctl stand-in, once protocol 2 set it up: the job's and the
+# the systemctl stand-in, once protocol 3 set it up: the job's and the
 # shell's namespaces run this script again, and get it too
 if [ -d /run/burner/bin ]; then PATH=/run/burner/bin:$PATH; fi
 export PATH
 # how this init talks to the host (console markers, /result layout). burner
 # passes the one it picked off the image's init copy, and this init speaks
-# any from PROTO_MIN to PROTO. protocol 1 is 0.3's, byte for byte, so an
-# image whose copy is missing still boots, without what 2 adds. anything
-# else gets refused
-PROTO=2
+# PROTO_MIN or PROTO. protocol 1 is 0.3's, byte for byte, so an image whose
+# copy is missing still boots, without what 3 adds. 2 was only ever in 0.4's
+# trees before release: its stderr frames went by the token, which the job
+# can read. anything else gets refused
+PROTO=3
 PROTO_MIN=1
 
 # tools/build-image runs this in the image's chroot before it writes the
@@ -26,7 +27,7 @@ if [ "${1:-}" = selftest ] && [ "$$" != 1 ]; then
     # set is a special builtin: an option the shell doesn't know ends it
     # shellcheck disable=SC3040
     (set -o pipefail) 2>/dev/null || missing="$missing pipefail(/bin/sh)"
-    # protocol 2 keeps the control state out of the job's mount namespace
+    # protocol 3 keeps the control state out of the job's mount namespace
     command -v unshare >/dev/null 2>&1 || missing="$missing unshare"
     command -v busybox >/dev/null 2>&1 || command -v reboot >/dev/null 2>&1 \
         || echo "selftest: no busybox or reboot, so every VM takes 3s longer to stop"
@@ -79,7 +80,7 @@ scratch_dirs() {
     done < /usr/lib/burner/scratch-dirs
 }
 
-# the systemctl stand-in (protocol 2): its state and its log of every call
+# the systemctl stand-in (protocol 3): its state and its log of every call
 # in 1M of ram that's not on the scratch disk, and the stand-in on PATH
 # from there, first, as systemctl and service, for the job, sudo and
 # apt's package scripts. /run/systemd/system says systemd runs, so debian's
@@ -327,7 +328,7 @@ if [ "${1:-}" = jobns ]; then
     fi
     if [ "${2:-}" = 2 ]; then
         image_start 2>&3
-        # protocol 2: the control state is init's alone. this namespace's
+        # protocol 3: the control state is init's alone. this namespace's
         # copy of /result goes before the job (nothing above it is shared
         # with init's, so init's stays), and the exit code goes out on the
         # fd init opened for it. the job doesn't get that fd
@@ -384,11 +385,11 @@ if [ "${1:-}" != stage2 ] && [ "${1:-}" != unit ]; then
         echo "burner-init: scratch mount failed" > /dev/console; halt
     fi
     mkdir -p /overlay/upper /overlay/work
-    # protocol 2: the upper dir is a plain copy-up diff whatever the kernel's
+    # protocol 3: the upper dir is a plain copy-up diff whatever the kernel's
     # defaults, so the inspector reads it right. if that can't be had, the VM
     # doesn't boot: a list read the wrong way would look whole
     ovl=lowerdir=/,upperdir=/overlay/upper,workdir=/overlay/work
-    grep -q 'burner\.proto=2' /proc/cmdline && ovl="$ovl,redirect_dir=off,metacopy=off,index=off"
+    grep -q 'burner\.proto=3' /proc/cmdline && ovl="$ovl,redirect_dir=off,metacopy=off,index=off"
     mount -t overlay overlay -o "$ovl" /mnt || {
         echo "burner-init: overlay failed" > /dev/console; halt; }
     # the image's scratch dirs: plain ext4 from the scratch disk, bound over
@@ -512,7 +513,7 @@ shell_mode() {
     ti "$term" || ! ti xterm-256color || term=xterm-256color
     # the stand-in answers in a shell too; you see what it says there. one
     # that can't be set up stops the shell, as it stops a run
-    if grep -q 'burner\.proto=2' /proc/cmdline && ! stand_in_setup; then
+    if grep -q 'burner\.proto=3' /proc/cmdline && ! stand_in_setup; then
         echo "burner-init: the systemctl stand-in couldn't be set up" > "$con"
         halt
     fi
@@ -594,30 +595,30 @@ start_result() {
     proto=""
     case $want in
         ''|*[!0-9]*) ;;
-        *) [ "$want" -ge "$PROTO_MIN" ] && [ "$want" -le "$PROTO" ] && proto=$want ;;
+        "$PROTO_MIN"|"$PROTO") proto=$want ;;
     esac
     # seconds the job gets, a little under the VM's own time limit, so a job that
     # runs long still hands back its log and /out before the host kills the VM
     limit=$(sed -n 's/.*burner\.limit=\([0-9]*\).*/\1/p' /proc/cmdline)
-    # protocol 2 keeps stdout and stderr apart, unless --merge-output asked
+    # protocol 3 keeps stdout and stderr apart, unless --merge-output asked
     # for them as one, as before
     split=""
-    [ "$proto" = 2 ] && ! grep -q 'burner\.merge=1' /proc/cmdline && split=1
-    # --report, protocol 2 only: exec events and what strays stops
+    [ "$proto" = 3 ] && ! grep -q 'burner\.merge=1' /proc/cmdline && split=1
+    # --report, protocol 3 only: exec events and what strays stops
     report=""
-    [ "$proto" = 2 ] && grep -q 'burner\.report=1' /proc/cmdline && report=1
-    # --user, protocol 2 only: the job runs as the burner user
+    [ "$proto" = 3 ] && grep -q 'burner\.report=1' /proc/cmdline && report=1
+    # --user, protocol 3 only: the job runs as the burner user
     user=""
-    [ "$proto" = 2 ] && grep -q 'burner\.user=1' /proc/cmdline && user=burner
+    [ "$proto" = 3 ] && grep -q 'burner\.user=1' /proc/cmdline && user=burner
     mkdir -p /job /work /out /result
     # rc and the log live in their own small tmpfs, so a full scratch disk can't lose
     # them. the log never touches scratch at all: 64K head + 5 rolling 4M chunks
-    # protocol 2 keeps stderr there too: 64K head + 4 rolling 1M chunks more
-    rsize=40m; [ "$proto" = 2 ] && rsize=64m
+    # protocol 3 keeps stderr there too: 64K head + 4 rolling 1M chunks more
+    rsize=40m; [ "$proto" = 3 ] && rsize=64m
     mount -t tmpfs -o "size=$rsize,mode=0700" tmpfs /result || { echo "burner-init: /result tmpfs failed" > /dev/console; halt; }
     C=/result/chunks; mkdir -p "$C"
     echo "${proto:-$PROTO}" > /result/proto
-    if [ "$proto" = 2 ]; then
+    if [ "$proto" = 3 ]; then
         stand_in_setup || setup_failed="the systemctl stand-in couldn't be set up"
     fi
 
@@ -682,7 +683,7 @@ capture() {
     echo "$total $n" > /result/total
 }
 
-# protocol 2's stderr, from stdin: the first 64K to the console as frames and
+# protocol 3's stderr, from stdin: the first 64K to the console as frames and
 # to /result/errhead, the rest in 1M chunks, the newest 4 kept, so err.txt is
 # at most 4M past the head. like capture, a failure goes in /result/error and
 # the job's stderr is still drained
@@ -849,7 +850,7 @@ jobend() {
 # the job, from its disk, in its namespace, with its output captured
 run_job() {
     if [ -z "$proto" ]; then
-        fail proto "this image's guest init speaks protocols $PROTO_MIN to $PROTO and burner wants ${want:-none}, rebuild the image with tools/build-image"
+        fail proto "this image's guest init speaks protocols $PROTO_MIN and $PROTO and burner wants ${want:-none}, rebuild the image with tools/build-image"
     elif [ -n "${setup_failed:-}" ]; then
         fail job "$setup_failed"
     elif ! tar -x -C /job -f /dev/vdc 2>/dev/null || [ ! -f /job/run.sh ]; then
@@ -880,14 +881,14 @@ run_job() {
             && unshare -m $pidns --propagation shared true 2>/dev/null; then
             jobns=1
         fi
-        # protocol 2: only /out is shared with the job's namespace, the one
+        # protocol 3: only /out is shared with the job's namespace, the one
         # tree init sends back. / and everything else stop being shared
         # before that namespace exists, so the job's copy of /result can go
         # without an unmount reaching init's through a shared parent. where
         # that can't be, the job can reach it, and the host says so
         # a namespace whose setup didn't take is never used: the job runs in
         # init's own then, the weaker way the host warns about
-        if [ "$proto" = 2 ]; then
+        if [ "$proto" = 3 ]; then
             if [ -z "$jobns" ] || ! { mount --make-rprivate / && mount --bind /out /out \
                 && mount --make-shared /out; } 2>/dev/null; then
                 jobns=""
@@ -895,7 +896,7 @@ run_job() {
             fi
         fi
         # whether this image can be looked at after (--report)
-        [ "$proto" = 2 ] && [ -x "$GUEST" ] && echo yes > /result/helper
+        [ "$proto" = 3 ] && [ -x "$GUEST" ] && echo yes > /result/helper
         # the exec listener, outside the job's namespaces, before the job
         # it says when it's subscribed; one that doesn't within 2s goes, and
         # the report says the listener didn't start
@@ -926,8 +927,8 @@ run_job() {
             rm -f /result/procs.ready
         fi
         # when the job starts, by the clock the stand-in's lines use
-        [ "$proto" = 2 ] && cut -d ' ' -f 1 /proc/uptime > /result/t0 2>/dev/null
-        # protocol 2: stderr's frames and the sync mark carry a key of this
+        [ "$proto" = 3 ] && cut -d ' ' -f 1 /proc/uptime > /result/t0 2>/dev/null
+        # protocol 3: stderr's frames and the sync mark carry a key of this
         # run's own, not the token, which the job reads on /proc/cmdline.
         # it's made here and only ever goes to the console before BEGIN,
         # where nothing of the job's has run yet, and to the heads' argv in
@@ -936,7 +937,7 @@ run_job() {
         # shared: it shares init's (unit mode, or no namespace), so it can
         # read the key and init's state, and burner says that's the guest's word
         fkey=$token
-        if [ "$proto" = 2 ]; then
+        if [ "$proto" = 3 ]; then
             fkey=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
             case $fkey in
                 ????????????????????????????????) ;;
@@ -999,7 +1000,7 @@ run_job() {
                 # fd 4 is init's jobrc, the one way the exit code gets out
                 # shellcheck disable=SC2016,SC2086
                 { end_ready; $guard setsid $dfl /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns 2 "$1" "$2"' sh "$user" "$report" < "$stdin" 3>/result/err.fifo 4>/result/jobrc 5>>/result/strays 2>/dev/null; jrc=$?; end_mark; jobend $jrc; strays; } 2>&1 | capture
-            elif [ "$proto" = 2 ]; then
+            elif [ "$proto" = 3 ]; then
                 # shellcheck disable=SC2016,SC2086
                 { end_ready; $guard setsid $dfl /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns 2 "$1" "$2"' sh "$user" "$report" < "$stdin" 3>&2 4>/result/jobrc 5>>/result/strays 2>/dev/null; jrc=$?; end_mark; jobend $jrc; strays; } 2>&1 | capture
             else
@@ -1040,7 +1041,7 @@ end_job() {
     # one the job swapped for a link or something else, or that won't
     # read, is marked cut: never a quiet empty log
     sv=/run/burner/services
-    if [ "$proto" = 2 ] && { [ -e "$sv" ] || [ -L "$sv" ]; }; then
+    if [ "$proto" = 3 ] && { [ -e "$sv" ] || [ -L "$sv" ]; }; then
         if [ -L "$sv" ] || [ ! -f "$sv" ] || ! sed 's/^S [^ ]* [^ ]* systemd /X /' "$sv" > /dev/null; then
             : > /result/services_cut
         elif [ -s "$sv" ]; then
@@ -1092,8 +1093,8 @@ end_job() {
         rm -rf "$E" /result/errhead /result/errtotal /result/err.fifo /result/live.err.new
     fi
     # the command ran, so a result/fail now can only be one it wrote itself.
-    # in protocol 2 the job can't write one
-    [ "$proto" = 2 ] || rm -f /result/fail
+    # in protocol 3 the job can't write one
+    [ "$proto" = 3 ] || rm -f /result/fail
     [ -f /result/rc ] || echo 125 > /result/rc
 }
 
@@ -1224,7 +1225,7 @@ unit_snapshot() { # suffix
 # format with source systemd: every unit that's new, changed state or got
 # enabled since the job started, as it is now
 unit_services() {
-    [ "$proto" = 2 ] && [ -e /run/burner-units.0 ] || return 0
+    [ "$proto" = 3 ] && [ -e /run/burner-units.0 ] || return 0
     unit_snapshot 1
     up=$(cut -d ' ' -f 1 /proc/uptime 2>/dev/null)
     { LC_ALL=C comm -13 /run/burner-units.0 /run/burner-units.1 | awk '{ print $1 }'
