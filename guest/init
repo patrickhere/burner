@@ -765,12 +765,14 @@ jobkill() {
 
 # unit mode with --report: guest init's end mark. procs-end starts before
 # the job, so its exec is before the count, and on USR1 asks the listener to
-# end the count, returning once it has. the listener takes it once the
-# job's shell has exited and every event before the ask is read, so the
-# job can't end it early. what runs after it isn't counted: jobend, the
-# strays scan, capture's last chunks, and a background process of the
-# job's too, which left_running still lists if it's still there. an end
-# mark that fails leaves the report incomplete
+# end the count, returning once it has. the listener takes it once it has
+# read the job's shell's exit and every event before the ask, so the job
+# can't end it early. the count ends at that exit's place in the
+# listener's queue, so what init runs after this (jobend, the strays scan)
+# is never counted. a background process of the job's can be counted or
+# not right around the shell's exit, since the queue isn't strictly the
+# order things ran in (docs/json.md), and left_running lists it if it's
+# still there. an end mark that fails leaves the report incomplete
 end_ready() {
     endp=""
     [ -n "${endmark:-}" ] || return 0
@@ -871,9 +873,9 @@ run_job() {
             [ -n "$jobns" ] && [ -n "$pidns" ] && jobpidns=1
             # --mark: the count starts when the job's namespace says so,
             # after guest init's own execs and the start hook's
-            # --end, unit mode only: it ends when the job's shell has
-            # returned, before jobend and the strays scan, which are init's
-            # own. with a pid namespace of its own the job's count ends with
+            # --end, unit mode only: it ends at the job's shell's exit in
+            # the listener's queue, ahead of jobend and the strays scan,
+            # which are init's own. with a pid namespace of its own the job's count ends with
             # that namespace, and init's execs there aren't counted anyway
             endmark=""
             [ -n "${UNIT:-}" ] && [ -n "$jobns" ] && endmark=1

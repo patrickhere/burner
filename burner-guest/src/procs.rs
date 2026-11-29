@@ -27,11 +27,15 @@
 //! the end is only taken once the shell that ran the job (the start mark's
 //! sender's parent) has exited and every event queued before the ask has
 //! been fed, so the job can't end its own count early. the count itself
-//! ends at that shell's exit event: no exec the kernel queued after it is
-//! counted, guest init's cleanup and a background process's alike. the
-//! events come in one socket queue in the order they were sent, and init
-//! waits for the end before its cleanup, so all of that is after the exit.
-//! an end that never comes is 1 lost.
+//! ends at that shell's exit message in this socket's queue: no exec behind
+//! it is counted. guest init waits for the end before its cleanup, so its
+//! execs are always behind it. the queue isn't the order things happened
+//! in, though: linux sends the exit after exit_notify has told the parent,
+//! and the connector sends from each cpu on its own, so messages sent at
+//! about the same time on two cpus can be queued either way round. a
+//! background exec just after the shell returned can be counted, and one
+//! from just before can be queued behind the exit and not be. docs/json.md
+//! says so. an end that never comes is 1 lost.
 //!
 //! names and args are hex, so no byte the job picks can break a
 //! line. none of it is trusted on the host: a root job can exec anything
@@ -594,7 +598,7 @@ struct Read {
     unread: bool,
 }
 
-/// the listener's state, fed one event at a time in the kernel's order
+/// the listener's state, fed one event at a time in its socket's queue order
 pub struct State<W: Write, P: ProcView> {
     pub out: Out<W>,
     pub counts: Counts,
@@ -675,11 +679,13 @@ impl<W: Write, P: ProcView> State<W, P> {
         }
     }
 
-    /// unit mode's count ends at the job's shell's exit event: an exec
-    /// whose event the kernel queued after it isn't counted. the events
-    /// come in one socket's queue in the order they were sent, and guest
-    /// init's cleanup only starts once the end is taken, which waits for
-    /// that exit, so none of init's comes before it
+    /// unit mode's count ends at the job's shell's exit message: an exec
+    /// queued behind it isn't counted. guest init's cleanup only starts
+    /// once the end is taken, which waits for that exit to be read, so
+    /// none of init's is ahead of it. a background process's exec right
+    /// around the exit can be either side: the exit is sent after
+    /// exit_notify, and messages from two cpus can be queued in either
+    /// order (see the module's doc)
     fn after_end(&self) -> bool {
         self.end.as_ref().is_some_and(|e| e.wrapper_gone)
     }
@@ -2516,8 +2522,8 @@ mod tests {
         let c = st.finish();
         assert_eq!((c.started, c.lost), (2, 1));
 
-        // a background exec queued after the shell's exit and before guest
-        // init's ask is fed is past the end too, ask or not
+        // a background exec queued behind the shell's exit and ahead of
+        // guest init's ask is past the end too, ask or not
         let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, false);
         start(&mut st);
         st.event(Event::Exec(510, 390));
