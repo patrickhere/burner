@@ -98,6 +98,18 @@ fn token_ok(t: &str) -> bool {
     !t.is_empty() && t.len() <= 64 && t.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// a key given as `-` is BURNER_KEY's: a process's argv is in reach of
+/// every user in its pid namespace (/proc/PID/cmdline), its environment
+/// only of its own uid and root
+fn key_arg(t: &std::ffi::OsStr) -> Option<String> {
+    let t = if t == "-" {
+        std::env::var("BURNER_KEY").ok()?
+    } else {
+        t.to_str()?.to_string()
+    };
+    token_ok(&t).then_some(t)
+}
+
 #[cfg(unix)]
 fn readable(ms: i32) -> bool {
     let mut p = libc::pollfd {
@@ -438,7 +450,7 @@ fn drain(input: &mut impl Read, buf: &mut [u8]) {
 pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
     let usage = || {
         eprintln!(
-            "usage: burner-guest head N FILE [--frames TOKEN] [--rest DIR SIZE KEEP TOTAL] [--error FILE MSG] [--state FILE] [--sync FILE TOKEN]"
+            "usage: burner-guest head N FILE [--frames KEY] [--rest DIR SIZE KEEP TOTAL] [--error FILE MSG] [--state FILE] [--sync FILE KEY] (KEY - is $BURNER_KEY)"
         );
         ExitCode::from(2)
     };
@@ -453,10 +465,10 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
         match more {
             [] => break,
             [o, t, tail @ ..] if o == "--frames" && frames.is_none() => {
-                let Some(t) = t.to_str().filter(|t| token_ok(t)) else {
+                let Some(t) = key_arg(t) else {
                     return usage();
                 };
-                frames = Some(t.to_string());
+                frames = Some(t);
                 more = tail;
             }
             [o, d, size, keep, total, tail @ ..] if o == "--rest" && rest_to.is_none() => {
@@ -483,10 +495,10 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
                 more = tail;
             }
             [o, f, t, tail @ ..] if o == "--sync" && sync_to.is_none() => {
-                let Some(t) = t.to_str().filter(|t| token_ok(t)) else {
+                let Some(t) = key_arg(t) else {
                     return usage();
                 };
-                sync_to = Some((std::path::PathBuf::from(f), t.to_string()));
+                sync_to = Some((std::path::PathBuf::from(f), t));
                 more = tail;
             }
             _ => return usage(),

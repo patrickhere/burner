@@ -660,3 +660,46 @@ fn a_job_s_own_bytes_never_pass_for_a_frame() {
     let bad = forged_run("5c0ffee0a1b2c3d4e5f60718293a4b5c");
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+#[test]
+fn a_key_given_as_dash_comes_from_the_environment_and_never_the_argv() {
+    // in unit mode a job of any user reads every process's argv on /proc,
+    // an environment only as root. so guest init gives the heads the key
+    // in BURNER_KEY and `-` in its place
+    let key = "0123456789abcdef0123456789abcdef";
+    let dir = std::env::temp_dir().join(format!("burner-head-env-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let head = |env: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_burner-guest"));
+        cmd.arg("head")
+            .arg("65536")
+            .arg(dir.join("head"))
+            .args(["--frames", "-", "--sync"])
+            .arg(dir.join("console"))
+            .arg("-")
+            .env_remove("BURNER_KEY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(k) = env {
+            cmd.env("BURNER_KEY", k);
+        }
+        let mut c = cmd.spawn().unwrap();
+        c.stdin.take().unwrap().write_all(b"err line\n").unwrap();
+        c.wait_with_output().unwrap()
+    };
+    let o = head(Some(key));
+    assert!(o.status.success(), "{:?}", o.status);
+    assert_eq!(
+        demux_key(&o.stdout, key),
+        (Vec::new(), b"err line\n".to_vec())
+    );
+    // nothing to read it from, or a key that isn't one: no frames at all
+    for env in [None, Some(""), Some("not a key"), Some(&"a".repeat(65)[..])] {
+        let o = head(env);
+        assert_eq!(o.status.code(), Some(2), "{env:?}");
+        assert!(o.stdout.is_empty(), "{env:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

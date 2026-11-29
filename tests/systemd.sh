@@ -93,6 +93,16 @@ printf '%s' "$j" | jq -e '(.result.outcome == "exited" and .result.rc == 0) or
   && ok "a replaced systemctl's reboot is marked as the guest's word ($(printf '%s' "$j" | jq -r .result.outcome))" \
   || bad "a replaced systemctl" "rc=$rc $(printf '%s' "$j" | head -c 400)"
 
+# 4d a job that isn't root shares systemd's processes here too, but the
+# frames' key is in no process's argv, and the environment that has it is
+# root's: a --user job that forges a frame with every 32 hex digits it can
+# read on /proc gets none of them on stderr
+ks='for c in $(cat /proc/[0-9]*/cmdline /proc/[0-9]*/environ 2>/dev/null | tr "\0" "\n" | grep -o "[0-9a-f]\{32\}" | sort -u); do printf "BURNER-%s-FD2:6:forged\n" "$c"; done; echo looked'
+run --user --ttl 60s -- "$ks" >"$T/ks.out" 2>"$T/ks.err"; rc=$?
+[ "$rc" = 0 ] && grep -qx looked "$T/ks.out" && ! grep -q forged "$T/ks.err" \
+  && ok "a --user job finds no key to forge stderr's frames with ($(grep -c FD2 "$T/ks.out") tried)" \
+  || bad "a --user job's forged frames" "rc=$rc $(one "$T/ks.err")"
+
 # 5 the time limit with a service still running
 s=$(date +%s)
 run --ttl 15s --status-fd 2 -- 'systemd-run --unit=bg /bin/sleep 600 >/dev/null 2>&1; sleep 300' >/dev/null 2>"$T/ttl.err"; rc=$?
