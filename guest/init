@@ -1019,6 +1019,10 @@ unit_strays() {
     out=$(readlink /proc/self/fd/9 2>/dev/null)
     exec 9>&-
     cg=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+    case $out in pipe:*) ;; *) out="" ;; esac
+    # find's -lname takes a pattern, and a pipe's name has [ ]: pipe:?N?
+    # matches that one pipe and nothing else /proc shows
+    n=${out#pipe:?}; pat="pipe:?${n%?}?"
     for _ in 1 2 3; do
         found=""
         find "$cg" -name cgroup.procs -exec cat {} + > /run/burner-procs 2>/dev/null
@@ -1026,9 +1030,12 @@ unit_strays() {
             sid "$p" || continue
             [ "$s" = "$me" ] || { [ -n "${report:-}" ] && stray_note "$p"; kill -KILL "$p" 2>/dev/null; found=1; }
         done < /run/burner-procs
-        case $out in pipe:*) ;; *) out="" ;; esac
-        for f in ${out:+/proc/[0-9]*/fd/*}; do
-            [ "$(readlink "$f" 2>/dev/null)" = "$out" ] || continue
+        # every fd on the job's output in one exec, not a readlink each:
+        # in unit mode the exec listener counts these as the job's, and
+        # hundreds of quick ones at the end could go by unread
+        fds=""
+        [ -z "$out" ] || fds=$(find /proc/[0-9]*/fd -mindepth 1 -maxdepth 1 -lname "$pat" 2>/dev/null)
+        for f in $fds; do
             p=${f#/proc/}; p=${p%%/*}
             sid "$p" || continue
             [ "$s" != "$me" ] || continue

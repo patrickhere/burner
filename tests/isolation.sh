@@ -815,7 +815,8 @@ tm=$(tail -n 1 "$T/insp.err" | python3 -I -c 'import json, sys; t = json.load(sy
 
 # 38 processes from the guest's exec listener: what ran, what was left
 # running and stopped, an argv with a newline escaped. complete on a plain
-# run, with nothing of guest init's own setup or the start hook's counted
+# run, with nothing of guest init's own setup or the start hook's counted,
+# and on debian-systemd no exec per fd from the strays scan after the job
 sudo burner run --img "$IMG" --report --json-fd 2 -- 'ls -R /etc /usr > /dev/null; true; sleep 300 & printf "a\nb" | xargs -0 echo > /dev/null' \
   </dev/null > /dev/null 2> "$T/p.err"; rp=$?
 pl=$(tail -n 1 "$T/p.err" | python3 -I -c '
@@ -829,11 +830,14 @@ left = [l["exe"] + " " + " ".join(l["argv"]) for l in p["left_running"]]
 # the docker image) is in left_running
 own = [x for x in p["execs"] if any(w in " ".join(x["argv"]) for w in ("burner-init", "/usr/lib/burner/start", "dockerd"))]
 hook = sys.argv[1] != "docker" or any("dockerd" in l for l in left)
+# unit mode counts the strays scan guest init runs after the job: one
+# find for the fds on the output of the job, not a readlink per fd
+perfd = [x for x in p["execs"] if x["argv"][:1] == ["readlink"] and "/fd/" in " ".join(x["argv"][1:2]) and "/self/" not in " ".join(x["argv"][1:2])]
 ok = [p["seen"], p["by"] == "guest", any(e.endswith(("/ls", "/busybox")) for e in exes),
       any("sleep" in l for l in left), "a\\x0ab" in args,
-      p["started"] >= 3, p["lost"] == 0, not own, hook]
+      p["started"] >= 3, p["lost"] == 0, not own, hook, not perfd]
 print(" ".join("1" if o else "0" for o in ok))' "$IMG" 2>/dev/null)
-[ "$rp" = 0 ] && [ "$pl" = "1 1 1 1 1 1 1 1 1" ] && grep -q '^burner:   processes, as the VM reported them: ' "$T/p.err" \
+[ "$rp" = 0 ] && [ "$pl" = "1 1 1 1 1 1 1 1 1 1" ] && grep -q '^burner:   processes, as the VM reported them: ' "$T/p.err" \
   && ok "--report lists processes from exec events and what was left running" \
   || bad "--report processes" "rc=$rp checks=$pl"
 
