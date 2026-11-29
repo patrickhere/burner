@@ -988,6 +988,22 @@ struct XLine {
     argv: Vec<String>,
 }
 
+impl XLine {
+    /// as an X line with nothing read: what was read was another process's
+    fn unread(&mut self) {
+        self.ppid = 0;
+        self.uid = 0;
+        self.exe = "?".to_string();
+        self.argv.clear();
+    }
+}
+
+/// an X or Q line, parsed
+enum ProcLine {
+    X(XLine),
+    Q(u32, i32),
+}
+
 /// EXE ARG... as X and R lines have them: `-` for an exe that couldn't be
 /// read is `?`
 fn exe_argv<'a>(exe: &str, args: impl Iterator<Item = &'a str>) -> Option<(String, Vec<String>)> {
@@ -1034,6 +1050,16 @@ fn q_line(l: &[u8]) -> Option<(u32, i32)> {
     };
     let code: i32 = int(code).filter(|c| (0..=255).contains(c))?;
     Some((int(pid)?, code))
+}
+
+/// `U PID N`: the last N X lines of PID since its last Q line may name the
+/// process that had the pid next, so they're shown as unread
+fn u_line(l: &[u8]) -> Option<(u32, usize)> {
+    let f: Vec<&str> = line_str(l)?.split(' ').collect();
+    let &["U", pid, n] = f.as_slice() else {
+        return None;
+    };
+    Some((int(pid)?, int(n)?))
 }
 
 /// `R PID EXE ARG...`
@@ -1172,28 +1198,73 @@ pub fn processes(
         dropped += 1;
         came_x += u64::from(c.first() == Some(&b'X'));
     }
-    // execs gone before the listener could read them: counted, and lost
+    // execs gone before the listener could read them, or read after their
+    // pid may have changed hands: counted, and lost
     let mut unread = 0u64;
+    // the lines in order, folded once the U lines have had their say
+    let mut read: Vec<ProcLine> = Vec::new();
+    // by pid, the X lines since its last Q: whether each was unread, and
+    // where it is in `read` (None past X_LINES)
+    let mut open: HashMap<u32, Vec<(bool, Option<usize>)>> = HashMap::new();
     for l in lines {
         if l.first() == Some(&b'X') {
             came_x += 1;
-            if l.split(|&b| b == b' ').nth(5) == Some(b"-") {
-                unread += 1;
-            }
-            if read_x >= X_LINES {
+            let mut f = l.split(|&b| b == b' ');
+            let pid = f
+                .nth(2)
+                .and_then(|w| int::<u32>(std::str::from_utf8(w).ok()?));
+            let gone = f.nth(2) == Some(b"-");
+            unread += u64::from(gone);
+            let at = if read_x >= X_LINES {
                 past += 1;
-                continue;
+                None
+            } else {
+                read_x += 1;
+                match x_line(l) {
+                    Some(x) => {
+                        read.push(ProcLine::X(x));
+                        Some(read.len() - 1)
+                    }
+                    None => {
+                        dropped += 1;
+                        continue;
+                    }
+                }
+            };
+            if let Some(pid) = pid {
+                open.entry(pid).or_default().push((gone, at));
             }
-            read_x += 1;
-            match x_line(l) {
-                Some(x) => fold.add(x),
-                None => dropped += 1,
+        } else if l.first() == Some(&b'U') {
+            let Some((pid, n)) = u_line(l) else {
+                dropped += 1;
+                continue;
+            };
+            let Some(xs) = open.get_mut(&pid) else {
+                continue;
+            };
+            for (gone, at) in xs.iter_mut().rev().take(n) {
+                if !*gone {
+                    *gone = true;
+                    unread += 1;
+                }
+                if let Some(ProcLine::X(x)) = at.and_then(|i| read.get_mut(i)) {
+                    x.unread();
+                }
             }
         } else {
             match q_line(l) {
-                Some((pid, code)) => fold.exit(pid, code),
+                Some((pid, code)) => {
+                    open.remove(&pid);
+                    read.push(ProcLine::Q(pid, code));
+                }
                 None => dropped += 1,
             }
+        }
+    }
+    for l in read {
+        match l {
+            ProcLine::X(x) => fold.add(x),
+            ProcLine::Q(pid, code) => fold.exit(pid, code),
         }
     }
     let rows: Vec<Service> = services
@@ -2193,6 +2264,93 @@ mod tests {
         );
         assert_eq!(p.services.as_ref().unwrap()[0].argv, ["daemon-reload"]);
         assert_eq!(p.left_running, Some(vec![]));
+    }
+
+    #[test]
+    fn u_lines_make_rows_unread() {
+        // 20's exit came before the listener read it: what it read, sh, may
+        // be the next process on that pid, so the row can't name it
+        let raw = [
+            x("0.1", 20, "0", "/bin/sh", &["sh", "-c", "x"]),
+            "U 20 1\n".into(),
+            "Q 20 0\n".into(),
+            x("0.2", 21, "0", "/bin/true", &["true"]),
+            "Q 21 0\n".into(),
+        ]
+        .concat();
+        let p = processes(
+            raw.as_bytes(),
+            Some(&pend(2, 2, 0, 0)),
+            None,
+            &no_services(),
+            0,
+        );
+        pcheck(&p);
+        let ex = p.execs.as_ref().unwrap();
+        assert_eq!(
+            (ex[0].exe.as_str(), ex[0].argv.len(), ex[0].exit),
+            ("?", 0, Some(0))
+        );
+        assert_eq!(ex[1].exe, "/bin/true");
+        assert_eq!(
+            (p.started, p.lost, p.programs, p.complete),
+            (Some(2), Some(1), Some(1), false)
+        );
+
+        // a process that exec'd twice: only the last N are unread. one
+        // already unread isn't counted twice, a U for a pid with nothing
+        // open since its Q does nothing, and one past X_LINES still counts
+        let raw = [
+            x("0.1", 30, "0", "/bin/sh", &["sh"]),
+            x("0.2", 30, "0", "/bin/ls", &["ls"]),
+            "U 30 1\n".into(),
+            "Q 30 0\n".into(),
+            "U 30 1\n".into(),
+            x("0.3", 31, "0", "-", &[]),
+            x("0.4", 31, "0", "/bin/cat", &["cat"]),
+            "U 31 5\n".into(),
+            "U 99 1\n".into(),
+        ]
+        .concat();
+        let p = processes(
+            raw.as_bytes(),
+            Some(&pend(4, 4, 0, 0)),
+            None,
+            &no_services(),
+            0,
+        );
+        pcheck(&p);
+        let ex = p.execs.as_ref().unwrap();
+        let names: Vec<&str> = ex.iter().map(|e| e.exe.as_str()).collect();
+        assert_eq!(names, ["/bin/sh", "?"]);
+        assert_eq!(ex[1].count, 3);
+        assert_eq!((p.lost, p.not_listed), (Some(3), Some(0)));
+
+        let raw = x("0.5", 7, "0", "/bin/x", &[]).repeat(X_LINES + 1) + "U 7 1\n";
+        let n = (X_LINES + 1) as u64;
+        let p = processes(
+            raw.as_bytes(),
+            Some(&pend(n, n, 0, 0)),
+            None,
+            &no_services(),
+            0,
+        );
+        assert_eq!((p.lost, p.not_listed), (Some(1), Some(1)));
+        assert_eq!(p.execs.as_ref().unwrap()[0].exe, "/bin/x");
+
+        // a bad one is a dropped line, like any other
+        for l in ["U 7\n", "U 7 -1\n", "U x 1\n", "U 7 1 2\n"] {
+            let raw = x("0.1", 7, "0", "/bin/x", &[]) + l;
+            let p = processes(
+                raw.as_bytes(),
+                Some(&pend(1, 1, 0, 0)),
+                None,
+                &no_services(),
+                0,
+            );
+            assert_eq!(p.not_listed, Some(1), "{l}");
+            assert_eq!(p.execs.as_ref().unwrap()[0].exe, "/bin/x", "{l}");
+        }
     }
 
     #[test]
