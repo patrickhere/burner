@@ -126,7 +126,11 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
     // keeps it from being closed here
     let mut out =
         std::mem::ManuallyDrop::new(unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(1) });
-    let mut input = io::stdin().lock();
+    // and fd 0 itself: std's stdin reads ahead into its own buffer, and
+    // what it took past N would go when this exits, not to the next reader
+    // SAFETY: as fd 1
+    let mut input =
+        std::mem::ManuallyDrop::new(unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(0) });
     let (mut buf, mut chunk) = (Vec::new(), vec![0u8; CHUNK]);
     while left > 0 {
         if !buf.is_empty() && !readable(QUIET_MS) {
