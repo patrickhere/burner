@@ -614,10 +614,15 @@ capture() {
     # it streams as the job writes and stops at exactly 64K (busybox head -c
     # reads past its count, a 64K block would wait for 64K). the helper puts
     # each line on the console in one write, so stderr's frames, on the same
-    # console, can't land inside one. without it one byte at a time
+    # console, can't land inside one. it does the chunks and the total too,
+    # so nothing of capture's is exec'd while the job runs: in unit mode
+    # that would count as the job's. without it one byte at a time
     if [ -x "$GUEST" ]; then
-        "$GUEST" head 65536 /result/head || echo "log capture failed" > /result/error
-    elif ! dd bs=1 count=65536 2>/dev/null | tee /result/head; then
+        "$GUEST" head 65536 /result/head --rest "$C" 4194304 5 /result/total \
+            || echo "log capture failed" > /result/error
+        return
+    fi
+    if ! dd bs=1 count=65536 2>/dev/null | tee /result/head; then
         echo "log capture failed" > /result/error
     fi
     total=$(wc -c < /result/head 2>/dev/null || echo 0)
@@ -649,12 +654,18 @@ capture_err() {
     # time as capture does stdout's (burner-guest head --frames). they're
     # only the live view: err.txt is what's kept. an image without the
     # helper shows no stderr live, and burner prints all of err.txt after
+    # the helper does the chunks too, as capture's. it exits 3 when only
+    # they failed, and the live view got out
     if [ -x "$GUEST" ]; then
-        if ! "$GUEST" head 65536 /result/errhead --frames "$token"; then
-            echo "stderr capture failed" > /result/error
-            : > /result/err_partial
-        fi
-    elif ! dd bs=1 count=65536 2>/dev/null | tee /result/errhead > /dev/null; then
+        "$GUEST" head 65536 /result/errhead --frames "$token" --rest "$E" 1048576 4 /result/errtotal
+        case $? in
+            0) ;;
+            3) echo "stderr capture failed" > /result/error ;;
+            *) echo "stderr capture failed" > /result/error; : > /result/err_partial ;;
+        esac
+        return
+    fi
+    if ! dd bs=1 count=65536 2>/dev/null | tee /result/errhead > /dev/null; then
         echo "stderr capture failed" > /result/error
         : > /result/err_partial
     fi

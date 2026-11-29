@@ -844,6 +844,27 @@ print(" ".join("1" if o else "0" for o in ok))' "$IMG" 2>/dev/null)
   && ok "--report lists processes from exec events and what was left running" \
   || bad "--report processes" "rc=$rp checks=$pl"
 
+# 38b 1M on each stream with --report: the output kept byte for byte, the
+# counts as ever, and nothing of capture's (its chunks past the first 64K)
+# a row. on debian-systemd anything init execs while the job runs is in
+# the job's pid namespace, so capture execs nothing then. yes's own stderr
+# goes: debian-systemd's job has SIGPIPE ignored, so yes says broken pipe
+sudo burner run --img "$IMG" --report --json-fd 2 -- '{ yes 0123456789abcde 2>/dev/null | head -c 1048576; } & yes fedcba987654321 2>/dev/null | head -c 1048576 >&2; wait' \
+  </dev/null > "$T/pb.out" 2> "$T/pb.err"; rpb=$?
+pb=$(tail -n 1 "$T/pb.err" | python3 -I -c '
+import json, sys
+r = json.load(sys.stdin)["result"]
+p, o = r["processes"], r["output"]
+base = lambda s: s.rsplit("/", 1)[-1]
+cap = [x for x in p["execs"] if x["exe"] == "?" or {base(x["exe"]), base((x["argv"] or [""])[0])} & {"dd", "wc", "rm", "tee", "cat"}
+       or any("/result/" in a for a in x["argv"])]
+print(p["complete"], len(cap), o["stdout_bytes"], o["stderr_bytes"], o["skipped_bytes"], o["stderr_skipped_bytes"])' 2>/dev/null)
+[ "$rpb" = 0 ] && [ "$pb" = "True 0 1048576 1048576 0 0" ] \
+  && cmp -s "$T/pb.out" <(yes 0123456789abcde | head -c 1048576) \
+  && grep -v '^burner:' "$T/pb.err" | sed '$d' | cmp -s - <(yes fedcba987654321 | head -c 1048576) \
+  && ok "--report with 1M on each stream: both kept whole, nothing of capture's counted" \
+  || bad "--report with 1M of output" "rc=$rpb checks=$pb out=$(wc -c < "$T/pb.out") err=$(wc -c < "$T/pb.err")"
+
 # 39 the run log keeps refused runs: an unknown image shows as refused
 sudo burner run --img nope -- true </dev/null >/dev/null 2>&1; rn=$?
 sudo burner log --list --limit 3 2>/dev/null | grep '  nope  ' | grep -q ' refused ' && [ "$rn" = 2 ] \
