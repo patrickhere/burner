@@ -9,6 +9,7 @@ use super::record::{self, Mark};
 use super::{Deadline, Outcome, is_interrupted, signals};
 use crate::cgroup;
 use crate::config::Config;
+use crate::frames::Fd2;
 use crate::json::{self, Kind};
 use crate::ledger;
 use crate::liveview;
@@ -211,121 +212,6 @@ pub(crate) struct Splitter {
     fd2: Option<Fd2>,
 }
 
-/// a frame's body past this is let out as stdout: the hold is bounded
-const FRAME_CAP: usize = 64 << 10;
-
-/// guest init writes each live stderr line as BURNER-token-FD2:LINE\n (FD2N:
-/// when no newline follows it) in one write, anywhere in the stdout bytes.
-/// a frame's bytes up to its newline are stderr, the rest is stdout. a frame
-/// with another token is stdout. the job knows the token, so all it can do
-/// is move its own bytes between the two streams in the live view; what's
-/// kept is init's capture on the result disk
-struct Fd2 {
-    /// BURNER-token-FD2
-    mark: Vec<u8>,
-    /// what may be the start of a marker, held until it's one or isn't
-    held: Vec<u8>,
-    /// inside a frame: whether it's FD2N, and its length so far
-    frame: Option<(bool, usize)>,
-    /// stderr bytes let out
-    shown: u64,
-}
-
-enum Prefix {
-    No,
-    Partial,
-    Frame(bool),
-}
-
-impl Fd2 {
-    fn prefix(&self) -> Prefix {
-        let (m, h) = (&self.mark, &self.held);
-        let plain = [m.as_slice(), b":"].concat();
-        let n = [m.as_slice(), b"N:"].concat();
-        if *h == plain {
-            Prefix::Frame(false)
-        } else if *h == n {
-            Prefix::Frame(true)
-        } else if plain.starts_with(h) || n.starts_with(h) {
-            Prefix::Partial
-        } else {
-            Prefix::No
-        }
-    }
-
-    /// console bytes in: stdout bytes onto `out`, frames to `err`. `start`
-    /// runs when a frame starts, so the stdout before it can go out first
-    fn demux(
-        &mut self,
-        data: &[u8],
-        out: &mut Vec<u8>,
-        start: &mut impl FnMut(&mut Vec<u8>),
-        err: &mut impl FnMut(&[u8]),
-    ) {
-        let mut i = 0;
-        while i < data.len() {
-            if let Some((n, len)) = self.frame {
-                let rest = &data[i..];
-                let room = FRAME_CAP - len;
-                match rest.iter().position(|&b| b == b'\n') {
-                    Some(p) if p <= room => {
-                        err(&rest[..p]);
-                        self.shown += p as u64;
-                        if !n {
-                            err(b"\n");
-                            self.shown += 1;
-                        }
-                        self.frame = None;
-                        i += p + 1;
-                    }
-                    _ => {
-                        let take = rest.len().min(room);
-                        err(&rest[..take]);
-                        self.shown += take as u64;
-                        i += take;
-                        self.frame = (len + take < FRAME_CAP).then_some((n, len + take));
-                    }
-                }
-                continue;
-            }
-            // the common case: no marker start in sight
-            if self.held.is_empty() && data[i] != b'B' {
-                let next = data[i..]
-                    .iter()
-                    .position(|&b| b == b'B')
-                    .map_or(data.len(), |p| i + p);
-                out.extend_from_slice(&data[i..next]);
-                i = next;
-                continue;
-            }
-            self.held.push(data[i]);
-            i += 1;
-            loop {
-                match self.prefix() {
-                    Prefix::Partial => break,
-                    Prefix::Frame(n) => {
-                        self.held.clear();
-                        self.frame = Some((n, 0));
-                        start(out);
-                        break;
-                    }
-                    Prefix::No => {
-                        out.push(self.held.remove(0));
-                        if self.held.is_empty() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// what's held isn't a marker after all
-    fn release(&mut self, out: &mut Vec<u8>) {
-        out.append(&mut self.held);
-    }
-}
-
 fn let_out(held: &mut bool, emit: &mut impl FnMut(&[u8])) {
     if *held {
         emit(b"\n");
@@ -353,19 +239,14 @@ impl Splitter {
     /// a protocol 2 console whose stderr comes in frames
     pub(crate) fn split(token: &str) -> Splitter {
         Splitter {
-            fd2: Some(Fd2 {
-                mark: format!("BURNER-{token}-FD2").into_bytes(),
-                held: Vec::new(),
-                frame: None,
-                shown: 0,
-            }),
+            fd2: Some(Fd2::new(token)),
             ..Splitter::new(token)
         }
     }
 
     /// stderr bytes let out so far
     pub(crate) fn stderr_shown(&self) -> u64 {
-        self.fd2.as_ref().map_or(0, |f| f.shown)
+        self.fd2.as_ref().map_or(0, Fd2::shown)
     }
 
     /// console bytes in, the job's output out. true when this call found BEGIN.
@@ -496,20 +377,17 @@ impl Splitter {
     }
 
     /// a newline is waiting to see whether ENDN comes next, or the start
-    /// of what may be a stderr frame's marker
+    /// of what may be a stderr frame
     pub(crate) fn holding(&self) -> bool {
-        self.held_nl || self.fd2.as_ref().is_some_and(|f| !f.held.is_empty())
+        self.held_nl || self.fd2.as_ref().is_some_and(Fd2::holding)
     }
 
-    /// the console went quiet long enough that a held newline was the job's,
-    /// and a marker start that never finished isn't one: init writes a
-    /// whole frame at once
+    /// the console went quiet long enough that a held newline was the job's.
+    /// a marker start stays held: a console write can stop in the middle
+    /// of a frame, and the SYNC that says so comes with the next write,
+    /// however long that takes
     pub(crate) fn quiet(&mut self, emit: &mut impl FnMut(&[u8])) {
         if self.st == St::Body {
-            if self.fd2.as_ref().is_some_and(|f| !f.held.is_empty()) {
-                self.release_fd2();
-                self.lines(emit);
-            }
             let_out(&mut self.held_nl, emit);
         }
     }
@@ -1575,38 +1453,38 @@ mod tests {
 
     #[test]
     fn stderr_frames() {
-        let cases: [(&[u8], &[u8], &[u8]); 8] = [
+        let cases: [(&[u8], &[u8], &[u8]); 10] = [
             (
-                b"BURNER-t0k-BEGIN\nout\nBURNER-t0k-FD2:err\nmore\nBURNER-t0k-END\n",
+                b"BURNER-t0k-BEGIN\nout\nBURNER-t0k-FD2:3:err\nmore\nBURNER-t0k-END\n",
                 b"out\nmore\n",
                 b"err\n",
             ),
             // anywhere in a line, and FD2N gets no newline
             (
-                b"BURNER-t0k-BEGIN\nabBURNER-t0k-FD2N:e\ncd\nBURNER-t0k-END\n",
+                b"BURNER-t0k-BEGIN\nabBURNER-t0k-FD2N:1:e\ncd\nBURNER-t0k-END\n",
                 b"abcd\n",
                 b"e",
             ),
             // another token, or no colon, is stdout
             (
-                b"BURNER-t0k-BEGIN\nBURNER-x-FD2:e\nBURNER-t0k-FD2x\nBURNER-t0k-END\n",
-                b"BURNER-x-FD2:e\nBURNER-t0k-FD2x\n",
+                b"BURNER-t0k-BEGIN\nBURNER-x-FD2:1:e\nBURNER-t0k-FD2x\nBURNER-t0k-END\n",
+                b"BURNER-x-FD2:1:e\nBURNER-t0k-FD2x\n",
                 b"",
             ),
             // a frame right before ENDN: stdout had no newline of its own
             (
-                b"BURNER-t0k-BEGIN\nno nl\x1bBURNER-t0k-FD2:last\n\nBURNER-t0k-ENDN\n",
+                b"BURNER-t0k-BEGIN\nno nl\x1bBURNER-t0k-FD2:4:last\n\nBURNER-t0k-ENDN\n",
                 b"no nl\x1b",
                 b"last\n",
             ),
             (
-                b"BURNER-t0k-BEGIN\nBURNER-t0k-FD2:a\nBURNER-t0k-FD2:b\nBURNER-t0k-END\n",
+                b"BURNER-t0k-BEGIN\nBURNER-t0k-FD2:1:a\nBURNER-t0k-FD2:1:b\nBURNER-t0k-END\n",
                 b"",
                 b"a\nb\n",
             ),
             // a frame's bytes are never searched for markers
             (
-                b"BURNER-t0k-BEGIN\nBURNER-t0k-FD2:BURNER-t0k-END\nBURNER-t0k-END\n",
+                b"BURNER-t0k-BEGIN\nBURNER-t0k-FD2:14:BURNER-t0k-END\nBURNER-t0k-END\n",
                 b"",
                 b"BURNER-t0k-END\n",
             ),
@@ -1618,8 +1496,20 @@ mod tests {
             ),
             // and one before BEGIN is console noise
             (
-                b"BURNER-t0k-FD2:pre\nBURNER-t0k-BEGIN\nBURNER-t0k-FD2:e\nBURNER-t0k-END\n",
+                b"BURNER-t0k-FD2:3:pre\nBURNER-t0k-BEGIN\nBURNER-t0k-FD2:1:e\nBURNER-t0k-END\n",
                 b"",
+                b"e\n",
+            ),
+            // a frame the console cut, then the SYNC the next write puts
+            // first: none of it in either stream, and the end marker is read
+            (
+                b"BURNER-t0k-BEGIN\nout\nBURNER-t0k-FD2:5:abBURNER-t0k-SYNC\nlast\nBURNER-t0k-END\n",
+                b"out\nlast\n",
+                b"",
+            ),
+            (
+                b"BURNER-t0k-BEGIN\nout\nBURNER-tBURNER-t0k-SYNC\nBURNER-t0k-FD2:1:e\nBURNER-t0k-END\n",
+                b"out\n",
                 b"e\n",
             ),
         ];
@@ -1640,21 +1530,22 @@ mod tests {
                     );
                 }
             }
-            // merged (--merge-output, protocol 1): a frame is plain stdout
-            let (o, _) = split(&[console]);
-            assert!(
-                o.windows(3).any(|w| w == b"FD2") || !want_err.is_empty() == o.is_empty() || true
-            );
         }
-        let merged = b"BURNER-t0k-BEGIN\nBURNER-t0k-FD2:e\nBURNER-t0k-END\n";
-        assert_eq!(split(&[merged]).0, b"BURNER-t0k-FD2:e\n");
-        // a frame past 64K: the rest of its line is stdout
-        let mut big = b"BURNER-t0k-BEGIN\nBURNER-t0k-FD2:".to_vec();
-        big.extend(std::iter::repeat_n(b'e', FRAME_CAP + 10));
-        big.extend_from_slice(b"\nBURNER-t0k-END\n");
+        // merged (--merge-output, protocol 1): a frame is plain stdout
+        let merged = b"BURNER-t0k-BEGIN\nBURNER-t0k-FD2:1:e\nBURNER-t0k-END\n";
+        assert_eq!(split(&[merged]).0, b"BURNER-t0k-FD2:1:e\n");
+        // a frame that says it's past 64K is a cut one, and its line goes
+        let mut big = format!(
+            "BURNER-t0k-BEGIN\nBURNER-t0k-FD2:{}:",
+            crate::frames::FRAME_CAP + 1
+        )
+        .into_bytes();
+        big.extend(std::iter::repeat_n(b'e', 100));
+        big.extend_from_slice(b"\nok\nBURNER-t0k-END\n");
         let (o, e) = split2(&[&big]);
-        assert_eq!((e.len(), o.len()), (FRAME_CAP, 11));
-        // a marker start held is let out when the console goes quiet
+        assert_eq!((e.as_slice(), o.as_slice()), (&b""[..], &b"ok\n"[..]));
+        // a marker start stays held through quiet: the SYNC of a cut frame
+        // comes with the console's next write, and it's let out at the end
         let mut sp = Splitter::split("t0k");
         let mut out = Vec::new();
         sp.feed_split(
@@ -1664,6 +1555,8 @@ mod tests {
         );
         assert!(sp.holding());
         sp.quiet(&mut |b| out.extend_from_slice(b));
+        assert_eq!(out, b"hi ");
+        sp.finish(&mut |b| out.extend_from_slice(b));
         assert_eq!(out, b"hi BURNER-t0k");
         assert_eq!(sp.stderr_shown(), 0);
     }

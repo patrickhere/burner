@@ -22,6 +22,8 @@ pub mod expose;
 #[doc(hidden)]
 pub mod fakenet;
 #[doc(hidden)]
+pub mod frames;
+#[doc(hidden)]
 #[cfg(any(test, fuzzing))]
 pub mod fuzzcheck;
 #[doc(hidden)]

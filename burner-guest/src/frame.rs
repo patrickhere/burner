@@ -6,10 +6,24 @@
 //! still open after 50ms of quiet, or past 4K, goes out as it is. FILE gets
 //! the bytes as they go out
 //!
-//! stderr's go out as BURNER-TOKEN-FD2:LINE\n frames, byte for byte (a NUL
-//! too: only the newline ends a frame), and an open line as an FD2N: frame,
-//! which says no newline follows, so a prompt or a progress bar shows as
-//! it's written. the host puts the pieces back together
+//! stderr's go out as BURNER-TOKEN-FD2:LEN:LINE\n frames, LINE byte for
+//! byte without its newline (a NUL too, never a newline: only the one at
+//! the end of a line ends a piece) and LEN its length, and an open line as
+//! an FD2N: frame, which says no newline follows, so a prompt or a progress
+//! bar shows as it's written. the host puts the pieces back together. LEN
+//! is how the host tells a frame cut short on the console: a newline before
+//! LEN bytes, or anything but one after them, and it drops the frame
+//!
+//! `--sync FILE TOKEN`: both heads write the console under an flock on
+//! FILE, and FILE isn't empty while a frame may be cut short there: it's
+//! set before each frame and cleared once all of it went out. a console
+//! write that takes part of a frame and fails, or a head killed in the
+//! middle of one, leaves it set, and the next writer (the other head, or
+//! guest init before its end marker) puts BURNER-TOKEN-SYNC\n out first.
+//! the host drops the cut frame, and a marker start cut short right before
+//! a SYNC, so neither stream gets a byte of it. a cut frame's bytes were
+//! never the stream's as far as the host goes: stderr's count has whole
+//! frames only, stdout's every byte the console took
 //!
 //! with `--rest DIR SIZE KEEP TOTAL` it goes on after the N bytes: the
 //! rest of stdin into DIR/0, DIR/1, ... of SIZE bytes each, only the
@@ -33,7 +47,8 @@
 //! - `complete`: the head (N bytes, or all of a shorter stream) is out on
 //!   the console and in the head file
 //! - `failed B`: a console write failed with the stream's first B bytes
-//!   out. said before anything else is done, the head file goes on
+//!   out (stderr's in whole frames). said before anything else is done,
+//!   the head file goes on
 //! - `lost`: the head file couldn't be written, so what comes after it
 //!   can't be put in its place
 //!
@@ -66,13 +81,14 @@ pub fn pieces(buf: &mut Vec<u8>, flush: bool) -> Vec<Vec<u8>> {
     }
 }
 
-/// a piece as its frame: FD2: for a whole line, FD2N: for an open one
+/// a piece as its frame: FD2: for a whole line, FD2N: for an open one,
+/// with the line's length
 fn frame_of(token: &str, piece: &[u8]) -> Vec<u8> {
     let (kind, body) = match piece.strip_suffix(b"\n") {
         Some(b) => ("FD2", b),
         None => ("FD2N", piece),
     };
-    let mut f = format!("BURNER-{token}-{kind}:").into_bytes();
+    let mut f = format!("BURNER-{token}-{kind}:{}:", body.len()).into_bytes();
     f.extend_from_slice(body);
     f.push(b'\n');
     f
@@ -93,10 +109,71 @@ fn readable(ms: i32) -> bool {
     unsafe { libc::poll(&mut p, 1, ms) > 0 }
 }
 
-/// one write per piece: a tty write keeps it whole
-fn send(out: &mut impl Write, f: &[u8]) -> io::Result<()> {
-    out.write_all(f)?;
-    out.flush()
+/// a piece out, in one write as far as the console takes it (a tty write
+/// keeps it whole), and what of it went out. `room` is the test builds'
+/// console that takes so many bytes and then fails
+fn send(out: &mut impl Write, f: &[u8], room: &mut Option<u64>) -> usize {
+    let mut done = 0;
+    while done < f.len() {
+        let mut end = f.len();
+        if let Some(r) = room {
+            end = done + (f.len() - done).min(usize::try_from(*r).unwrap_or(usize::MAX));
+            if end == done {
+                return done;
+            }
+        }
+        match out.write(&f[done..end]) {
+            Ok(0) => return done,
+            Ok(n) => {
+                done += n;
+                if let Some(r) = room {
+                    *r -= n as u64;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return done,
+        }
+    }
+    if out.flush().is_err() {
+        return 0;
+    }
+    done
+}
+
+/// `--sync`: the flock both heads write the console under, and whether a
+/// frame on it may be cut short
+pub struct Sync {
+    file: File,
+    mark: Vec<u8>,
+}
+
+impl Sync {
+    pub fn open(path: &std::path::Path, token: &str) -> Option<Sync> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .ok()?;
+        Some(Sync {
+            file,
+            mark: format!("BURNER-{token}-SYNC\n").into_bytes(),
+        })
+    }
+
+    fn lock(&self, how: i32) {
+        // SAFETY: flock on an fd we own
+        unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&self.file), how) };
+    }
+
+    fn owed(&self) -> bool {
+        self.file.metadata().map_or(true, |m| m.len() > 0)
+    }
+
+    fn set(&self, cut: bool) {
+        let _ = self.file.set_len(u64::from(cut));
+    }
 }
 
 /// test builds only: head SIGKILLs itself at `point` when
@@ -116,23 +193,38 @@ struct Head {
     frames: Option<String>,
     file: Option<File>,
     live: bool,
-    /// the stream's bytes the console got
+    /// the stream's bytes the console got: every byte for stdout, whole
+    /// frames for stderr, since the host drops a cut one
     shown: u64,
+    sync: Option<Sync>,
+    room: Option<u64>,
 }
 
 impl Head {
+    fn new(frames: Option<String>, file: Option<File>, sync: Option<Sync>) -> Head {
+        Head {
+            frames,
+            file,
+            live: true,
+            shown: 0,
+            sync,
+            room: None,
+        }
+    }
+
     /// one piece out: the console first, then FILE, so FILE never has a
     /// byte the console didn't get while the view is open. a failure of
     /// either is in `marks` before the next step; the other goes on
     fn put(&mut self, out: &mut impl Write, piece: &[u8], marks: &mut Marks) {
         if self.live {
-            let w = match &self.frames {
-                Some(t) => send(out, &frame_of(t, piece)),
-                None => send(out, piece),
-            };
-            if w.is_ok() {
-                self.shown += piece.len() as u64;
-            } else {
+            if let Some(s) = &self.sync {
+                s.lock(libc::LOCK_EX);
+            }
+            let whole = self.show(out, piece);
+            if let Some(s) = &self.sync {
+                s.lock(libc::LOCK_UN);
+            }
+            if !whole {
                 self.live = false;
                 kill_point("console-failed");
                 marks.set(View::Failed(self.shown));
@@ -146,6 +238,37 @@ impl Head {
             marks.set(View::Lost);
             marks.failed();
         }
+    }
+
+    /// the piece on the console, under the sync lock when there is one:
+    /// what a cut frame left owed first, then a frame marked cut until all
+    /// of it is out. false when the console didn't take all of it
+    fn show(&mut self, out: &mut impl Write, piece: &[u8]) -> bool {
+        if let Some(s) = &self.sync
+            && s.owed()
+        {
+            if send(out, &s.mark, &mut self.room) < s.mark.len() {
+                return false;
+            }
+            s.set(false);
+        }
+        let Some(t) = &self.frames else {
+            let n = send(out, piece, &mut self.room);
+            self.shown += n as u64;
+            return n == piece.len();
+        };
+        let f = frame_of(t, piece);
+        if let Some(s) = &self.sync {
+            s.set(true);
+        }
+        if send(out, &f, &mut self.room) < f.len() {
+            return false;
+        }
+        if let Some(s) = &self.sync {
+            s.set(false);
+        }
+        self.shown += piece.len() as u64;
+        true
     }
 
     fn ok(&self) -> bool {
@@ -315,7 +438,7 @@ fn drain(input: &mut impl Read, buf: &mut [u8]) {
 pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
     let usage = || {
         eprintln!(
-            "usage: burner-guest head N FILE [--frames TOKEN] [--rest DIR SIZE KEEP TOTAL] [--error FILE MSG] [--state FILE]"
+            "usage: burner-guest head N FILE [--frames TOKEN] [--rest DIR SIZE KEEP TOTAL] [--error FILE MSG] [--state FILE] [--sync FILE TOKEN]"
         );
         ExitCode::from(2)
     };
@@ -324,6 +447,7 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
     };
     let num = |a: &std::ffi::OsString| a.to_str().and_then(|n| n.parse::<u64>().ok());
     let (mut frames, mut rest_to, mut marks) = (None, None, Marks::default());
+    let mut sync_to: Option<(std::path::PathBuf, String)> = None;
     let mut more = more;
     loop {
         match more {
@@ -358,6 +482,13 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
                 marks.state = Some(f.into());
                 more = tail;
             }
+            [o, f, t, tail @ ..] if o == "--sync" && sync_to.is_none() => {
+                let Some(t) = t.to_str().filter(|t| token_ok(t)) else {
+                    return usage();
+                };
+                sync_to = Some((std::path::PathBuf::from(f), t.to_string()));
+                more = tail;
+            }
             _ => return usage(),
         }
     }
@@ -366,12 +497,15 @@ pub fn head_main(args: &[std::ffi::OsString]) -> ExitCode {
     };
     kill_point("start");
     marks.write(false);
-    let mut h = Head {
-        frames,
-        file: File::create(file).ok(),
-        live: true,
-        shown: 0,
-    };
+    let sync = sync_to.and_then(|(f, t)| Sync::open(&f, &t));
+    let mut h = Head::new(frames, File::create(file).ok(), sync);
+    // test builds only: a console that takes so many bytes, then fails
+    #[cfg(debug_assertions)]
+    {
+        h.room = std::env::var("BURNER_HEAD_CONSOLE_TAKES")
+            .ok()
+            .and_then(|n| n.parse().ok());
+    }
     if h.file.is_none() {
         marks.set(View::Lost);
         marks.failed();
@@ -442,16 +576,20 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut b = b"a\0b\nc".to_vec();
-        assert_eq!(frames(&mut b, false), [b"BURNER-t-FD2:a\0b\n".to_vec()]);
+        assert_eq!(frames(&mut b, false), [b"BURNER-t-FD2:3:a\0b\n".to_vec()]);
         assert_eq!(b, b"c");
-        assert_eq!(frames(&mut b, true), [b"BURNER-t-FD2N:c\n".to_vec()]);
+        assert_eq!(frames(&mut b, true), [b"BURNER-t-FD2N:1:c\n".to_vec()]);
         assert!(b.is_empty());
         let mut long = vec![b'x'; CHUNK + 10];
         long.push(b'\n');
         let f = frames(&mut long, false);
         assert_eq!(f.len(), 2);
-        assert!(f[0].starts_with(b"BURNER-t-FD2N:") && f[0].len() == CHUNK + 15);
-        assert_eq!(f[1], b"BURNER-t-FD2:xxxxxxxxxx\n");
+        assert!(f[0].starts_with(b"BURNER-t-FD2N:4096:") && f[0].len() == CHUNK + 20);
+        assert_eq!(f[1], b"BURNER-t-FD2:10:xxxxxxxxxx\n");
+        assert_eq!(
+            frames(&mut b"\n".to_vec(), false),
+            [b"BURNER-t-FD2:0:\n".to_vec()]
+        );
         assert!(!token_ok("a b") && token_ok("ab12"));
     }
 
@@ -493,12 +631,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("head");
         // stderr's: frames on the console, the bytes in the file
-        let mut h = Head {
-            frames: Some("t0k".into()),
-            file: File::create(&path).ok(),
-            live: true,
-            shown: 0,
-        };
+        let mut h = Head::new(Some("t0k".into()), File::create(&path).ok(), None);
         let mut con = Vec::new();
         let mut m = Marks {
             state: Some(dir.join("state")),
@@ -507,7 +640,7 @@ mod tests {
         h.put(&mut con, b"err\n", &mut m);
         h.put(&mut con, b"open", &mut m);
         assert!(h.ok());
-        assert_eq!(con, b"BURNER-t0k-FD2:err\nBURNER-t0k-FD2N:open\n");
+        assert_eq!(con, b"BURNER-t0k-FD2:3:err\nBURNER-t0k-FD2N:4:open\n");
         // the console goes: the file still gets everything, and the state
         // says where the console stopped, in the stream's bytes
         h.put(&mut Broken, b"more\n", &mut m);
@@ -535,23 +668,115 @@ mod tests {
         );
         assert_eq!(
             con.len(),
-            "BURNER-t0k-FD2:err\nBURNER-t0k-FD2N:open\n".len()
+            "BURNER-t0k-FD2:3:err\nBURNER-t0k-FD2N:4:open\n".len()
         );
         drop(h);
         assert_eq!(std::fs::read(&path).unwrap(), b"err\nopenmore\nlast\n");
         // stdout's: the bytes as they are on both
-        let mut h = Head {
-            frames: None,
-            file: File::create(&path).ok(),
-            live: true,
-            shown: 0,
-        };
+        let mut h = Head::new(None, File::create(&path).ok(), None);
         let mut con = Vec::new();
         h.put(&mut con, b"out\n", &mut Marks::default());
         assert!(h.ok());
         drop(h);
         assert_eq!(con, b"out\n");
         assert_eq!(std::fs::read(&path).unwrap(), b"out\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// a console that takes `room` bytes and then fails, a write that
+    /// takes part of what it got included
+    struct Takes {
+        got: Vec<u8>,
+        room: usize,
+    }
+    impl Write for Takes {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if self.room == 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            let n = b.len().min(self.room).min(7);
+            self.got.extend_from_slice(&b[..n]);
+            self.room -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_console_that_takes_part_and_fails_is_counted_as_it_went() {
+        let dir = std::env::temp_dir().join(format!("burner-takes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = b"one\ntwo two\nthree\n";
+        // stdout: every byte the console took is shown, and the state
+        // says where it stopped
+        for room in [0, 2, 4, 9, 17, 100] {
+            let mut con = Takes {
+                got: Vec::new(),
+                room,
+            };
+            let mut m = Marks {
+                state: Some(dir.join("out")),
+                ..Default::default()
+            };
+            let mut h = Head::new(None, None, None);
+            for l in lines.split_inclusive(|&b| b == b'\n') {
+                h.put(&mut con, l, &mut m);
+            }
+            let took = room.min(lines.len());
+            assert_eq!((h.shown, con.got.len()), (took as u64, took), "room {room}");
+            let want = if took < lines.len() {
+                View::Failed(took as u64)
+            } else {
+                View::Open
+            };
+            assert_eq!(m.view, want, "room {room}");
+        }
+        // stderr: whole frames only, the cut one marked owed in the sync
+        // file, and the other head puts SYNC out before its next piece
+        let sync = dir.join("sync");
+        for room in [0, 5, 20, 21, 22, 30, 1000] {
+            let _ = std::fs::remove_file(&sync);
+            let mut con = Takes {
+                got: Vec::new(),
+                room,
+            };
+            let mut m = Marks::default();
+            let mut e = Head::new(Some("t0k".into()), None, Sync::open(&sync, "t0k"));
+            for l in lines.split_inclusive(|&b| b == b'\n') {
+                e.put(&mut con, l, &mut m);
+            }
+            let framed: Vec<Vec<u8>> = lines
+                .split_inclusive(|&b| b == b'\n')
+                .map(|l| frame_of("t0k", l))
+                .collect();
+            let mut whole = (0usize, 0u64);
+            for (f, l) in framed.iter().zip(lines.split_inclusive(|&b| b == b'\n')) {
+                if whole.0 + f.len() > con.got.len() {
+                    break;
+                }
+                whole = (whole.0 + f.len(), whole.1 + l.len() as u64);
+            }
+            assert_eq!(e.shown, whole.1, "room {room}");
+            let cut = con.got.len() < framed.concat().len();
+            assert_eq!(
+                std::fs::metadata(&sync).unwrap().len() > 0,
+                cut,
+                "room {room}"
+            );
+            let mut out = Vec::new();
+            let mut o = Head::new(None, None, Sync::open(&sync, "t0k"));
+            o.put(&mut out, b"next\n", &mut Marks::default());
+            let want: &[u8] = if cut {
+                b"BURNER-t0k-SYNC\nnext\n"
+            } else {
+                b"next\n"
+            };
+            assert_eq!(out, want, "room {room}");
+            assert_eq!(std::fs::metadata(&sync).unwrap().len(), 0);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

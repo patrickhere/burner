@@ -163,17 +163,25 @@ fn numbered(n: usize) -> Vec<u8> {
 #[path = "../../burner/src/liveview.rs"]
 mod liveview;
 
+// and of the console, its frame reader
+#[allow(dead_code)]
+#[path = "../../burner/src/frames.rs"]
+mod frames;
+
+/// a console as burner reads it back: (stdout, stderr)
+fn demux(raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut f = frames::Fd2::new("t0k");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    f.demux(raw, &mut out, &mut |_| {}, &mut |b| {
+        err.extend_from_slice(b)
+    });
+    f.release(&mut out);
+    (out, err)
+}
+
 /// stderr's frames as burner reads them back into the stream's bytes
 fn unframe(raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for line in raw.split_inclusive(|&b| b == b'\n') {
-        if let Some(body) = line.strip_prefix(b"BURNER-t0k-FD2:") {
-            out.extend_from_slice(body);
-        } else if let Some(body) = line.strip_prefix(b"BURNER-t0k-FD2N:") {
-            out.extend_from_slice(body.strip_suffix(b"\n").unwrap_or(body));
-        }
-    }
-    out
+    demux(raw).1
 }
 
 /// what the user got of one stream when head was killed at `point` (None:
@@ -338,6 +346,168 @@ fn every_kill_point_leaves_burner_the_true_view() {
                 "{what} {point} {b:?}: {} bytes",
                 user.len()
             );
+        }
+    }
+}
+
+/// one of head's two, on the console they share: stdout's, or stderr's
+/// with frames
+fn spawn_head(
+    dir: &std::path::Path,
+    err: bool,
+    con: &std::io::PipeWriter,
+    env: &[(&str, String)],
+) -> std::process::Child {
+    let t = if err { "e" } else { "o" };
+    std::fs::create_dir_all(dir.join(format!("{t}chunks"))).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_burner-guest"));
+    cmd.arg("head")
+        .arg("65536")
+        .arg(dir.join(format!("{t}head")));
+    if err {
+        cmd.args(["--frames", "t0k"]);
+    }
+    cmd.arg("--rest")
+        .arg(dir.join(format!("{t}chunks")))
+        .args(["4096", "100"])
+        .arg(dir.join(format!("{t}total")))
+        .arg("--state")
+        .arg(dir.join(format!("{t}state")))
+        .arg("--sync")
+        .arg(dir.join("console"))
+        .arg("t0k")
+        .stdin(Stdio::piped())
+        .stdout(con.try_clone().unwrap());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.spawn().unwrap()
+}
+
+/// what guest init keeps of a stream: the head, then the chunks if the
+/// total says how many
+fn kept(dir: &std::path::Path, t: &str) -> Vec<u8> {
+    let mut k = std::fs::read(dir.join(format!("{t}head"))).unwrap_or_default();
+    if let Ok(tot) = std::fs::read_to_string(dir.join(format!("{t}total"))) {
+        let n: u32 = tot.split_whitespace().nth(1).unwrap().parse().unwrap();
+        for i in 0..n {
+            k.extend(std::fs::read(dir.join(format!("{t}chunks/{i}"))).unwrap());
+        }
+    }
+    k
+}
+
+#[test]
+fn a_console_write_cut_short_leaves_both_streams_whole() {
+    let stream = numbered(N + 20000);
+    let tag =
+        |s: &[u8], c: u8| -> Vec<u8> { s.iter().map(|&b| if b == b'x' { c } else { b }).collect() };
+    let (sout, serr) = (tag(&stream, b'o'), tag(&stream, b'e'));
+    // the console takes `room` bytes of one head's output and then fails
+    // that head, which is killed right there or goes on without it. the
+    // room lands in a marker, in a frame's body and at its newline
+    for cut_err in [true, false] {
+        for room in [3usize, 12, 18, 25, 61 * 30 + 40, 61 * 100 + 9] {
+            for kill in [true, false] {
+                let what = format!(
+                    "cut {} at {room}, killed {kill}",
+                    if cut_err { "stderr" } else { "stdout" }
+                );
+                let dir = std::env::temp_dir().join(format!(
+                    "burner-head-two-{}-{cut_err}-{room}-{kill}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let (rd, wr) = std::io::pipe().unwrap();
+                let mut env = vec![("BURNER_HEAD_CONSOLE_TAKES", room.to_string())];
+                if kill {
+                    env.push(("BURNER_HEAD_KILL_AT", "console-failed".to_string()));
+                }
+                let (oenv, eenv) = if cut_err {
+                    (vec![], env)
+                } else {
+                    (env, vec![])
+                };
+                let mut o = spawn_head(&dir, false, &wr, &oenv);
+                let mut e = spawn_head(&dir, true, &wr, &eenv);
+                drop(wr);
+                let reader = std::thread::spawn(move || {
+                    let mut rd = rd;
+                    let mut raw = Vec::new();
+                    std::io::Read::read_to_end(&mut rd, &mut raw).unwrap();
+                    raw
+                });
+                let feed = |mut w: std::process::ChildStdin, s: Vec<u8>| {
+                    std::thread::spawn(move || {
+                        for p in s.chunks(8192) {
+                            if w.write_all(p).is_err() {
+                                return;
+                            }
+                        }
+                    })
+                };
+                let fo = feed(o.stdin.take().unwrap(), sout.clone());
+                let fe = feed(e.stdin.take().unwrap(), serr.clone());
+                fo.join().unwrap();
+                fe.join().unwrap();
+                o.wait().unwrap();
+                e.wait().unwrap();
+                let mut raw = reader.join().unwrap();
+                // guest init's end: a SYNC first when a frame may still be cut
+                if std::fs::metadata(dir.join("console")).is_ok_and(|m| m.len() > 0) {
+                    raw.extend_from_slice(b"BURNER-t0k-SYNC\n");
+                }
+                let (lo, le) = demux(&raw);
+                for (err, live, all, t) in [(false, lo, &sout, "o"), (true, le, &serr, "e")] {
+                    let k = kept(&dir, t);
+                    let state = std::fs::read_to_string(dir.join(format!("{t}state")))
+                        .ok()
+                        .map(|s| liveview::parse(&s));
+                    let seen = liveview::Seen {
+                        shown: live.len() as u64,
+                        capped: false,
+                        total: k.len() as u64,
+                    };
+                    let rest = if err {
+                        liveview::err_rest(state, true, seen)
+                    } else {
+                        liveview::out_rest(state, true, seen)
+                    };
+                    let mut user = live;
+                    if let Some(f) = rest.from {
+                        user.extend_from_slice(&k[(f as usize).min(k.len())..]);
+                    }
+                    let s = if err { "stderr" } else { "stdout" };
+                    assert!(
+                        user == all[..user.len().min(all.len())],
+                        "{what}: {s} not once and in order ({} bytes)",
+                        user.len()
+                    );
+                    assert!(
+                        user.len() >= k.len(),
+                        "{what}: {s} {} of {} kept",
+                        user.len(),
+                        k.len()
+                    );
+                    let this = err == cut_err;
+                    if this && kill {
+                        assert_eq!(rest.gap, Some(liveview::Gap::Cut), "{what}: {s}");
+                    } else {
+                        assert_eq!((user.len(), rest.gap), (all.len(), None), "{what}: {s}");
+                    }
+                    if this && !kill {
+                        assert!(
+                            matches!(rest.notes[..], [liveview::Note::Stopped(_)]),
+                            "{what}: {s} {:?}",
+                            rest.notes
+                        );
+                    } else if !this {
+                        assert!(rest.notes.is_empty(), "{what}: {s} {:?}", rest.notes);
+                    }
+                }
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
         }
     }
 }
