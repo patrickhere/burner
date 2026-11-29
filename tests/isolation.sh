@@ -557,11 +557,21 @@ if sudo nft list table inet burner >/dev/null 2>&1; then
     rpid=$(pgrep -f -- '__read-netlog' | head -n 1)
     uids=$(ps -o uid= -p "$(pgrep -d, -f -- '__read-netlog')" 2>/dev/null | sort -u | tr -d ' ')
     gids=$(ps -o gid= -p "$(pgrep -d, -f -- '__read-netlog')" 2>/dev/null | sort -u | tr -d ' ')
-    vmuid=$(for p in $(cat /sys/fs/cgroup/burner/burner-*/cgroup.procs 2>/dev/null); do awk '/^Uid:/{print $3}' "/proc/$p/status"; done | sort -u | head -n 1)
     base=$(sudo burner config | awk '$1 == "uid_base" {print $3}')
+    # the VM's uid: what runs in this run's cgroup once the jailer has
+    # dropped root, which can be a moment after the reader is up. waited for
+    # up to 15s; the last uids seen are what's checked
+    vid=""; vmuids=""
+    for _ in $(seq 30); do
+        [ -n "$vid" ] || vid=$(sudo burner ls | awk '/ netlog /{print $1}')
+        [ -n "$vid" ] && vmuids=$(for p in $(cat "/sys/fs/cgroup/burner/$vid/cgroup.procs" 2>/dev/null); do awk '/^Uid:/{print $3}' "/proc/$p/status" 2>/dev/null; done | sort -u)
+        [ -n "$vmuids" ] && ! printf '%s\n' "$vmuids" | grep -qx 0 && break
+        sleep 0.5
+    done
+    vmuid=$(printf '%s\n' "$vmuids" | head -n 1)
     # its syscall filter is on: nothing past the few it needs, no new privileges
     filt=$(sudo grep -E '^(Seccomp|NoNewPrivs|CapEff):' "/proc/$rpid/status" 2>/dev/null | tr -s '\t ' ' ' | tr '\n' ' ')
-    vid=$(sudo burner ls | awk '/ netlog /{print $1}'); [ -n "$vid" ] && sudo burner kill "$vid" >/dev/null
+    [ -n "$vid" ] && sudo burner kill "$vid" >/dev/null
     wait
     sleep 1
     [ -n "$uids" ] && [ -n "$vmuid" ] && [ -n "$base" ] && [ "$uids" = $((vmuid + 1024)) ] && [ "$gids" = "$uids" ] \
