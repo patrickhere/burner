@@ -450,9 +450,9 @@ e=$(date +%s)
   || bad "shell poweroff/reboot" "poweroff=$r1 reboot=$r2 $(tr -d '\r' < "$T/sh-d.out" | tail -n 2 | tr '\n' ' ') $(tr -d '\r' < "$T/sh-e.out" | tail -n 2 | tr '\n' ' ')"
 
 # 25b poweroff -f, halt -f and reboot -f in a run end it right away (not at the
-# ttl) with their own outcome and 125, with the output and /out up to then. a
-# mount the job made on /out still comes back, and a command's own exit 130
-# isn't taken for a poweroff
+# ttl) with their own outcome and 125, with the output and /out up to then and
+# nothing after, on 2 vcpus too. a mount the job made on /out still comes
+# back, and a command's own exit 130 isn't taken for a poweroff
 # debian-systemd's job has no pid namespace around it, so there -f is
 # reboot(2): the VM ends with no result (125), each run well before its ttl.
 # systemd.sh has the rest
@@ -476,14 +476,25 @@ else
     o3=$(sudo burner run --img "$IMG" --ttl 60s --status-fd 2 -- 'echo before; reboot -f; echo after' </dev/null 2>"$T/rb.err"); r3=$?
     o4=$(sudo burner run --img "$IMG" --ttl 60s --status-fd 2 -- 'echo own; exit 130' </dev/null 2>"$T/own.err"); r4=$?
     e=$(date +%s)
+    # on 2 vcpus the shell's next command could run on the other one before
+    # the kernel's kill got to it. 5 of each, none may print after
+    after=""
+    for i in 1 2 3 4 5; do
+        for c in reboot poweroff; do
+            o=$(sudo burner run --img "$IMG" --cpus 2 --ttl 60s --status-fd 2 -- "echo before; $c -f; echo after" </dev/null 2>"$T/smp.err"); r=$?
+            { [ "$r" = 125 ] && [ "$(st "$T/smp.err")" = "$c" ] && [ "$o" = before ]; } \
+              || after="$after $c$i=$r:$(st "$T/smp.err"):$(printf '%s' "$o" | tr '\n' '|')"
+        done
+    done
     st() { tail -n 1 "$1" | grep -o '"outcome":"[a-z_]*"' | cut -d'"' -f4; }
     [ "$r1" = 125 ] && [ "$(st "$T/off.err")" = poweroff ] && grep -q 'powered the VM off' "$T/off.err" \
       && [ "$(tar -xOf "$T/off.tar" out/f 2>/dev/null)" = kept ] && [ "$(tar -xOf "$T/off.tar" log.txt 2>/dev/null)" = before ] \
       && [ "$r2" = 125 ] && [ "$(st "$T/halt.err")" = poweroff ] \
       && [ "$r3" = 125 ] && [ "$(st "$T/rb.err")" = reboot ] && [ "$o3" = before ] \
       && [ "$r4" = 130 ] && [ "$(st "$T/own.err")" = exited ] && [ "$o4" = own ] && [ $((e - s)) -le 40 ] \
-      && ok "poweroff, halt and reboot -f end a run right away, /out comes back ($((e - s))s)" \
-      || bad "run poweroff" "off=$r1:$(st "$T/off.err") halt=$r2:$(st "$T/halt.err") reboot=$r3:$(st "$T/rb.err"):$o3 own=$r4:$(st "$T/own.err") secs=$((e - s)) $(tr '\n' ' ' < "$T/off.err" | head -c 200)"
+      && [ -z "$after" ] \
+      && ok "poweroff, halt and reboot -f end a run right away, /out comes back ($((e - s))s), nothing after them on 2 vcpus" \
+      || bad "run poweroff" "off=$r1:$(st "$T/off.err") halt=$r2:$(st "$T/halt.err") reboot=$r3:$(st "$T/rb.err"):$o3 own=$r4:$(st "$T/own.err") secs=$((e - s)) smp:${after:- ok} $(tr '\n' ' ' < "$T/off.err" | head -c 200)"
 fi
 
 # 26 ctrl-c while a shell's VM is set up or boots stops it, instead of reaching

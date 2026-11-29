@@ -8,6 +8,8 @@
 //! - `procs [--job-ns] [--mark SOCK] OUT`: the exec listener for --report
 //! - `procs-mark SOCK [DIR]`: guest init's mark that its own setup is done,
 //!   for a listener started with --mark, unmounting DIR on the way
+//! - `reboot-guard FILE -- CMD...`: CMD with reboot(2) in its pid namespace
+//!   held until that namespace is killed
 //! - `running [PID]`: what the job left running in its namespace, or one
 //!   process, as R lines for --report
 //! - `inspect ...`: the inspector VM's walk of the job's scratch disk
@@ -17,6 +19,7 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 mod frame;
+mod guard;
 mod inspect;
 mod procs;
 mod running;
@@ -28,6 +31,7 @@ fn usage() -> ExitCode {
        burner-guest frame TOKEN
        burner-guest procs [--job-ns] [--mark SOCK] OUT
        burner-guest procs-mark SOCK [DIR]
+       burner-guest reboot-guard FILE -- CMD...
        burner-guest running [PID]
        burner-guest inspect --upper U --lower L --out F [--skip PATH]... [--resolv HEX] [--ca HEX]
        burner-guest check"
@@ -45,6 +49,7 @@ fn main() -> ExitCode {
         "frame" => frame::main(&args[1..]),
         "procs" => procs::main(&args[1..]),
         "procs-mark" => procs::mark_main(&args[1..]),
+        "reboot-guard" => guard::main(&args[1..]),
         "running" => running::main(&args[1..]),
         "inspect" => inspect::main(&args[1..]),
         // image-setup's check that it runs in the image at all

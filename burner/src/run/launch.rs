@@ -977,6 +977,13 @@ fn run_vm(
             // protocol 2 keeps the control state out of the job's mount
             // namespace. an image where it couldn't says so, and the job's
             // word on how it ended counts for less there
+            // the job's reboot(2) without the guard: its processes may have
+            // run on after it on another vcpu
+            if meta.unguarded && matches!(meta.ended.as_deref(), Some("poweroff" | "reboot")) {
+                let msg = "this image's guest init couldn't hold the command at its poweroff -f or reboot -f, so on a VM with 2 or more vcpus output from after it may be in the log";
+                json::note_warning(Kind::Result, msg, false);
+                diag.put(format!("burner: {msg}\n").as_bytes(), None);
+            }
             if p.proto >= 2 && meta.ctl.as_deref() == Some("shared") {
                 let msg = "this image's guest init couldn't keep its control state out of the job's reach (no mount namespace)";
                 json::note_warning(Kind::Result, msg, false);

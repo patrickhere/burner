@@ -71,6 +71,11 @@ pub struct Meta {
     /// stderr's live view didn't get out whole (result/err_partial)
     #[serde(default)]
     pub err_partial: bool,
+    /// guest init couldn't put its reboot guard on the job's namespace
+    /// (result/reboot.off): a poweroff -f or reboot -f there may have let
+    /// the job's next command run on another vcpu
+    #[serde(default)]
+    pub unguarded: bool,
 }
 
 /// reads exactly `left` bytes or fails: a member whose body runs past the end
@@ -764,6 +769,7 @@ fn walk_guest<W: Write>(
             }
             "result/services_cut" if layout == Layout::Guest => guest.services_cut = true,
             "result/err_partial" if layout == Layout::Guest => meta.err_partial = true,
+            "result/reboot.off" if layout == Layout::Guest => meta.unguarded = true,
             "result/helper" if size <= 8 && layout == Layout::Guest => {
                 meta.helper = read_small(&mut e)?.trim() == "yes"
             }
@@ -1019,6 +1025,14 @@ mod tests {
         assert_eq!(ctl.ctl.as_deref(), Some("shared"));
         let big = walk_bytes(&tar_of(&[("result/ctl", &[b'a'; 17])])).unwrap();
         assert_eq!(big.ctl, None);
+        // a reboot(2) the guard couldn't hold
+        let ug = walk_bytes(&tar_of(&[
+            ("result/rc", b"125\n"),
+            ("result/ended", b"reboot\n"),
+            ("result/reboot.off", b"unguarded\n"),
+        ]))
+        .unwrap();
+        assert!(ug.unguarded && !ok.unguarded && !off.unguarded);
         let m = accept_meta(
             r#"{"rc":0,"problem":null,"skipped":0,"fatal":false,"ctl":"sha red\u001b"}"#,
         )
