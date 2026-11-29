@@ -234,12 +234,28 @@ pub(crate) mod tests {
     /// signal that killed it, negative. the child only installs the filter,
     /// makes raw syscalls and _exits
     pub(crate) fn attempt(prog: &dyn Fn(u32) -> Vec<libc::sock_filter>, f: &dyn Fn()) -> i32 {
-        // SAFETY: the child only installs the filter, makes raw syscalls and
-        // _exits; the parent waits for it
+        attempt_with(prog, &|| {}, f)
+    }
+
+    /// attempt, with `setup` run in the child before the filter goes on.
+    /// the child starts with nothing open past stdio, whatever this test
+    /// binary had open when it forked: a fd number a test names is the one
+    /// setup made, never another test's socket (a listener's copy here
+    /// would also keep that test's port open)
+    pub(crate) fn attempt_with(
+        prog: &dyn Fn(u32) -> Vec<libc::sock_filter>,
+        setup: &dyn Fn(),
+        f: &dyn Fn(),
+    ) -> i32 {
+        // SAFETY: the child only closes fds, runs setup's raw syscalls,
+        // installs the filter, makes raw syscalls and _exits; the parent
+        // waits for it
         unsafe {
             let pid = libc::fork();
             assert!(pid >= 0, "fork");
             if pid == 0 {
+                close_from(3);
+                setup();
                 let mut p = prog(libc::getpid() as u32);
                 if install(&mut p).is_err() {
                     libc::_exit(3);
@@ -247,13 +263,52 @@ pub(crate) mod tests {
                 f();
                 libc::_exit(0);
             }
-            let mut st = 0;
-            libc::waitpid(pid, &mut st, 0);
-            if libc::WIFSIGNALED(st) {
-                -libc::WTERMSIG(st)
-            } else {
-                libc::WEXITSTATUS(st)
+            wait_child(pid)
+        }
+    }
+
+    /// closes every fd from `first` up, in a forked child
+    pub(crate) unsafe fn close_from(first: i32) {
+        // SAFETY: closing fds this process holds, none of them in use by
+        // another thread in a forked child
+        unsafe {
+            if libc::syscall(libc::SYS_close_range, first as u32, u32::MAX, 0) != 0 {
+                for fd in first..4096 {
+                    libc::close(fd);
+                }
             }
+        }
+    }
+
+    /// how long a forked test child gets before it's killed and the test
+    /// fails, so a child stuck in a syscall can't hang the whole run
+    pub(crate) const CHILD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// the child's exit code, or the signal that killed it, negative. one
+    /// that runs past CHILD_WAIT is killed and the test fails
+    pub(crate) fn wait_child(pid: libc::pid_t) -> i32 {
+        let deadline = std::time::Instant::now() + CHILD_WAIT;
+        let mut st = 0;
+        loop {
+            // SAFETY: waiting for our own child
+            let r = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
+            if r == pid {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                // SAFETY: our own child, then reaped
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, &mut st, 0);
+                }
+                panic!("a forked test child was still running after {CHILD_WAIT:?}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if libc::WIFSIGNALED(st) {
+            -libc::WTERMSIG(st)
+        } else {
+            libc::WEXITSTATUS(st)
         }
     }
 

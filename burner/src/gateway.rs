@@ -998,6 +998,10 @@ mod tests {
             let pid = libc::fork();
             assert!(pid >= 0);
             if pid == 0 {
+                // nothing of the test binary's open past stdio, so the fds
+                // made here are the only ones and no other test's
+                // listener is kept open by this child
+                crate::seccomp::tests::close_from(3);
                 let ok = (|| -> Option<bool> {
                     let sock = |ty: i32| {
                         let fd = libc::socket(libc::AF_INET, ty | libc::SOCK_NONBLOCK, 0);
@@ -1109,11 +1113,9 @@ mod tests {
                 })();
                 libc::_exit(if ok == Some(true) { 0 } else { 5 });
             }
-            let mut st = 0;
-            libc::waitpid(pid, &mut st, 0);
-            st
+            crate::seccomp::tests::wait_child(pid)
         };
-        assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "{st}");
+        assert_eq!(st, 0);
     }
 
     #[test]
@@ -1138,9 +1140,30 @@ mod tests {
         // an upstream socket aimed somewhere else: killed
         assert_eq!(attempt(&allow_list, &to(UP0, true)), sys);
         assert_eq!(attempt(&allow_list, &to(UP0 + 1, true)), sys);
-        // accept on the dns listener only, log lines to fd 1 only
+        // accept on the dns listener only, log lines to fd 1 only. the
+        // listener is the child's own, at TCP and nonblocking, so accept
+        // comes straight back whatever else this test binary has open
+        let listener = || unsafe {
+            let t = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0);
+            let lo = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: 0,
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
+                },
+                sin_zero: [0; 8],
+            };
+            let sl = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            if t < 0
+                || libc::bind(t, (&lo as *const libc::sockaddr_in).cast(), sl) != 0
+                || libc::listen(t, 1) != 0
+                || libc::dup2(t, TCP) != TCP
+            {
+                libc::_exit(6);
+            }
+        };
         assert_eq!(
-            attempt(&allow_list, &|| unsafe {
+            crate::seccomp::tests::attempt_with(&allow_list, &listener, &|| unsafe {
                 libc::accept4(TCP, std::ptr::null_mut(), std::ptr::null_mut(), 0);
             }),
             0

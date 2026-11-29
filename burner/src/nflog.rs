@@ -566,29 +566,8 @@ mod tests {
         let path = CString::new("/etc/hostname").unwrap();
         let sh = CString::new("/bin/true").unwrap();
         // prepared before fork, so the child only makes syscalls
-        let attempt = |name: &str, f: &dyn Fn()| -> libc::c_int {
-            // SAFETY: the child only installs the filter, makes raw
-            // syscalls and _exits; the parent waits for it
-            unsafe {
-                let pid = libc::fork();
-                assert!(pid >= 0, "fork");
-                if pid == 0 {
-                    let mut prog = super::sock::allow_list(libc::getpid() as u32);
-                    if crate::seccomp::install(&mut prog).is_err() {
-                        libc::_exit(3);
-                    }
-                    f();
-                    libc::_exit(0);
-                }
-                let mut st = 0;
-                libc::waitpid(pid, &mut st, 0);
-                if libc::WIFSIGNALED(st) {
-                    -libc::WTERMSIG(st)
-                } else {
-                    let _ = name;
-                    libc::WEXITSTATUS(st)
-                }
-            }
+        let attempt = |_name: &str, f: &dyn Fn()| -> libc::c_int {
+            crate::seccomp::tests::attempt(&super::sock::allow_list, f)
         };
         let sys = libc::SIGSYS;
         // what it does: write to stdout, memory, its own exit

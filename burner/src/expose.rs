@@ -618,7 +618,15 @@ mod tests {
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut b = [0u8; 16];
         assert!(matches!(c.read(&mut b), Ok(0) | Err(_)));
-        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+        // a child another test forks or spawns at that moment holds a copy
+        // of every fd for as long as it lives, this listener too. forked
+        // test children close theirs and are gone in moments: the port
+        // is refused once they are, and a forward that stayed open never is
+        let refused = (0..100).any(|_| {
+            TcpStream::connect(("127.0.0.1", port)).is_err()
+                || (std::thread::sleep(Duration::from_millis(50)), false).1
+        });
+        assert!(refused, "the port still takes connections");
     }
 
     /// the forward's sockets carry burner's mark from the start, which is
