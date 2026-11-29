@@ -743,7 +743,8 @@ tm=$(tail -n 1 "$T/insp.err" | python3 -I -c 'import json, sys; t = json.load(sy
   || bad "the inspector's lifecycle" "seen=$seen rc=$(cat "$T/insp.rc") left=$left ls:$saw command,inspect=$tm"
 
 # 38 processes from the guest's exec listener: what ran, what was left
-# running and stopped, an argv with a newline escaped
+# running and stopped, an argv with a newline escaped. complete on a plain
+# run, with nothing of guest init's own setup or the start hook's counted
 sudo burner run --img "$IMG" --report --json-fd 2 -- 'ls -R /etc /usr > /dev/null; true; sleep 300 & printf "a\nb" | xargs -0 echo > /dev/null' \
   </dev/null > /dev/null 2> "$T/p.err"; rp=$?
 pl=$(tail -n 1 "$T/p.err" | python3 -I -c '
@@ -751,11 +752,17 @@ import json, sys
 p = json.load(sys.stdin)["result"]["processes"]
 exes = [x["exe"] for x in p["execs"]]
 args = [a for x in p["execs"] for a in x["argv"]]
+left = [l["exe"] + " " + " ".join(l["argv"]) for l in p["left_running"]]
+# guest inits own setup and the start hook come before the count starts:
+# none of their execs is a row, and what the hook left running (dockerd on
+# the docker image) is in left_running
+own = [x for x in p["execs"] if any(w in " ".join(x["argv"]) for w in ("burner-init", "/usr/lib/burner/start", "dockerd"))]
+hook = sys.argv[1] != "docker" or any("dockerd" in l for l in left)
 ok = [p["seen"], p["by"] == "guest", any(e.endswith(("/ls", "/busybox")) for e in exes),
-      any("sleep" in (l["exe"] + " ".join(l["argv"])) for l in p["left_running"]), "a\\x0ab" in args,
-      p["started"] >= 3, p["lost"] == 0]
-print(" ".join("1" if o else "0" for o in ok))' 2>/dev/null)
-[ "$rp" = 0 ] && [ "$pl" = "1 1 1 1 1 1 1" ] && grep -q '^burner:   processes, as the VM reported them: ' "$T/p.err" \
+      any("sleep" in l for l in left), "a\\x0ab" in args,
+      p["started"] >= 3, p["lost"] == 0, not own, hook]
+print(" ".join("1" if o else "0" for o in ok))' "$IMG" 2>/dev/null)
+[ "$rp" = 0 ] && [ "$pl" = "1 1 1 1 1 1 1 1 1" ] && grep -q '^burner:   processes, as the VM reported them: ' "$T/p.err" \
   && ok "--report lists processes from exec events and what was left running" \
   || bad "--report processes" "rc=$rp checks=$pl"
 

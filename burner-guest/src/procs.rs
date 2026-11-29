@@ -11,7 +11,13 @@
 //!   unread
 //!
 //! and at the end OUT.end with `END started=N listed=N not_listed=N lost=N
-//! secs=S`. names and args are hex, so no byte the job picks can break a
+//! secs=S`.
+//!
+//! with `--mark SOCK` it listens on unix socket SOCK too, and nothing before
+//! guest init's first connection there counts: `procs-mark SOCK`, which guest
+//! init runs once its own setup and the image's start hook are done and
+//! before the job's first exec, returns when the listener has fed every event
+//! queued before it. names and args are hex, so no byte the job picks can break a
 //! line. none of it is trusted on the host: a root job can exec anything
 //! with any argv, so this is only the guest's word
 
@@ -579,6 +585,8 @@ pub struct State<W: Write, P: ProcView> {
     job_ns: bool,
     job: JobNs,
     left_out: LeftOut,
+    /// --mark: None without it, else whether guest init's mark has come
+    mark: Option<bool>,
     proc: P,
 }
 
@@ -594,11 +602,33 @@ impl<W: Write, P: ProcView> State<W, P> {
             job_ns,
             job: JobNs::default(),
             left_out: LeftOut::default(),
+            mark: None,
             proc,
         }
     }
 
+    /// --mark: nothing counts until [`Self::mark`]
+    pub fn wait_for_mark(&mut self) {
+        self.mark = Some(false);
+    }
+
+    /// guest init's mark, once every event queued before it has been fed:
+    /// what came before it was init's own setup, and the job starts after
+    pub fn mark(&mut self) {
+        if self.mark.is_some() {
+            self.mark = Some(true);
+        }
+    }
+
+    fn before_mark(&self) -> bool {
+        self.mark == Some(false)
+    }
+
     pub fn event(&mut self, e: Event) {
+        if self.before_mark() {
+            self.before_job(e);
+            return;
+        }
         match e {
             Event::Exec(pid, _) | Event::Exit(pid, ..) if pid == self.me => return,
             Event::Exec(pid, ts) => self.next_exec(pid, ts),
@@ -683,6 +713,26 @@ impl<W: Write, P: ProcView> State<W, P> {
         }
     }
 
+    /// an event before guest init's mark. the job waits for the mark, so
+    /// nothing before it is the job's and nothing is counted. with --job-ns
+    /// the job's pid 1 comes before it: that's still looked for and its
+    /// threads followed, as without a mark
+    fn before_job(&mut self, e: Event) {
+        match e {
+            Event::Exec(pid, _) if pid == self.me => {}
+            Event::Exec(pid, _) if self.job_ns && !self.job.seen() => {
+                if !self.proc.in_own_ns(pid) {
+                    let nspid = self.proc.look(pid).1;
+                    self.job.exec(pid, &nspid);
+                }
+            }
+            Event::Exec(pid, _) => self.job.exec(pid, &[]),
+            Event::Exit(pid, ..) => self.job_exit(pid, pid),
+            Event::Thread(tid, tgid) => self.job.thread(tid, tgid),
+            Event::ThreadExit(tid, tgid) => self.job_exit(tid, tgid),
+        }
+    }
+
     /// the kernel said it dropped events: counted, and execs from before
     /// now can't be vouched for by /proc. by the time an exit is dropped the
     /// kernel has the error waiting, and a read gets it before any event
@@ -692,6 +742,11 @@ impl<W: Write, P: ProcView> State<W, P> {
     /// which can't be told, so every line whose pid has no exit yet is
     /// unread
     pub fn overflow(&mut self) {
+        // what was dropped was queued before this read, and so before the
+        // job had started
+        if self.before_mark() {
+            return;
+        }
         self.counts.lost += 1;
         self.overflow_ns = Some(self.proc.now_ns());
         let mut open: Vec<(i32, usize)> = self.listed.iter().map(|(&p, r)| (p, r.len())).collect();
@@ -778,14 +833,33 @@ impl<W: Write, P: ProcView> State<W, P> {
         if self.job_ns && !self.job.over() {
             self.counts.lost += 1;
         }
+        // the mark never came: the job may have started without it
+        if self.before_mark() {
+            self.counts.lost += 1;
+        }
         self.out.flush();
         &self.counts
     }
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: burner-guest procs [--job-ns] OUT");
+    eprintln!(
+        "usage: burner-guest procs [--job-ns] [--mark SOCK] OUT\n       burner-guest procs-mark SOCK [DIR]"
+    );
     ExitCode::from(2)
+}
+
+/// procs' arguments: --job-ns, the --mark socket, OUT
+pub fn args(args: &[OsString]) -> Option<(bool, Option<&OsString>, &OsString)> {
+    match args {
+        // --job-ns: the job has a pid namespace of its own, and execs in
+        // this one (guest init's own tools) aren't the job's
+        [f, out] if f == "--job-ns" => Some((true, None, out)),
+        [f, sock, out] if f == "--mark" => Some((false, Some(sock), out)),
+        [f, m, sock, out] if f == "--job-ns" && m == "--mark" => Some((true, Some(sock), out)),
+        [out] if !out.to_string_lossy().starts_with("--") => Some((false, None, out)),
+        _ => None,
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -794,18 +868,47 @@ pub fn main(_args: &[OsString]) -> ExitCode {
     ExitCode::from(2)
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn mark_main(_args: &[OsString]) -> ExitCode {
+    eprintln!("burner-guest: linux only");
+    ExitCode::from(2)
+}
+
 #[cfg(target_os = "linux")]
 pub fn main(args: &[OsString]) -> ExitCode {
-    // --job-ns: the job has a pid namespace of its own, and execs in this
-    // one (guest init's own tools) aren't the job's
-    let (job_ns, args) = match args {
-        [f, rest @ ..] if f == "--job-ns" => (true, rest),
-        a => (false, a),
-    };
-    let [out] = args else {
+    let Some((job_ns, mark, out)) = self::args(args) else {
         return usage();
     };
-    linux::run(out, job_ns)
+    linux::run(out, job_ns, mark)
+}
+
+/// `procs-mark SOCK [DIR]`: guest init's mark for a listener started with
+/// --mark. it returns once the listener has had every event from before
+/// it: 0 then, 1 when the listener isn't there or went. with DIR it also
+/// unmounts DIR (lazily, in its mount namespace) once connected, so the
+/// last of guest init's setup before the job isn't an exec of its own
+#[cfg(target_os = "linux")]
+pub fn mark_main(args: &[OsString]) -> ExitCode {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    let (sock, dir) = match args {
+        [sock] => (sock, None),
+        [sock, dir] => (sock, Some(dir)),
+        _ => return usage(),
+    };
+    let Ok(mut s) = std::os::unix::net::UnixStream::connect(sock) else {
+        return ExitCode::from(1);
+    };
+    if let Some(d) = dir.and_then(|d| std::ffi::CString::new(d.as_bytes()).ok()) {
+        // SAFETY: a path we own, as a C string. a failure leaves DIR
+        // mounted, which guest init sees and deals with
+        unsafe { libc::umount2(d.as_ptr(), libc::MNT_DETACH) };
+    }
+    let mut b = [0u8; 1];
+    match s.read(&mut b) {
+        Ok(1) => ExitCode::SUCCESS,
+        _ => ExitCode::from(1),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1002,16 +1105,17 @@ pub(crate) mod linux {
 
     type St = State<File, Proc>;
 
-    /// reads until the socket is empty. `last`: the final pass after
-    /// SIGTERM, which reads on until its deadline, then counts a loss: a
-    /// process still making events can't hold the end up
-    fn drain(fd: &OwnedFd, st: &mut St, buf: &mut [u8], last: Option<Instant>) {
+    /// reads until the socket is empty, and says whether it got there.
+    /// `last`: the final pass after SIGTERM, which reads on until its
+    /// deadline, then counts a loss: a process still making events can't
+    /// hold the end up
+    fn drain(fd: &OwnedFd, st: &mut St, buf: &mut [u8], last: Option<Instant>) -> bool {
         loop {
             match last {
-                None if STOP.load(Ordering::Relaxed) => return,
+                None if STOP.load(Ordering::Relaxed) => return false,
                 Some(until) if Instant::now() >= until => {
                     st.counts.lost += 1;
-                    return;
+                    return false;
                 }
                 _ => {}
             }
@@ -1031,13 +1135,13 @@ pub(crate) mod linux {
             if n < 0 {
                 let e = std::io::Error::last_os_error().raw_os_error();
                 if e == Some(libc::EAGAIN) || e == Some(libc::EWOULDBLOCK) {
-                    return;
+                    return true;
                 }
                 if e != Some(libc::EINTR) {
                     // ENOBUFS: the kernel dropped events. counted, so a
                     // flood shows as lost and never as a clean list
                     st.overflow();
-                    return;
+                    return false;
                 }
                 continue;
             }
@@ -1051,7 +1155,31 @@ pub(crate) mod linux {
         }
     }
 
-    pub fn run(out: &OsString, job_ns: bool) -> ExitCode {
+    /// guest init's mark came: every event queued before it is fed first,
+    /// then the count starts, then init hears back and starts the job. the
+    /// socket goes, so only that first connection is ever the mark
+    fn take_mark(
+        sock: &std::os::unix::net::UnixListener,
+        path: &OsStr,
+        fd: &OwnedFd,
+        st: &mut St,
+        buf: &mut [u8],
+    ) -> bool {
+        let Ok((mut conn, _)) = sock.accept() else {
+            return false;
+        };
+        while !drain(fd, st, buf, None) {
+            if STOP.load(Ordering::Relaxed) {
+                return true;
+            }
+        }
+        st.mark();
+        let _ = conn.write_all(b"1");
+        let _ = std::fs::remove_file(path);
+        true
+    }
+
+    pub fn run(out: &OsString, job_ns: bool, mark: Option<&OsString>) -> ExitCode {
         let started = Instant::now();
         let start_ns = mono_ns();
         catch_signals();
@@ -1081,6 +1209,19 @@ pub(crate) mod linux {
         let job_ns = job_ns && proc.own_ns.is_some();
         let mut st = State::new(Out::new(file), proc, me, start_ns, job_ns);
         let mut buf = vec![0u8; 16 << 10];
+        // the mark's socket, before ready, so it's there before the job
+        let mut sock = None;
+        if let Some(path) = mark {
+            let _ = std::fs::remove_file(path);
+            match std::os::unix::net::UnixListener::bind(path) {
+                Ok(l) if l.set_nonblocking(true).is_ok() => sock = Some(l),
+                _ => {
+                    write_end(out, "END error=mark\n");
+                    return ExitCode::from(1);
+                }
+            }
+            st.wait_for_mark();
+        }
         // subscribed: guest init waits for this before it starts the job,
         // so no exec of the job's comes before the listener is there
         let ready = {
@@ -1093,16 +1234,30 @@ pub(crate) mod linux {
             return ExitCode::from(1);
         }
         while !STOP.load(Ordering::Relaxed) {
-            let mut p = libc::pollfd {
-                fd: fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one pollfd we own. 100ms keeps SIGTERM and the
-            // once a second flush prompt
-            let r = unsafe { libc::poll(&mut p, 1, 100) };
-            if r > 0 {
+            let mut p = [
+                libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: sock.as_ref().map_or(-1, |s| s.as_raw_fd()),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: two pollfds we own, one -1 (skipped) without a mark
+            // socket. 100ms keeps SIGTERM and the once a second flush prompt
+            let r = unsafe { libc::poll(p.as_mut_ptr(), 2, 100) };
+            if r > 0 && p[0].revents != 0 {
                 drain(&fd, &mut st, &mut buf, None);
+            }
+            if r > 0
+                && p[1].revents != 0
+                && let (Some(s), Some(path)) = (&sock, mark)
+                && take_mark(s, path, &fd, &mut st, &mut buf)
+            {
+                sock = None;
             }
             st.out.tick();
         }
@@ -1864,5 +2019,128 @@ mod tests {
         st.overflow();
         assert_eq!(out(&mut st).matches("U ").count(), 3);
         assert_eq!(st.counts.lost, 2);
+    }
+
+    /// guest init's setup exec chain on one pid, as debian-systemd's unit
+    /// mode runs it: setsid, sh -c, exec unshare, exec sh burner-init
+    /// jobns, each stamped before the read of the one before it, and the
+    /// last read at 100 showing that sh
+    fn init_chain(st: &mut Fed) {
+        st.proc.exes.insert(420, b"/usr/bin/dash".to_vec());
+        st.proc.now = 100;
+        for ts in [62, 64, 66, 70] {
+            st.event(Event::Exec(420, ts));
+        }
+        // and one of init's own gone before its read
+        st.event(Event::Exec(413, 60));
+    }
+
+    #[test]
+    fn nothing_before_guest_inits_mark_counts() {
+        // unit mode (no --job-ns): init's chain before the mark is left
+        // out whole, then the job's execs count as ever
+        let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, false);
+        st.wait_for_mark();
+        init_chain(&mut st);
+        st.event(Event::Exit(413, 0, 101));
+        st.overflow();
+        st.mark();
+        st.proc.exes.insert(500, b"/usr/bin/ls".to_vec());
+        st.proc.now = 200;
+        st.event(Event::Exec(500, 150));
+        st.event(Event::Exit(500, 0, 300));
+        let o = out(&mut st);
+        assert_eq!(
+            o,
+            format!("X 0.000 500 - - {}\nQ 500 0\n", hex(b"/usr/bin/ls"))
+        );
+        let c = st.finish();
+        assert_eq!((c.started, c.lost, c.listed), (1, 0, 1));
+
+        // after the mark round 9's rule still holds for the job's own:
+        // a then b before a's read, so a's line is unread
+        let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, false);
+        st.wait_for_mark();
+        init_chain(&mut st);
+        st.mark();
+        st.proc.now = 400;
+        st.event(Event::Exec(500, 300));
+        st.event(Event::Exec(500, 350));
+        let o = out(&mut st);
+        assert!(o.contains("U 500 1\n"), "{o}");
+        st.event(Event::Exit(500, 0, 500));
+        assert_eq!(st.finish().started, 2);
+
+        // the mark never came: the job may have run without it
+        let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, false);
+        st.wait_for_mark();
+        init_chain(&mut st);
+        assert_eq!(st.finish().lost, 1);
+        assert_eq!(x_lines(&mut st), 0);
+
+        // a mark without --mark does nothing
+        let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, false);
+        st.mark();
+        st.event(Event::Exec(500, 10));
+        assert_eq!(st.counts.started, 1);
+    }
+
+    #[test]
+    fn with_a_job_namespace_the_mark_comes_after_its_pid_1_and_the_start_hook() {
+        // the job's pid 1, then the start hook's dockerd running a version
+        // probe that exits before the listener reads it, then the mark
+        let mut st = State::new(Out::new(Vec::new()), FakeProc::default(), 99, 0, true);
+        st.wait_for_mark();
+        st.proc.procs.insert(373, (false, vec![373, 1]));
+        st.event(Event::Exec(373, 10));
+        assert!(st.job.seen(), "pid 1 is still looked for before the mark");
+        // guest init's own, and pid 1 making a thread
+        st.proc.procs.insert(371, (true, vec![371]));
+        st.event(Event::Exec(371, 11));
+        st.event(Event::Thread(374, 373));
+        st.event(Event::Exec(380, 20));
+        st.event(Event::Exit(380, 0, 21));
+        st.mark();
+        st.proc.procs.insert(390, (false, vec![390, 9]));
+        st.proc.exes.insert(390, b"/bin/sh".to_vec());
+        st.proc.now = 60;
+        st.event(Event::Exec(390, 50));
+        st.event(Event::Exit(390, 0, 70));
+        st.event(Event::ThreadExit(374, 373));
+        job_ends(&mut st, 80);
+        let c = st.finish();
+        assert_eq!((c.started, c.lost), (1, 0));
+        assert_eq!(
+            out(&mut st),
+            format!("X 0.000 390 - - {}\nQ 390 0\n", hex(b"/bin/sh"))
+        );
+    }
+
+    #[test]
+    fn procs_arguments() {
+        let a = |v: &[&str]| {
+            let v: Vec<OsString> = v.iter().map(OsString::from).collect();
+            args(&v).map(|(j, m, o)| {
+                (
+                    j,
+                    m.map(|m| m.to_string_lossy().into_owned()),
+                    o.to_string_lossy().into_owned(),
+                )
+            })
+        };
+        assert_eq!(a(&["/r/p"]), Some((false, None, "/r/p".into())));
+        assert_eq!(a(&["--job-ns", "/r/p"]), Some((true, None, "/r/p".into())));
+        assert_eq!(
+            a(&["--mark", "/r/s", "/r/p"]),
+            Some((false, Some("/r/s".into()), "/r/p".into()))
+        );
+        assert_eq!(
+            a(&["--job-ns", "--mark", "/r/s", "/r/p"]),
+            Some((true, Some("/r/s".into()), "/r/p".into()))
+        );
+        assert_eq!(a(&["--mark", "/r/p"]), None);
+        assert_eq!(a(&["--job-ns"]), None);
+        assert_eq!(a(&[]), None);
+        assert_eq!(a(&["--mark", "/r/s", "--job-ns", "/r/p"]), None);
     }
 }

@@ -283,12 +283,20 @@ fi
 if [ "${1:-}" = jobns ]; then
     exec 2>&3 3>&-
     if [ "${2:-}" = 2 ]; then
-        # protocol 2: the control state is init's alone. this namespace's
-        # copy of /result goes (nothing above it is shared with init's, so
-        # init's stays), and the exit code goes out on the fd init opened
-        # for it. the job doesn't get that fd
-        umount -l /result 2>/dev/null || echo shared > /result/ctl
         image_start
+        # protocol 2: the control state is init's alone. this namespace's
+        # copy of /result goes before the job (nothing above it is shared
+        # with init's, so init's stays), and the exit code goes out on the
+        # fd init opened for it. the job doesn't get that fd
+        # --report: the listener counts from here, once guest init's own
+        # setup and the start hook are done. the job waits until it has
+        # read every event from before. the mark unmounts /result itself,
+        # so no exec of init's comes after it
+        [ -n "${4:-}" ] && [ -S /result/procs.sock ] && "$GUEST" procs-mark /result/procs.sock /result
+        # still there: no mark, or its unmount failed
+        if [ -e /result/proto ]; then
+            umount -l /result 2>/dev/null || echo shared > /result/ctl
+        fi
         if [ "${3:-}" = burner ]; then
             run_as burner job 4>&- 5>&-
         else
@@ -793,7 +801,9 @@ run_job() {
             # or a service's
             jobpidns=""
             [ -n "$jobns" ] && [ -n "$pidns" ] && jobpidns=1
-            "$GUEST" procs ${jobpidns:+--job-ns} /result/procs 2>/dev/null &
+            # --mark: the count starts when the job's namespace says so,
+            # after guest init's own execs and the start hook's
+            "$GUEST" procs ${jobpidns:+--job-ns} ${jobns:+--mark /result/procs.sock} /result/procs 2>/dev/null &
             procs_pid=$!
             n=0
             while [ ! -e /result/procs.ready ] && [ "$n" -lt 40 ]; do sleep 0.05; n=$((n + 1)); done
@@ -801,7 +811,7 @@ run_job() {
                 kill -KILL "$procs_pid" 2>/dev/null
                 wait "$procs_pid" 2>/dev/null
                 procs_pid=""
-                rm -f /result/procs /result/procs.end
+                rm -f /result/procs /result/procs.end /result/procs.sock
             fi
             rm -f /result/procs.ready
         fi
@@ -868,6 +878,7 @@ end_job() {
     if [ -n "${procs_pid:-}" ]; then
         kill -TERM "$procs_pid" 2>/dev/null
         wait "$procs_pid" 2>/dev/null
+        rm -f /result/procs.sock
     fi
     # what the job asked the stand-in for, the first 256K of it. the job
     # can write that file too, so a line in it that claims systemd's word
