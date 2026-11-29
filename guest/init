@@ -913,6 +913,15 @@ run_job() {
             ) &
             watchdog=$!
         fi
+        # the job starts with every signal at its default, as a process's
+        # first exec would. in unit mode this init's shell has SIGPIPE
+        # ignored by systemd (IgnoreSIGPIPE) and runs the job from a
+        # background subshell, which dash starts with SIGINT and SIGQUIT
+        # ignored, and no shell can set those back: a job's yes | head said
+        # Broken pipe there. what stops and kills the job is TERM and KILL,
+        # which nothing here ignored
+        dfl=""
+        [ -x "$GUEST" ] && dfl="$GUEST default-signals --"
         if [ -n "$jobns" ]; then
             # reboot(2) in the job's pid namespace ends it, and on a VM with
             # 2 vcpus the job's next command could run before the kernel's
@@ -936,23 +945,23 @@ run_job() {
                 err_pid=$!
                 # fd 4 is init's jobrc, the one way the exit code gets out
                 # shellcheck disable=SC2016,SC2086
-                { end_ready; $guard setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns 2 "$1" "$2"' sh "$user" "$report" < "$stdin" 3>/result/err.fifo 4>/result/jobrc 5>>/result/strays 2>/dev/null; jrc=$?; end_mark; jobend $jrc; strays; } 2>&1 | capture
+                { end_ready; $guard setsid $dfl /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns 2 "$1" "$2"' sh "$user" "$report" < "$stdin" 3>/result/err.fifo 4>/result/jobrc 5>>/result/strays 2>/dev/null; jrc=$?; end_mark; jobend $jrc; strays; } 2>&1 | capture
             elif [ "$proto" = 2 ]; then
                 # shellcheck disable=SC2016,SC2086
-                { end_ready; $guard setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns 2 "$1" "$2"' sh "$user" "$report" < "$stdin" 3>&2 4>/result/jobrc 5>>/result/strays 2>/dev/null; jrc=$?; end_mark; jobend $jrc; strays; } 2>&1 | capture
+                { end_ready; $guard setsid $dfl /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns 2 "$1" "$2"' sh "$user" "$report" < "$stdin" 3>&2 4>/result/jobrc 5>>/result/strays 2>/dev/null; jrc=$?; end_mark; jobend $jrc; strays; } 2>&1 | capture
             else
                 # shellcheck disable=SC2016,SC2086
-                { $guard setsid /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns' < "$stdin" 3>&2 2>/dev/null; jobend $?; strays; } 2>&1 | capture
+                { $guard setsid $dfl /bin/sh -c 'echo $$ > /result/jobpid; exec unshare -m '"$pidns"' --propagation shared /bin/sh /sbin/burner-init jobns' < "$stdin" 3>&2 2>/dev/null; jobend $?; strays; } 2>&1 | capture
             fi
         elif [ -n "$split" ]; then
             mkfifo /result/err.fifo
             capture_err < /result/err.fifo &
             err_pid=$!
-            # shellcheck disable=SC2016
-            { setsid /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; [ ! -x /usr/lib/burner/start ] || /usr/lib/burner/start < /dev/null > /dev/null; exec /bin/sh /job/run.sh' sh "$user" < "$stdin" 2>/result/err.fifo; echo $? > /result/rc; strays; } 2>&1 | capture
+            # shellcheck disable=SC2016,SC2086
+            { setsid $dfl /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; [ ! -x /usr/lib/burner/start ] || /usr/lib/burner/start < /dev/null > /dev/null; exec /bin/sh /job/run.sh' sh "$user" < "$stdin" 2>/result/err.fifo; echo $? > /result/rc; strays; } 2>&1 | capture
         else
-            # shellcheck disable=SC2016
-            { setsid /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; [ ! -x /usr/lib/burner/start ] || /usr/lib/burner/start < /dev/null > /dev/null; exec /bin/sh /job/run.sh' sh "$user" < "$stdin"; echo $? > /result/rc; strays; } 2>&1 | capture
+            # shellcheck disable=SC2016,SC2086
+            { setsid $dfl /bin/sh -c 'echo $$ > /result/jobpid; [ -n "$1" ] && exec /bin/sh /sbin/burner-init runas; [ ! -x /usr/lib/burner/start ] || /usr/lib/burner/start < /dev/null > /dev/null; exec /bin/sh /job/run.sh' sh "$user" < "$stdin"; echo $? > /result/rc; strays; } 2>&1 | capture
         fi
         [ -n "${watchdog:-}" ] && kill "$watchdog" 2>/dev/null
         end_job
