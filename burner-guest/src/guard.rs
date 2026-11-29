@@ -29,7 +29,10 @@
 //! for TERM
 //!
 //! a call that wouldn't end the namespace (a container's own pid namespace,
-//! no CAP_SYS_BOOT or CAP_KILL, bad arguments) goes on to the kernel as it was. when the
+//! no CAP_SYS_BOOT, a signal the kernel wouldn't let through, bad
+//! arguments) goes on to the kernel as it was, which refuses it or acts on
+//! it there. the signal goes by the kernel's rule: a uid that matches pid
+//! 1's or CAP_KILL, so root without CAP_KILL gets it through too. when the
 //! filter can't be set up, CMD runs without it and FILE.off says so. on a
 //! kernel before 5.19, which has no WAIT_KILLABLE_RECV, the filter goes on
 //! without it and FILE.off says that too
@@ -264,7 +267,8 @@ pub fn ending(cmd: u32) -> &'static str {
 
 /// what a call the filter handed on asks for: reboot(2)'s first argument
 /// is MAGIC1, kill(2)'s is pid 1. a kill's ending is busybox init's for its
-/// signal, and a kill needs CAP_KILL where a reboot needs CAP_SYS_BOOT
+/// signal. the number is the capability: CAP_SYS_BOOT for a reboot, and
+/// CAP_KILL for a kill, which a matching uid stands in for (may_signal)
 pub fn asked(args: [u64; 6]) -> (&'static str, u32) {
     if args[0] as u32 == MAGIC1 {
         (ending(args[2] as u32), 22)
@@ -283,6 +287,33 @@ pub fn has_cap(status: &[u8], bit: u32) -> bool {
         .and_then(|v| std::str::from_utf8(v).ok())
         .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
         .is_some_and(|caps| caps & (1 << bit) != 0)
+}
+
+/// a Uid line of /proc/PID/status: real, effective, saved and fs uid, as
+/// the reader's user namespace (the first one, for the guard) sees them
+pub fn uids(status: &[u8]) -> Option<[u32; 4]> {
+    let line = status
+        .split(|c| *c == b'\n')
+        .find_map(|l| l.strip_prefix(b"Uid:"))?;
+    let v: Vec<u32> = std::str::from_utf8(line)
+        .ok()?
+        .split_whitespace()
+        .map(|n| n.parse().ok())
+        .collect::<Option<_>>()?;
+    v.try_into().ok()
+}
+
+/// whether the kernel lets `caller` signal `target` (their status files):
+/// kill_ok_by_cred, the caller's real or effective uid against the
+/// target's real or saved one, or CAP_KILL in the target's user namespace,
+/// which a caller only has from that same namespace (`same_userns`, the
+/// first one here). no CAP_KILL is needed by a caller of the target's uid,
+/// root's own included
+pub fn may_signal(caller: &[u8], target: &[u8], same_userns: bool) -> bool {
+    let (Some(c), Some(t)) = (uids(caller), uids(target)) else {
+        return false;
+    };
+    [c[0], c[1]].iter().any(|u| *u == t[0] || *u == t[2]) || (same_userns && has_cap(caller, 5))
 }
 
 fn usage() -> ExitCode {
@@ -453,16 +484,23 @@ mod linux {
     }
 
     /// whether a call by PID ends the job's namespace: it's in that
-    /// namespace (not one the job made, where pid 1 is someone else's), in
-    /// the first user namespace, and has capability `cap`, which is what
-    /// the kernel checks: CAP_SYS_BOOT for a reboot(2), CAP_KILL for a
-    /// signal to the job's pid 1, which is root's
+    /// namespace (not one the job made, where pid 1 is someone else's) and
+    /// the kernel would let it through. a reboot(2) needs CAP_SYS_BOOT in
+    /// the namespace's user namespace, the first one. a signal to the job's
+    /// pid 1 goes by the kernel's own rule (may_signal): a root caller
+    /// without CAP_KILL still gets it there, and pid 1 would drop it
     fn ends_the_namespace(pid: i32, init: i32, cap: u32) -> bool {
         let own = link(&format!("/proc/{pid}/ns/pid"));
-        own.is_some()
-            && own == link(&format!("/proc/{init}/ns/pid"))
-            && link(&format!("/proc/{pid}/ns/user")) == link("/proc/self/ns/user")
-            && has_cap(&read(&format!("/proc/{pid}/status")), cap)
+        if own.is_none() || own != link(&format!("/proc/{init}/ns/pid")) {
+            return false;
+        }
+        let same_userns = link(&format!("/proc/{pid}/ns/user")) == link("/proc/self/ns/user");
+        let status = read(&format!("/proc/{pid}/status"));
+        if cap == 5 {
+            may_signal(&status, &read(&format!("/proc/{init}/status")), same_userns)
+        } else {
+            same_userns && has_cap(&status, cap)
+        }
     }
 
     fn watch(notif: i32, cmd: i32, file: &OsString) {
@@ -526,15 +564,14 @@ mod linux {
                 continue;
             }
             let _ = std::fs::write(file, format!("{word}\n").as_bytes());
-            let init = init.unwrap_or(0);
             // SAFETY: a signal to the job's pid 1, which this one's
-            // namespace can see
-            if init > 0 && unsafe { libc::kill(init, libc::SIGKILL) } == 0 {
-                acted = true;
-            } else {
-                let _ = std::fs::remove_file(file);
-                go_on(notif, req.id);
+            // namespace can see. one that fails found it gone already,
+            // which ends the namespace all the same: the call stays held
+            // and the file says what was asked, never a plain exit
+            if let Some(i) = init.filter(|i| *i > 1) {
+                let _ = unsafe { libc::kill(i, libc::SIGKILL) };
             }
+            acted = true;
         }
     }
 
@@ -798,6 +835,56 @@ mod tests {
             ('v', 'o'),
             "the call left the kernel while the watcher had it"
         );
+    }
+
+    #[test]
+    fn a_signal_goes_by_the_kernel_s_rule() {
+        let st = |uid: &str, caps: u64| format!("Name:\tx\nUid:\t{uid}\nCapEff:\t{caps:016x}\n");
+        let root = st("0\t0\t0\t0", 0x1ff_ffff_ffff);
+        let all_but_kill = 0x1ff_ffff_ffff & !(1 << 5);
+        let cases = [
+            // root, all caps or none: the uid matches pid 1's
+            (st("0\t0\t0\t0", all_but_kill), true, true),
+            (st("0\t0\t0\t0", 0), true, true),
+            // the burner user, no caps: refused
+            (st("1000\t1000\t1000\t1000", 0), true, false),
+            // with CAP_KILL in the first user namespace
+            (st("1000\t1000\t1000\t1000", 1 << 5), true, true),
+            // CAP_KILL from a user namespace of its own counts for nothing
+            (st("1000\t1000\t1000\t1000", 1 << 5), false, false),
+            // a setuid root program run by the user: euid 0
+            (st("1000\t0\t0\t0", 0), true, true),
+            // root that set only its effective uid aside: the real one is 0
+            (st("0\t1000\t0\t1000", 0), true, true),
+            // the saved uid of the caller doesn't count
+            (st("1000\t1000\t0\t1000", 0), true, false),
+            // root of a user namespace mapped onto uid 0 out here
+            (st("0\t0\t0\t0", 0), false, true),
+            // nothing readable
+            ("CapEff:\t000001ffffffffff\n".to_string(), true, false),
+        ];
+        for (caller, same, want) in cases {
+            assert_eq!(
+                may_signal(caller.as_bytes(), root.as_bytes(), same),
+                want,
+                "{caller:?} {same}"
+            );
+        }
+        // the target's saved uid counts, its effective one doesn't
+        let t = st("1000\t1000\t0\t1000", 0);
+        assert!(may_signal(
+            st("0\t0\t0\t0", 0).as_bytes(),
+            t.as_bytes(),
+            true
+        ));
+        let t = st("1000\t0\t1000\t0", 0);
+        assert!(!may_signal(
+            st("0\t0\t0\t0", 0).as_bytes(),
+            t.as_bytes(),
+            false
+        ));
+        assert_eq!(uids(b"Uid:\t1\t2\t3\t4\n"), Some([1, 2, 3, 4]));
+        assert_eq!(uids(b"Uid:\t1\t2\t3\n"), None);
     }
 
     #[test]

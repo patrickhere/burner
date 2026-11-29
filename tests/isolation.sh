@@ -517,6 +517,29 @@ if [ "$IMG" != debian-systemd ]; then
       || bad "run poweroff without -f" "$wrong"
 fi
 
+# 25e the same without CAP_KILL: root's uid matches the job's pid 1, so the
+# kernel lets its signal through all the same and it must end the run. a
+# --user job's is refused by the kernel and the job goes on. without a
+# setpriv that drops from the bounding set (busybox's can't) the first half
+# is skipped
+if [ "$IMG" != debian-systemd ]; then
+    wrong="" skip=""
+    if sudo burner run --img "$IMG" -- 'setpriv --bounding-set -kill true' </dev/null >/dev/null 2>&1; then
+        for c in poweroff reboot; do
+            o=$(sudo burner run --img "$IMG" --cpus 2 --ttl 60s --status-fd 2 -- "echo before; setpriv --bounding-set -kill -- sh -c 'grep CapEff /proc/self/status >&2; $c'; echo after" </dev/null 2>"$T/nk.err"); r=$?
+            { [ "$r" = 125 ] && [ "$(st "$T/nk.err")" = "$c" ] && [ "$o" = before ]; } \
+              || wrong="$wrong [$c]=$r:$(st "$T/nk.err"):$(printf '%s' "$o" | tr '\n' '|')"
+        done
+    else
+        skip=" (no setpriv --bounding-set here, root half skipped)"
+    fi
+    o=$(sudo burner run --img "$IMG" --user --cpus 2 --ttl 60s --status-fd 2 -- 'echo before; poweroff; echo after' </dev/null 2>"$T/nk.err"); r=$?
+    { [ "$(st "$T/nk.err")" = exited ] && [ "$o" = "$(printf 'before\nafter')" ]; } \
+      || wrong="$wrong [user]=$r:$(st "$T/nk.err"):$(printf '%s' "$o" | tr '\n' '|')"
+    [ -z "$wrong" ] && ok "poweroff and reboot from root without CAP_KILL end the run, a --user one is refused$skip" \
+      || bad "poweroff without CAP_KILL" "$wrong"
+fi
+
 # 25c a signal can't make a held poweroff(2) return: the caller has a handler
 # without SA_RESTART, and a child signals it nonstop from 0 to 200us after the
 # call is in the kernel. a call that comes back (the signal came before guest
