@@ -365,20 +365,33 @@ s=$(date +%s); out=$(sudo burner run --img "$IMG" --ttl 40s -- "$crafted" </dev/
   || bad "crafted stray" "rc=$rc out=$(echo "$out" | tr '\n' ' ') secs=$((e - s))"
 
 # 21 a stopped wrapper (ctrl-z) doesn't hold its slot: a minute past the
-# deadline the reaper kills it, and the pass after that frees the VM
-( sudo burner run --ttl 15s --tag stopme --img "$IMG" -- 'sleep 300' </dev/null >/dev/null 2>&1 & )
-vid=""
-for _ in $(seq 30); do vid=$(sudo burner ls | awk '/ stopme /{print $1}'); [ -n "$vid" ] && break; sleep 1; done
-sudo pkill -STOP -f '^burner run --ttl 15s --tag stopme'
+# deadline the reaper kills it, and the pass after that frees the VM. it's
+# stopped once the VM runs, so the deadline is the ttl's (while it prepares,
+# it would be the 180s setup limit's). the wait is that worst case: the
+# ttl, the reaper's minute, and two passes each up to the timer's interval
+# and its accuracy late, with a minute on top for slow passes
+ttl=15
+reap_timer=$(systemctl cat burner-reap.timer 2>/dev/null || cat "$SRC/dist/burner-reap.timer")
+tick=$(echo "$reap_timer" | sed -n 's/^OnUnitActiveSec=\([0-9]*\)s$/\1/p' | tail -n 1)
+acc=$(echo "$reap_timer" | sed -n 's/^AccuracySec=\([0-9]*\)s$/\1/p' | tail -n 1)
+limit=$((ttl + 60 + 2 * (${tick:-30} + ${acc:-5}) + 60))
+( sudo burner run --ttl "${ttl}s" --tag stopme --img "$IMG" -- 'sleep 300' </dev/null >/dev/null 2>&1 & )
+vid="" st=""
+for _ in $(seq 60); do
+    read -r vid st <<< "$(sudo burner ls | awk '$2 == "stopme" { print $1, $8 }')"
+    [ "$st" = running ] && break
+    sleep 0.5
+done
+sudo pkill -STOP -f "^burner run --ttl ${ttl}s --tag stopme"
 s=$(date +%s)
-for _ in $(seq 60); do sudo burner ls | grep -q ' stopme ' || break; sleep 5; done
+while sudo burner ls | grep -q ' stopme ' && [ $(($(date +%s) - s)) -le "$limit" ]; do sleep 2; done
 e=$(date +%s)
 # sudo stops itself along with its stopped child, wake it so it can exit
-sudo pkill -CONT -f '^sudo burner run --ttl 15s --tag stopme'
-[ -n "$vid" ] && ! sudo burner ls | grep -q ' stopme ' && ! sudo test -d "/sys/fs/cgroup/burner/$vid" \
+sudo pkill -CONT -f "^sudo burner run --ttl ${ttl}s --tag stopme"
+[ -n "$vid" ] && [ "$st" = running ] && ! sudo burner ls | grep -q ' stopme ' && ! sudo test -d "/sys/fs/cgroup/burner/$vid" \
   && ! sudo test -e "/var/lib/burner/jail/firecracker/$vid" \
-  && ok "stopped wrapper: slot freed $((e - s))s after it stopped" \
-  || bad "stopped wrapper" "vid=$vid still=$(sudo burner ls | grep -c ' stopme ')"
+  && ok "stopped wrapper: slot freed $((e - s))s after it stopped (${limit}s at most)" \
+  || bad "stopped wrapper" "vid=$vid status=$st still=$(sudo burner ls | grep -c ' stopme ') after $((e - s))s of ${limit}s"
 
 # 22 other users on the host can't read a run's input or config
 printf 'secret-input\n' > "$T/in.txt"
