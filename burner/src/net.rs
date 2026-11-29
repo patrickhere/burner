@@ -681,6 +681,36 @@ fn run(prog: &str, args: &[&str]) -> Result<()> {
 /// LAN, docker) land in the main table and never apply to a VM
 const RT_TABLE: &str = "29217";
 const RULE_PRIO: &str = "29217";
+/// the host's own packets to a VM, ahead of RULE_PRIO: a local socket that
+/// dials a VM address gets the gateway as its source, and the rule by
+/// source would send it out the uplink, masqueraded, toward the LAN. iif lo
+/// is only what this host sends, so the VMs' own packets still take 29217
+const HOST_RULE_PRIO: &str = "29216";
+
+/// burner's ip rules, each with its priority, as `ip rule add` takes them
+/// after the priority and as `ip rule show` prints them back
+fn rules(subnet: &str) -> [(&'static str, Vec<String>, String); 2] {
+    let w = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    [
+        (
+            HOST_RULE_PRIO,
+            w(&["to", subnet, "iif", "lo", "lookup", "main"]),
+            format!("from all to {subnet} iif lo lookup main"),
+        ),
+        (
+            RULE_PRIO,
+            w(&["from", subnet, "lookup", RT_TABLE]),
+            format!("from {subnet} lookup {RT_TABLE}"),
+        ),
+    ]
+}
+
+/// `ip -4 rule show` has each of burner's rules at its priority, alone there
+fn rules_listed(show: &str, subnet: &str) -> bool {
+    rules(subnet)
+        .iter()
+        .all(|(prio, _, want)| rules_listed_at(show, prio, want))
+}
 
 fn egress_route(uplink: &str) -> Result<Vec<String>> {
     let out = helper(
@@ -780,39 +810,42 @@ fn routing_up(cfg: &Config) -> Result<()> {
     args.extend(route.iter().map(String::as_str));
     args.extend(["table", RT_TABLE]);
     run("ip", &args)?;
-    let want = format!("from {} lookup {RT_TABLE}", cfg.net.subnet);
-    let have = helper("ip", &["-4", "rule", "show", "priority", RULE_PRIO], None)?;
-    let have = String::from_utf8_lossy(&have.stdout);
-    if have.lines().count() == 1 && have.contains(&want) {
-        return Ok(());
+    // the host's rule first, so the one by source is never there without it
+    for (prio, rule, want) in rules(&cfg.net.subnet) {
+        let have = helper("ip", &["-4", "rule", "show", "priority", prio], None)?;
+        let have = String::from_utf8_lossy(&have.stdout);
+        if rules_listed_at(&have, prio, &want) {
+            continue;
+        }
+        while run("ip", &["-4", "rule", "del", "priority", prio]).is_ok() {}
+        let mut add = vec!["-4", "rule", "add"];
+        add.extend(rule.iter().map(String::as_str));
+        add.extend(["priority", prio]);
+        run("ip", &add)?;
     }
-    while run("ip", &["-4", "rule", "del", "priority", RULE_PRIO]).is_ok() {}
-    run(
-        "ip",
-        &[
-            "-4",
-            "rule",
-            "add",
-            "from",
-            &cfg.net.subnet,
-            "lookup",
-            RT_TABLE,
-            "priority",
-            RULE_PRIO,
-        ],
-    )
+    Ok(())
+}
+
+/// one rule at `prio` in an `ip rule show` listing, and it's `want`
+fn rules_listed_at(show: &str, prio: &str, want: &str) -> bool {
+    let at: Vec<&str> = show
+        .lines()
+        .filter_map(|l| l.strip_prefix(prio)?.strip_prefix(':'))
+        .collect();
+    at.len() == 1 && at[0].contains(want)
 }
 
 fn routing_down() {
-    while run("ip", &["-4", "rule", "del", "priority", RULE_PRIO]).is_ok() {}
+    for prio in [RULE_PRIO, HOST_RULE_PRIO] {
+        while run("ip", &["-4", "rule", "del", "priority", prio]).is_ok() {}
+    }
     let _ = run("ip", &["-4", "route", "flush", "table", RT_TABLE]);
 }
 
+/// both of burner's ip rules are in place
 pub fn routing_ok(cfg: &Config) -> bool {
-    helper("ip", &["-4", "rule", "show", "priority", RULE_PRIO], None).is_ok_and(|o| {
-        String::from_utf8_lossy(&o.stdout)
-            .contains(&format!("from {} lookup {RT_TABLE}", cfg.net.subnet))
-    })
+    helper("ip", &["-4", "rule", "show"], None)
+        .is_ok_and(|o| rules_listed(&String::from_utf8_lossy(&o.stdout), &cfg.net.subnet))
 }
 
 /// stop new VM connections when the filter can't be kept current
@@ -2148,6 +2181,52 @@ fn answer_rcode(b: &[u8], id: u16) -> Option<u8> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// what `ip -4 rule show` prints with net up's rules in place, the
+    /// box's own around them
+    const RULES_UP: &str = "0:\tfrom all lookup local\n29216:\tfrom all to 172.29.217.0/24 iif lo lookup main\n29217:\tfrom 172.29.217.0/24 lookup 29217\n32766:\tfrom all lookup main\n32767:\tfrom all lookup default\n";
+
+    #[test]
+    fn the_hosts_own_packets_to_a_vm_stay_off_the_vm_table() {
+        let r = rules("172.29.217.0/24");
+        // ahead of the rule by source, and only for what this host sends:
+        // a VM's packets come in on its tap, never lo
+        let host = r
+            .iter()
+            .find(|(_, a, _)| a.iter().any(|w| w == "to"))
+            .expect("a rule for packets to the VMs");
+        assert!(host.0.parse::<u32>().unwrap() < RULE_PRIO.parse::<u32>().unwrap());
+        assert_eq!(
+            host.1,
+            ["to", "172.29.217.0/24", "iif", "lo", "lookup", "main"]
+        );
+        let vm = r.iter().find(|(p, _, _)| *p == RULE_PRIO).unwrap();
+        assert_eq!(vm.1, ["from", "172.29.217.0/24", "lookup", RT_TABLE]);
+        // made first, so the rule by source is never up without it
+        assert_eq!(r[0].0, host.0);
+    }
+
+    #[test]
+    fn routing_is_up_only_with_both_rules() {
+        let sub = "172.29.217.0/24";
+        assert!(rules_listed(RULES_UP, sub));
+        // what every burner before this one set up: the host's dials leak
+        let old: String = RULES_UP
+            .lines()
+            .filter(|l| !l.starts_with("29216:"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(!rules_listed(&old, sub));
+        // one for all of lo's packets to the VMs isn't the one, nor two
+        let loose = RULES_UP.replace(" iif lo lookup main", " lookup main");
+        assert!(!rules_listed(&loose, sub));
+        let twice = RULES_UP.replace(
+            "29217:",
+            "29216:\tfrom all to 172.29.217.0/24 iif lo lookup main\n29217:",
+        );
+        assert!(!rules_listed(&twice, sub));
+        assert!(!rules_listed(RULES_UP, "10.9.0.0/24"));
+    }
 
     #[test]
     fn fail_closed_empties_every_pass_set() {

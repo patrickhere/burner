@@ -181,8 +181,12 @@ check "  burner-net and the reaper's timer enabled and running" test -e /tmp/uni
 # 5.1 its burner-net reload fails
 touch /tmp/fail-net-0.4.1
 : > /tmp/fake-systemctl.calls
+# the host's rule to the VMs, as a real net up of the new release makes it
+check "0.4.1 starts with the host's rule to the VMs in place" ip -4 rule add to 172.29.217.0/24 iif lo lookup main priority 29216
 fails "0.4.1 whose burner-net fails to start" inst "$i041"
 check "  says it put 0.4.0 back" back
+# the old release's net up puts it back if it has one: this stand-in has none
+check "  the host's rule to the VMs is the old release's to make" test -z "$(ip -4 rule show priority 29216)"
 check "  everything as it was" diff /tmp/m-before <(manifest)
 check "  burner-net reloaded again with 0.4.0" sh -c "grep -n 'reload-or-restart burner-net.service @' /tmp/fake-systemctl.calls | tail -n 1 | grep -q '@0.4.0\$'"
 check "  after 0.4.1's own reload" grep -q 'reload-or-restart burner-net.service @0.4.1' /tmp/fake-systemctl.calls

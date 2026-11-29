@@ -935,7 +935,7 @@ while read -r l; do [ "$l" = "$(printf '\r')" ] && break; done
 printf 'HTTP/1.0 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nexposed-ok\n'
 SH
 )
-srv='echo "guest-ip $(ip -4 -o addr show scope global | awk "{print \$4; exit}")"; echo "guest-gw $(ip -4 route show default | awk "{print \$3; exit}")"; echo exposed-ok > /tmp/index.html; cd /tmp; if command -v python3 >/dev/null; then python3 -m http.server 8000 >/dev/null 2>&1 & else echo '"$(printf '%s\n' "$ncsrv" | base64 | tr -d '\n')"' | base64 -d > /tmp/srv; chmod 755 /tmp/srv; busybox nc -lk -p 8000 -e /tmp/srv & fi; sleep 40'
+srv='echo "guest-ip $(ip -4 -o addr show scope global | awk "{print \$4; exit}")"; echo "guest-gw $(ip -4 route show default | awk "{print \$3; exit}")"; echo exposed-ok > /tmp/index.html; cd /tmp; if command -v python3 >/dev/null; then python3 -m http.server 8000 >/dev/null 2>&1 & else echo '"$(printf '%s\n' "$ncsrv" | base64 | tr -d '\n')"' | base64 -d > /tmp/srv; chmod 755 /tmp/srv; busybox nc -lk -p 8000 -e /tmp/srv & fi; sleep 60'
 # a witness of its own counts every packet to port 8000 in the VM subnet by
 # the interface it really leaves by (postrouting, after any rerouting): the
 # forward's connections must go out a tap and never the uplink, where
@@ -973,10 +973,32 @@ read -r on_tap off_tap <<< "$wit"
 [ "${on_tap:-0}" -gt 0 ] && [ "${off_tap:-x}" = 0 ] \
   && ok "--expose: the forward's packets go out the VM's tap, none out the uplink or anywhere else ($on_tap on the tap)" \
   || bad "--expose route" "on the tap=${on_tap:-?} elsewhere=${off_tap:-?}"
+gip=$(sed -n 's/^guest-ip \([0-9.]*\)\/.*/\1/p' "$T/ex.out")
+# any host socket's own dial to a VM address, not bound anywhere, leaves by
+# the VM's tap and never by the uplink: the VM table's rule picks by source,
+# and the source the host picks for a VM address is the gateway's. to the
+# port the VM serves and to one nothing listens on, as root and as a user
+sudo nft -f - <<NFT
+table inet burner_test_hostroute {
+    chain post {
+        type filter hook postrouting priority -300; policy accept;
+        ip daddr ${gip:-0.0.0.0} oifname "bn*" counter
+        ip daddr ${gip:-0.0.0.0} oifname != "bn*" counter
+    }
+}
+NFT
+curl -s -m 3 -o /dev/null "http://$gip:8000/" 2>/dev/null
+curl -s -m 3 -o /dev/null "http://$gip:8001/" 2>/dev/null
+[ "$me" = 0 ] || as_me curl -s -m 3 -o /dev/null "http://$gip:8001/" 2>/dev/null
+hwit=$(sudo nft list chain inet burner_test_hostroute post | sed -n 's/.*oifname \(!= \)\{0,1\}"bn\*" counter packets \([0-9]*\) .*/\2/p' | tr '\n' ' ')
+sudo nft delete table inet burner_test_hostroute
+read -r h_tap h_off <<< "$hwit"
+[ -n "$gip" ] && [ "${h_tap:-0}" -gt 0 ] && [ "${h_off:-x}" = 0 ] \
+  && ok "a plain connect from the host to a VM address puts nothing on the uplink, it goes out the tap ($h_tap packets there)" \
+  || bad "host to VM route" "gip=$gip on the tap=${h_tap:-?} elsewhere=${h_off:-?}"
 # the secret is the only way in: a local user who dials the VM's own
 # address and port gets nothing back (only burner run's marked sockets
 # get replies), and the printed name still works after
-gip=$(sed -n 's/^guest-ip \([0-9.]*\)\/.*/\1/p' "$T/ex.out")
 if [ "$me" = 0 ]; then
     echo "SKIP  --expose: a local user's direct connection  (no user to be: no sudo caller and no nobody)"
 else

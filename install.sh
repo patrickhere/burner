@@ -379,6 +379,10 @@ take_back() {
     exec 9>&-
     locked=""
     systemctl daemon-reload || left="$left daemon-reload"
+    # the rule that keeps the host's own packets to the VMs on their taps
+    # (burner net up's, ahead of the VM table's) goes too: a release from
+    # before it would never take it off. one that has it puts it back below
+    while ip -4 rule del priority 29216 2>/dev/null; do :; done
     while read -r u en act; do
         if [ "$en" = enabled ]; then
             systemctl enable "$u" >/dev/null 2>&1 || left="$left $u"

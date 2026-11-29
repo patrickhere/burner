@@ -24,6 +24,7 @@
 - `images/NAME/scratch-dirs`: dirs an image keeps on the scratch disk outside the overlay, bound there by guest init, like `/var/lib/docker` so docker's overlay2 works. `--report` says they weren't looked at (`not inspected: /var/lib/docker`, `files.not_inspected` in the json) and never calls that list whole
 - a docker image: debian with docker.io, compose and iptables, dockerd started before the command (from `images/NAME/start`, a start hook guest init runs as root), overlay2 on `/var/lib/docker` from the scratch disk, 2 cpus, 2G, a 12G disk and 30 min by default, capped by the limits. `burner setup docker` fetches it, and get.sh brings it along on an upgrade when it's there (#4)
 - `burner run --expose PORT`: a port on 127.0.0.1 here forwarded to PORT in the VM while the run lives, for a web ui. it takes only requests for `http://TOKEN.localhost:PORT`, a secret per run printed on stderr, needs a network, shows in `burner ls` and closes with the run. on linux and macs (#5)
+- on linux a connection the host itself makes to a VM's address goes out the VM's tap. since 0.2.0 burner's routing rule sent it out the uplink instead, masqueraded, toward your LAN
 things to know:
 
 - 0.3.x images keep working, as guest protocol 1: one merged stream, `--user` refused, and `--report` gets the network part with a line saying the rest wasn't looked at. `burner setup` on a mac, or `sudo burner setup alpine` (and `debian`) on linux, gets this release's. get.sh brings them up on an upgrade
