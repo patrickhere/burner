@@ -98,7 +98,7 @@ impl Note {
                 "the VM says its console stopped taking {what} after the first {n} bytes, the rest is from the copy it kept"
             ),
             Note::Differs { shown, said, from } => format!(
-                "burner showed {shown} bytes of {what} live and the VM says {said}, so it goes on from byte {from} and up to {} bytes there may be repeated or missing",
+                "burner showed {shown} bytes of {what} live and the VM says {said}, so it goes on from byte {from}: by burner's count up to {} bytes there may be repeated or missing",
                 shown.abs_diff(said)
             ),
         }
