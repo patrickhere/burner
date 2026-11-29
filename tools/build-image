@@ -285,6 +285,10 @@ fi
 sudo rm -f "$r/.dockerenv" "$r/etc/resolv.conf" "$r/etc/hosts" "$r/etc/hostname"
 printf '127.0.0.1 localhost\n127.0.1.1 burner\n::1 localhost\n' | sudo tee "$r/etc/hosts" >/dev/null
 echo burner | sudo tee "$r/etc/hostname" >/dev/null
+# the image's own name: os-release can't tell debian, debian-systemd and
+# docker apart, this can
+sudo install -d -m 0755 "$r/usr/lib/burner"
+echo "$name" | sudo tee "$r/usr/lib/burner/image" >/dev/null
 # what guest/image-setup adds to every image, when this tree has one. it
 # gets the tree it changes, the image's name, what its images/ dir says pid 1
 # is, and BURNER_GUEST from the caller
