@@ -2498,9 +2498,11 @@ mod tests {
         assert_eq!(guest_fail("job").0, RunOutcome::SandboxError);
     }
 
-    /// the boot line's loglevel=1 still lets KERN_EMERG onto the console,
-    /// so guest init takes the console's loglevel to 0 before BEGIN, after
-    /// the key line, on the path every job takes
+    /// the boot line's loglevel=1 still lets KERN_EMERG onto the console.
+    /// before BEGIN, after the key line, on the path every job takes, guest
+    /// init turns the soft lockup detector off, and takes the loglevel to 0
+    /// only where the job has its own pid namespace: sharing init's, its
+    /// poweroff -f halts the kernel, whose halt line burner needs
     #[test]
     fn no_kernel_message_reaches_the_frames_console() {
         let init = include_str!("../../../guest/init");
@@ -2509,9 +2511,17 @@ mod tests {
             .expect("the job's BEGIN");
         let key = init.find("printf 'BURNER-%s-KEY ").expect("the key line");
         let quiet = init
-            .find("echo '0 4 0 7' > /proc/sys/kernel/printk")
-            .expect("console loglevel 0");
+            .find("echo 0 > /proc/sys/kernel/watchdog")
+            .expect("no soft lockup detector");
         assert!(key < quiet && quiet < begin, "{key} {quiet} {begin}");
+        let levels = &init[quiet..begin];
+        let own = levels
+            .find("if [ -n \"$jobns\" ] && [ -n \"$pidns\" ]; then\n            echo '0 4 0 7' > /proc/sys/kernel/printk")
+            .expect("0 with a pid namespace of its own");
+        let shared = levels
+            .find("else\n            echo '1 4 1 7' > /proc/sys/kernel/printk")
+            .expect("1 sharing init's");
+        assert!(own < shared);
     }
 
     #[test]

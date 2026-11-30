@@ -996,16 +996,20 @@ sudo rm -rf "$nk"
   || bad "no key for stderr's frames" "od=$nks rc=$rk out=$(head -c 200 "$T/nk.out" | tr '\n' '|') err=$(head -c 400 "$T/nk.err" | tr '\n' '|')"
 
 # 38h no kernel message reaches the console the frames are on: a job that
-# logs at KERN_EMERG through /dev/kmsg (unthrottled) while it writes both
-# streams on 2 vcpus gets both back byte for byte, past the live view too.
-# the kernel still has every line in its log
-km='echo on > /proc/sys/kernel/printk_devkmsg; i=0; while [ $i -lt 3000 ]; do echo "out-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"; echo "err-$i-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy" >&2; [ $((i % 10)) = 0 ] && echo "<0>burner-kmsg-$i" > /dev/kmsg; i=$((i + 1)); done; echo "kmsg $(dmesg | grep -c burner-kmsg-)"'
+# logs through /dev/kmsg (unthrottled) while it writes both streams on 2
+# vcpus gets both back byte for byte, past the live view too, and the
+# kernel still has every line in its log. at KERN_EMERG where the job has
+# its own pid namespace; on debian-systemd KERN_EMERG stays on (a poweroff
+# -f there halts the kernel, and burner needs its halt line), so one under
+# it. the soft lockup detector is off on every image
+case $IMG in debian-systemd) kl=1 kw=1 ;; *) kl=0 kw=0 ;; esac
+km='echo on > /proc/sys/kernel/printk_devkmsg; i=0; while [ $i -lt 3000 ]; do echo "out-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"; echo "err-$i-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy" >&2; [ $((i % 10)) = 0 ] && echo "<'$kl'>burner-kmsg-$i" > /dev/kmsg; i=$((i + 1)); done; echo "kmsg $(dmesg | grep -c burner-kmsg-) $(cut -f 1 /proc/sys/kernel/printk) $(cat /proc/sys/kernel/watchdog)"'
 sudo burner run --img "$IMG" --cpus 2 --ttl 120s -- "$km" </dev/null >"$T/km.out" 2>"$T/km.err"; rkm=$?
-{ seq 0 2999 | sed 's/.*/out-&-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/'; echo "kmsg 300"; } > "$T/km.want-out"
+{ seq 0 2999 | sed 's/.*/out-&-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/'; echo "kmsg 300 $kw 0"; } > "$T/km.want-out"
 seq 0 2999 | sed 's/.*/err-&-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy/' > "$T/km.want-err"
 [ "$rkm" = 0 ] && cmp -s "$T/km.out" "$T/km.want-out" && cmp -s "$T/km.err" "$T/km.want-err" \
-  && ok "kernel messages at KERN_EMERG during the job stay off the console: both streams byte for byte" \
-  || bad "kernel messages on the frames' console" "rc=$rkm out=$(wc -c < "$T/km.out")/$(wc -c < "$T/km.want-out") err=$(wc -c < "$T/km.err")/$(wc -c < "$T/km.want-err") $(grep -av '^out-[0-9]*-x*$' "$T/km.out" | head -n 3 | tr '\n' '|') $(grep -av '^err-[0-9]*-y*$' "$T/km.err" | head -n 3 | tr '\n' '|')"
+  && ok "kernel messages (level $kl) during the job stay off the console: both streams byte for byte" \
+  || bad "kernel messages on the frames' console" "rc=$rkm out=$(wc -c < "$T/km.out")/$(wc -c < "$T/km.want-out") err=$(wc -c < "$T/km.err")/$(wc -c < "$T/km.want-err") last=$(tail -n 1 "$T/km.out") $(grep -av '^out-[0-9]*-x*$' "$T/km.out" | head -n 3 | tr '\n' '|') $(grep -av '^err-[0-9]*-y*$' "$T/km.err" | head -n 3 | tr '\n' '|')"
 
 # 39 the run log keeps refused runs: an unknown image shows as refused
 sudo burner run --img nope -- true </dev/null >/dev/null 2>&1; rn=$?
