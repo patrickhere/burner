@@ -588,6 +588,21 @@ shell_mode() {
     [ -n "$token" ] && printf 'BURNER-%s-END%s;' "$token" "$status" > "$con"
 }
 
+# protocol 3's key for stderr's frames and the sync mark: 16 bytes of
+# /dev/urandom as 32 hex digits. one that can't be made fails the run
+# before the job. the token is no stand-in: the job reads it on
+# /proc/cmdline, and burner takes no key line without 32 hex digits, so
+# real frames would read as stdout and the kept stderr print again
+frame_key() {
+    fkey=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
+    case $fkey in
+        *[!0-9a-f]*) ;;
+        ????????????????????????????????) return 0 ;;
+    esac
+    fkey=""
+    return 1
+}
+
 # the run's words from the kernel line, and /result
 start_result() {
     token=$(sed -n 's/.*burner\.token=\([A-Za-z0-9]*\).*/\1/p' /proc/cmdline)
@@ -618,8 +633,11 @@ start_result() {
     mount -t tmpfs -o "size=$rsize,mode=0700" tmpfs /result || { echo "burner-init: /result tmpfs failed" > /dev/console; halt; }
     C=/result/chunks; mkdir -p "$C"
     echo "${proto:-$PROTO}" > /result/proto
+    fkey=""
     if [ "$proto" = 3 ]; then
         stand_in_setup || setup_failed="the systemctl stand-in couldn't be set up"
+        [ -n "${setup_failed:-}" ] || frame_key \
+            || setup_failed="the key for stderr's frames couldn't be read from /dev/urandom"
     fi
 
     # raw console: no \n -> \r\n, so the live bytes match the log exactly
@@ -627,7 +645,7 @@ start_result() {
 }
 
 # sandbox-side failure before the command ran: $1 says what failed (input,
-# job, proto) in result/fail, $2 why. a burner from before result/fail
+# job, setup, proto) in result/fail, $2 why. a burner from before result/fail
 # takes the 125 in rc for the command's exit code, as it always did
 fail() {
     # printf, not echo: $2 can carry names from the caller's tar, and some
@@ -852,7 +870,7 @@ run_job() {
     if [ -z "$proto" ]; then
         fail proto "this image's guest init speaks protocols $PROTO_MIN and $PROTO and burner wants ${want:-none}, rebuild the image with tools/build-image"
     elif [ -n "${setup_failed:-}" ]; then
-        fail job "$setup_failed"
+        fail setup "$setup_failed"
     elif ! tar -x -C /job -f /dev/vdc 2>/dev/null || [ ! -f /job/run.sh ]; then
         fail job "job disk unreadable"
     elif [ -f /job/input.tar ] && ! tar -x -C /work -f /job/input.tar 2>/result/untar.err; then
@@ -930,21 +948,15 @@ run_job() {
         [ "$proto" = 3 ] && cut -d ' ' -f 1 /proc/uptime > /result/t0 2>/dev/null
         # protocol 3: stderr's frames and the sync mark carry a key of this
         # run's own, not the token, which the job reads on /proc/cmdline.
-        # it's made here and only ever goes to the console before BEGIN,
-        # where nothing of the job's has run yet, and to the heads in their
-        # environment, never their argv: in unit mode a job of any user can
-        # read every process's argv, an environment only as root. never
-        # exported. own: the job has its own pid and mount namespace, so
+        # start_result made it (frame_key). it only goes to the console
+        # before BEGIN, where nothing of the job's has run yet, and to the
+        # heads in their environment, never their argv: in unit mode a job
+        # of any user can read every process's argv, an environment only as
+        # root. never exported. own: the job has its own pid and mount namespace, so
         # nothing of init's is in its reach. shared: it shares init's (unit
         # mode, or no namespace), so a root job can read the key and init's
         # state, and burner says that's the guest's word
-        fkey=$token
         if [ "$proto" = 3 ]; then
-            fkey=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
-            case $fkey in
-                ????????????????????????????????) ;;
-                *) fkey=$token ;;
-            esac
             reach=shared
             [ -n "$jobns" ] && [ -n "$pidns" ] && reach=own
             printf 'BURNER-%s-KEY %s %s\n' "$token" "$fkey" "$reach"

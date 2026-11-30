@@ -144,6 +144,28 @@ fn reached_limit(ttl: u32, ran: f64) -> bool {
     ran + 1.0 >= f64::from(guest_limit(ttl))
 }
 
+/// a guest init that failed before the command ran, by its result/fail word.
+/// its own reason is the one line in the log
+fn guest_fail(word: &str) -> (RunOutcome, Kind, &'static str) {
+    match word {
+        "input" => (
+            RunOutcome::InputError,
+            Kind::Input,
+            "the input didn't unpack in the VM, the command never ran",
+        ),
+        "setup" => (
+            RunOutcome::SandboxError,
+            Kind::Sandbox,
+            "guest init couldn't set up the run, the command never ran",
+        ),
+        _ => (
+            RunOutcome::SandboxError,
+            Kind::Sandbox,
+            "the guest couldn't read its job, the command never ran",
+        ),
+    }
+}
+
 /// what the VM's cgroup may use on top of guest RAM: firecracker itself, plus
 /// host page cache from writes to its disks, which is charged to the same cgroup
 #[cfg(target_os = "linux")]
@@ -1035,21 +1057,8 @@ fn run_vm(
             // the file can only be the command's own
             if let (Some(_), Some(f), false) = (meta.rc, &meta.fail, legacy) {
                 code = EXIT_SANDBOX;
-                if f == "input" {
-                    let msg = "the input didn't unpack in the VM, the command never ran";
-                    record::set_outcome(
-                        RunOutcome::InputError,
-                        None,
-                        Some((Kind::Input, msg.into())),
-                    );
-                } else {
-                    let msg = "the guest couldn't read its job, the command never ran";
-                    record::set_outcome(
-                        RunOutcome::SandboxError,
-                        None,
-                        Some((Kind::Sandbox, msg.into())),
-                    );
-                }
+                let (outcome, kind, msg) = guest_fail(f);
+                record::set_outcome(outcome, None, Some((kind, msg.into())));
             }
             // the command powered off or rebooted the VM before it exited. its
             // rc of 125 is for burners that don't read result/ended
@@ -2386,6 +2395,75 @@ mod tests {
         assert_eq!(r.guest_error.as_deref(), Some("boom"));
         assert_eq!(r.why.map(|w| w.0), Some(Kind::Guest));
         assert_eq!(r.outcome, RunOutcome::SandboxError);
+    }
+
+    #[test]
+    fn no_key_for_stderr_s_frames_fails_the_run_before_the_job() {
+        let init = include_str!("../../../guest/init");
+        let at = init
+            .find("\nframe_key() {\n")
+            .expect("guest/init has frame_key");
+        let len = init[at..].find("\n}\n").unwrap() + 3;
+        let func = &init[at..at + len];
+        let d = std::env::temp_dir().join(format!("burner-fkey-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let key = |od: Option<&str>| {
+            let path = match od {
+                Some(body) => {
+                    let stub = d.join("od");
+                    fs::write(&stub, format!("#!/bin/sh\n{body}\n")).unwrap();
+                    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+                    format!("{}:/usr/bin:/bin", d.display())
+                }
+                None => "/usr/bin:/bin".to_string(),
+            };
+            let out = crate::sys::output(
+                Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(format!(
+                        "fkey=t0kt0kt0kt0kt0kt\n{func}\nframe_key; echo \"$? $fkey\""
+                    ))
+                    .env("PATH", path),
+            )
+            .unwrap();
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .trim_end()
+                .to_string()
+        };
+        // a read that fails, comes up short, runs long or isn't hex leaves
+        // no key, never the token or what was read
+        for od in [
+            "exit 1",
+            "echo ' 00 11 22 33 44 55 66 77'",
+            "echo ' 00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff 00'",
+            "echo ' 00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee FF'",
+            "echo ' 00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee gg'",
+        ] {
+            assert_eq!(key(Some(od)), "1", "{od}");
+        }
+        let (a, b) = (key(None), key(None));
+        for k in [&a, &b] {
+            let k = k.strip_prefix("0 ").unwrap();
+            assert!(
+                k.len() == 32
+                    && k.bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+                "{k}"
+            );
+        }
+        assert_ne!(a, b);
+        fs::remove_dir_all(&d).unwrap();
+        // no key fails the run as setup, before BEGIN and any key line. the
+        // token is never the key
+        assert!(init.contains("|| frame_key \\\n"));
+        assert!(init.contains("fail setup \"$setup_failed\""));
+        assert!(!init.contains("fkey=$token"));
+        let (outcome, kind, msg) = guest_fail("setup");
+        assert_eq!((outcome, kind), (RunOutcome::SandboxError, Kind::Sandbox));
+        assert!(msg.contains("never ran"), "{msg}");
+        assert_eq!(guest_fail("input").0, RunOutcome::InputError);
+        assert_eq!(guest_fail("job").0, RunOutcome::SandboxError);
     }
 
     #[test]
