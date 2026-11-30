@@ -144,6 +144,7 @@ impl Deadline {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Outcome {
     /// the caller typed ~. in burner shell
     Detached,

@@ -18,7 +18,7 @@ use serde_json::json;
 use super::admin::VM_DIRS;
 use super::admin::{caller_uid, log_line, remove_tree, teardown};
 use super::console::{
-    Ended, Reach, ShellIo, deliver, print_rest, print_rest_err, relay, stream, supervise,
+    Ended, Live, Reach, ShellIo, deliver, print_rest, print_rest_err, relay, stream, supervise,
 };
 use super::inspect::Inspected;
 use super::plan::{Input, Plan, RunArgs, flag_checks, image_fix, plan};
@@ -852,6 +852,7 @@ fn run_vm(
         Outcome::Timeout | Outcome::Cancelled | Outcome::Interrupted | Outcome::Detached => {
             timed_teardown(cfg, id, Some(&mut child));
             *held = None;
+            say_guest_word(&shown, false, None, &diag);
             if p.report {
                 let (f, pr) = not_seen("stopped");
                 report_warning("stopped");
@@ -981,9 +982,7 @@ fn run_vm(
                     .iter()
                     .any(|n| matches!(n, liveview::Note::Differs { .. }))
             };
-            // something burner saw itself doesn't agree with what the guest
-            // said: a count that differs, or a frame the console cut
-            let mut disagree = differs(&rest) || shown.frames_cut > 0;
+            let mut disagree = differs(&rest);
             print_rest(&meta, &log, rest, &live, &diag, until);
             if let Some(e) = &err_live {
                 let rest = liveview::err_rest(
@@ -1047,17 +1046,7 @@ fn run_vm(
                 json::note_warning(Kind::Result, msg, false);
                 diag.put(format!("burner: {msg}\n").as_bytes(), None);
             }
-            for (kind, msg, print) in guest_word(
-                shown.reach,
-                shown.stdout_shown > 0 || shown.stderr_shown > 0,
-                disagree,
-                meta.ended.as_deref(),
-            ) {
-                json::note_warning(kind, &msg, false);
-                if print {
-                    diag.put(format!("burner: {msg}\n").as_bytes(), None);
-                }
-            }
+            say_guest_word(&shown, disagree, meta.ended.as_deref(), &diag);
             if p.proto >= 2 && meta.ctl.as_deref() == Some("shared") {
                 let msg = "this image's guest init couldn't keep its control state out of the job's reach (no mount namespace)";
                 json::note_warning(Kind::Result, msg, false);
@@ -2185,24 +2174,22 @@ fn tail_of(path: &Path, n: u64) -> Vec<u8> {
 /// here is said to be the guest's word: the split of the live view and where
 /// each stream goes on after it, once there was a live view, and a poweroff
 /// or a reboot. nothing burner checks itself is in it. the output one is in
-/// the json on every such run, and printed only when something burner saw
-/// itself doesn't agree with the guest (`disagree`): on an image where every
-/// run shares them it would say nothing new. true with a message: print it
-fn guest_word(
-    reach: Option<Reach>,
-    live: bool,
-    disagree: bool,
-    ended: Option<&str>,
-) -> Vec<(Kind, String, bool)> {
+/// the json on every such run however it ended, and printed only when
+/// something burner saw itself doesn't agree with the guest: a count that
+/// differs (`differs`) or a frame the console cut, which counts as live
+/// output even when nothing of it was shown. on an image where every run
+/// shares them it would say nothing new. true with a message: print it
+fn guest_word(shown: &Live, differs: bool, ended: Option<&str>) -> Vec<(Kind, String, bool)> {
     let mut said = Vec::new();
-    if reach != Some(Reach::Shared) {
+    if shown.reach != Some(Reach::Shared) {
         return said;
     }
-    if live {
+    let cut = shown.frames_cut > 0;
+    if shown.stdout_shown > 0 || shown.stderr_shown > 0 || cut {
         said.push((
             Kind::Output,
             "the command shared guest init's processes in this VM, so which live bytes were stderr (stderr_live_bytes) and where stdout and stderr go on after the live view are the guest's word".to_string(),
-            disagree,
+            differs || cut,
         ));
     }
     if let Some(e @ ("poweroff" | "reboot")) = ended {
@@ -2215,15 +2202,38 @@ fn guest_word(
     said
 }
 
+/// the json's guest's-word warnings for this run, and on stderr the ones to print
+fn say_guest_word(shown: &Live, differs: bool, ended: Option<&str>, diag: &Out) {
+    for (kind, msg, print) in guest_word(shown, differs, ended) {
+        json::note_warning(kind, &msg, false);
+        if print {
+            diag.put(format!("burner: {msg}\n").as_bytes(), None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// a run's console as stream leaves it: (stdout shown, stderr shown,
+    /// frames cut, the reach)
+    fn shown(o: Outcome, out: u64, err: u64, cut: u64, reach: Option<Reach>) -> Live {
+        Live {
+            outcome: o,
+            capped: false,
+            stdout_shown: out,
+            stderr_shown: err,
+            frames_cut: cut,
+            reach,
+        }
+    }
+
     #[test]
     fn a_shared_namespace_marks_what_is_the_guest_s_word() {
         // (kind, says it's the guest's word, printed as well as in the json)
-        let kinds = |r, live, disagree, e| {
-            guest_word(r, live, disagree, e)
+        let kinds = |l: &Live, differs, e| {
+            guest_word(l, differs, e)
                 .into_iter()
                 .map(|(k, m, print)| (k, m.contains("guest's word"), print))
                 .collect::<Vec<_>>()
@@ -2233,31 +2243,101 @@ mod tests {
         for r in [Some(Reach::Own), None] {
             for e in [None, Some("poweroff"), Some("reboot")] {
                 for d in [false, true] {
-                    assert!(guest_word(r, true, d, e).is_empty());
+                    assert!(guest_word(&shown(Outcome::Done, 1, 1, 1, r), d, e).is_empty());
                 }
             }
         }
         let s = Some(Reach::Shared);
-        assert_eq!(kinds(s, false, false, None), []);
+        let quiet = shown(Outcome::Done, 0, 0, 0, s);
+        let live = shown(Outcome::Done, 4, 0, 0, s);
+        assert_eq!(kinds(&quiet, false, None), []);
         // every unit-mode run with output: in the json, printed only when
         // burner saw something that doesn't agree
-        assert_eq!(kinds(s, true, false, None), [(Kind::Output, true, false)]);
-        assert_eq!(kinds(s, true, true, None), [(Kind::Output, true, true)]);
+        assert_eq!(kinds(&live, false, None), [(Kind::Output, true, false)]);
+        assert_eq!(kinds(&live, true, None), [(Kind::Output, true, true)]);
+        assert_eq!(
+            kinds(&shown(Outcome::Done, 0, 3, 0, s), false, None),
+            [(Kind::Output, true, false)]
+        );
+        // a frame the console cut is a disagreement, also when nothing of
+        // either stream was shown: a kernel line that cut the only frame
+        assert_eq!(
+            kinds(&shown(Outcome::Done, 4, 0, 1, s), false, None),
+            [(Kind::Output, true, true)]
+        );
+        assert_eq!(
+            kinds(&shown(Outcome::Done, 0, 0, 1, s), false, None),
+            [(Kind::Output, true, true)]
+        );
         // a poweroff or reboot is always printed
         assert_eq!(
-            kinds(s, false, false, Some("reboot")),
+            kinds(&quiet, false, Some("reboot")),
             [(Kind::Result, true, true)]
         );
         assert_eq!(
-            kinds(s, true, false, Some("poweroff")),
+            kinds(&live, false, Some("poweroff")),
             [(Kind::Output, true, false), (Kind::Result, true, true)]
         );
         assert!(
-            guest_word(s, false, false, Some("poweroff"))[0]
+            guest_word(&quiet, false, Some("poweroff"))[0]
                 .1
                 .contains("this poweroff")
         );
-        assert_eq!(kinds(s, false, true, Some("exited")), []);
+        assert_eq!(kinds(&quiet, true, Some("exited")), []);
+    }
+
+    /// a debian-systemd console where the job's first and only stderr frame
+    /// was cut before its newline, by a KERN_EMERG line and a short write
+    /// the head follows with a SYNC: the frame and the kernel line are
+    /// dropped and neither stream shows a byte, but the cut is counted and
+    /// the warning printed
+    #[test]
+    fn a_kernel_line_that_cut_the_only_frame_is_said() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let con = format!(
+            "BURNER-t0k-KEY {key} shared\nBURNER-t0k-BEGIN\nBURNER-{key}-FD2:3:abc[    3.104411] BUG: x\r\nBURNER-{key}-SYNC\nBURNER-t0k-END\n"
+        );
+        let mut sp = super::super::console::Splitter::split("t0k");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        sp.feed_split(
+            con.as_bytes(),
+            &mut |b| out.extend_from_slice(b),
+            &mut |b| err.extend_from_slice(b),
+        );
+        sp.finish(&mut |b| out.extend_from_slice(b));
+        assert_eq!((out.as_slice(), err.as_slice()), (&b""[..], &b""[..]));
+        let l = shown(
+            Outcome::Done,
+            0,
+            sp.stderr_shown(),
+            sp.frames_cut(),
+            sp.reach(),
+        );
+        assert_eq!(
+            (l.stderr_shown, l.frames_cut, l.reach),
+            (0, 1, Some(Reach::Shared))
+        );
+        let said = guest_word(&l, false, None);
+        assert_eq!(said.len(), 1);
+        assert!(matches!(said[0], (Kind::Output, _, true)));
+    }
+
+    /// a run that timed out, was killed or interrupted on debian-systemd
+    /// has the same output warning as one that ended on its own
+    #[test]
+    fn a_stopped_shared_run_says_its_output_is_the_guest_s_word() {
+        let s = Some(Reach::Shared);
+        for o in [Outcome::Timeout, Outcome::Cancelled, Outcome::Interrupted] {
+            assert!(matches!(
+                guest_word(&shown(o, 6, 4, 0, s), false, None)[..],
+                [(Kind::Output, _, false)]
+            ));
+            assert!(matches!(
+                guest_word(&shown(o, 0, 0, 2, s), false, None)[..],
+                [(Kind::Output, _, true)]
+            ));
+            assert!(guest_word(&shown(o, 6, 4, 2, Some(Reach::Own)), false, None).is_empty());
+        }
     }
 
     /// the CA goes in a job as ca.pem either way, and run.sh installs it

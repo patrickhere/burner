@@ -115,6 +115,29 @@ run3 "$T/plain.json" --ttl 60s --json-fd 3 -- 'echo out; echo err >&2' >"$T/plai
   && ok "the guest's-word output warning is in the json and not on stderr" \
   || bad "the output warning on a plain run" "rc=$rc out=$(one "$T/plain.out") err=$(one "$T/plain.err") $(head -c 300 "$T/plain.json")"
 
+# 4f the same warning on a run that doesn't end on its own: one guest init
+# stops at the time limit, one burner kill stops and one a SIGINT stops,
+# each after it printed on both streams
+ow='[.warnings[] | select(.kind == "output" and (.message | test("guest.s word")))] | length == 1'
+job='echo out; echo err >&2; sleep 300'
+run3 "$T/sto.json" --ttl 10s --json-fd 3 -- "$job" >"$T/sto.out" 2>"$T/sto.err"; rc=$?
+[ "$rc" = 124 ] && [ "$(jq -r .result.outcome "$T/sto.json")" = timeout ] && jq -e "$ow" "$T/sto.json" >/dev/null \
+  && ok "a timed-out run has the guest's-word output warning in its json" \
+  || bad "the output warning on a timeout" "rc=$rc $(one "$T/sto.err") $(head -c 300 "$T/sto.json")"
+for how in kill int; do
+    ( run3 "$T/st-$how.json" --tag "sd4f$how" --ttl 60s --json-fd 3 -- "$job" >"$T/st-$how.out" 2>"$T/st-$how.err"; echo $? > "$T/st-$how.rc" ) &
+    for _ in $(seq 120); do [ "$(cat "$T/st-$how.out" 2>/dev/null)" = out ] && grep -qx err "$T/st-$how.err" && break; sleep 0.25; done
+    if [ "$how" = kill ]; then
+        sudo burner kill --tag "sd4f$how" >/dev/null; want=killed
+    else
+        sudo pkill -INT -f "^burner run --img $IMG --tag sd4f$how"; want=interrupted
+    fi
+    wait
+    [ "$(cat "$T/st-$how.rc")" = 130 ] && [ "$(jq -r .result.outcome "$T/st-$how.json")" = "$want" ] && jq -e "$ow" "$T/st-$how.json" >/dev/null \
+      && ok "a run stopped by $how ($want) has the guest's-word output warning in its json" \
+      || bad "the output warning on $how" "rc=$(cat "$T/st-$how.rc") $(one "$T/st-$how.err") $(head -c 300 "$T/st-$how.json")"
+done
+
 # 5 the time limit with a service still running
 s=$(date +%s)
 run --ttl 15s --status-fd 2 -- 'systemd-run --unit=bg /bin/sleep 600 >/dev/null 2>&1; sleep 300' >/dev/null 2>"$T/ttl.err"; rc=$?
