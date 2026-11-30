@@ -260,7 +260,7 @@ run_shell() {
     # IgnoreSIGPIPE), and the shell and all it runs would keep that
     dfl=""
     [ -x "$GUEST" ] && dfl="$GUEST default-signals --"
-    # shellcheck disable=SC2016
+    # shellcheck disable=SC2016,SC2086
     if ! setsid setsid -c $dfl /bin/sh -c '
         echo $$ > "$2/pid"
         if ! { : < /dev/tty; } 2>/dev/null; then echo "no controlling tty" > "$2/fail"; exit 1; fi
