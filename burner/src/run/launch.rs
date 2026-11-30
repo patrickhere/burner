@@ -976,6 +976,14 @@ fn run_vm(
                     ..seen(shown.stdout_shown)
                 },
             );
+            let differs = |r: &liveview::Rest| {
+                r.notes
+                    .iter()
+                    .any(|n| matches!(n, liveview::Note::Differs { .. }))
+            };
+            // something burner saw itself doesn't agree with what the guest
+            // said: a count that differs, or a frame the console cut
+            let mut disagree = differs(&rest) || shown.frames_cut > 0;
             print_rest(&meta, &log, rest, &live, &diag, until);
             if let Some(e) = &err_live {
                 let rest = liveview::err_rest(
@@ -986,6 +994,7 @@ fn run_vm(
                         ..seen(shown.stderr_shown)
                     },
                 );
+                disagree |= differs(&rest);
                 print_rest_err(&meta, &err_log, rest, e, &diag, until);
             }
             if !meta.fatal {
@@ -1038,13 +1047,16 @@ fn run_vm(
                 json::note_warning(Kind::Result, msg, false);
                 diag.put(format!("burner: {msg}\n").as_bytes(), None);
             }
-            for (kind, msg) in guest_word(
+            for (kind, msg, print) in guest_word(
                 shown.reach,
                 shown.stdout_shown > 0 || shown.stderr_shown > 0,
+                disagree,
                 meta.ended.as_deref(),
             ) {
                 json::note_warning(kind, &msg, false);
-                diag.put(format!("burner: {msg}\n").as_bytes(), None);
+                if print {
+                    diag.put(format!("burner: {msg}\n").as_bytes(), None);
+                }
             }
             if p.proto >= 2 && meta.ctl.as_deref() == Some("shared") {
                 let msg = "this image's guest init couldn't keep its control state out of the job's reach (no mount namespace)";
@@ -2172,8 +2184,16 @@ fn tail_of(path: &Path, n: u64) -> Vec<u8> {
 /// and rewrite what init reads and keeps, so what burner can't check from
 /// here is said to be the guest's word: the split of the live view and where
 /// each stream goes on after it, once there was a live view, and a poweroff
-/// or a reboot. nothing burner checks itself is in it
-fn guest_word(reach: Option<Reach>, live: bool, ended: Option<&str>) -> Vec<(Kind, String)> {
+/// or a reboot. nothing burner checks itself is in it. the output one is in
+/// the json on every such run, and printed only when something burner saw
+/// itself doesn't agree with the guest (`disagree`): on an image where every
+/// run shares them it would say nothing new. true with a message: print it
+fn guest_word(
+    reach: Option<Reach>,
+    live: bool,
+    disagree: bool,
+    ended: Option<&str>,
+) -> Vec<(Kind, String, bool)> {
     let mut said = Vec::new();
     if reach != Some(Reach::Shared) {
         return said;
@@ -2182,12 +2202,14 @@ fn guest_word(reach: Option<Reach>, live: bool, ended: Option<&str>) -> Vec<(Kin
         said.push((
             Kind::Output,
             "the command shared guest init's processes in this VM, so which live bytes were stderr (stderr_live_bytes) and where stdout and stderr go on after the live view are the guest's word".to_string(),
+            disagree,
         ));
     }
     if let Some(e @ ("poweroff" | "reboot")) = ended {
         said.push((
             Kind::Result,
             format!("the command shared guest init's processes and files in this VM, so this {e} is guest init's reading and the guest's word: a root command can change what it reads"),
+            true,
         ));
     }
     said
@@ -2199,33 +2221,43 @@ mod tests {
 
     #[test]
     fn a_shared_namespace_marks_what_is_the_guest_s_word() {
-        let kinds = |r, live, e| {
-            guest_word(r, live, e)
+        // (kind, says it's the guest's word, printed as well as in the json)
+        let kinds = |r, live, disagree, e| {
+            guest_word(r, live, disagree, e)
                 .into_iter()
-                .map(|(k, m)| (k, m.contains("guest's word")))
+                .map(|(k, m, print)| (k, m.contains("guest's word"), print))
                 .collect::<Vec<_>>()
         };
         // a job of its own namespace, or an image without the key line:
         // nothing said, whatever the run did
         for r in [Some(Reach::Own), None] {
             for e in [None, Some("poweroff"), Some("reboot")] {
-                assert!(guest_word(r, true, e).is_empty());
+                for d in [false, true] {
+                    assert!(guest_word(r, true, d, e).is_empty());
+                }
             }
         }
         let s = Some(Reach::Shared);
-        assert_eq!(kinds(s, false, None), []);
-        assert_eq!(kinds(s, true, None), [(Kind::Output, true)]);
-        assert_eq!(kinds(s, false, Some("reboot")), [(Kind::Result, true)]);
+        assert_eq!(kinds(s, false, false, None), []);
+        // every unit-mode run with output: in the json, printed only when
+        // burner saw something that doesn't agree
+        assert_eq!(kinds(s, true, false, None), [(Kind::Output, true, false)]);
+        assert_eq!(kinds(s, true, true, None), [(Kind::Output, true, true)]);
+        // a poweroff or reboot is always printed
         assert_eq!(
-            kinds(s, true, Some("poweroff")),
-            [(Kind::Output, true), (Kind::Result, true)]
+            kinds(s, false, false, Some("reboot")),
+            [(Kind::Result, true, true)]
+        );
+        assert_eq!(
+            kinds(s, true, false, Some("poweroff")),
+            [(Kind::Output, true, false), (Kind::Result, true, true)]
         );
         assert!(
-            guest_word(s, false, Some("poweroff"))[0]
+            guest_word(s, false, false, Some("poweroff"))[0]
                 .1
                 .contains("this poweroff")
         );
-        assert_eq!(kinds(s, false, Some("exited")), []);
+        assert_eq!(kinds(s, false, true, Some("exited")), []);
     }
 
     /// the CA goes in a job as ca.pem either way, and run.sh installs it

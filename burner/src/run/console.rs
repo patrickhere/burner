@@ -169,6 +169,7 @@ pub(super) fn stream(
         capped,
         stdout_shown: out_shown.get(),
         stderr_shown: sp.stderr_shown(),
+        frames_cut: sp.frames_cut(),
         reach: sp.reach(),
     }
 }
@@ -181,6 +182,8 @@ pub(super) struct Live {
     pub(super) capped: bool,
     pub(super) stdout_shown: u64,
     pub(super) stderr_shown: u64,
+    /// stderr frames the console cut, which never reached stderr
+    pub(super) frames_cut: u64,
     /// the job's reach, from guest init's key line
     pub(super) reach: Option<Reach>,
 }
@@ -300,6 +303,11 @@ impl Splitter {
     /// stderr bytes let out so far
     pub(crate) fn stderr_shown(&self) -> u64 {
         self.fd2.as_ref().map_or(0, Fd2::shown)
+    }
+
+    /// stderr frames dropped because the console cut them
+    pub(crate) fn frames_cut(&self) -> u64 {
+        self.fd2.as_ref().map_or(0, Fd2::cut)
     }
 
     /// the job's reach as the key line said it, None without one

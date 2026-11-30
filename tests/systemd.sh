@@ -106,6 +106,15 @@ run --user --ttl 60s -- "$ks" >"$T/ks.out" 2>"$T/ks.err"; rc=$?
   && ok "a --user job finds no key to forge stderr's frames with ($(grep -c FD2 "$T/ks.out") tried)" \
   || bad "a --user job's forged frames" "rc=$rc $(one "$T/ks.err")"
 
+# 4e every run here shares guest init's processes, so the output warning
+# that says so is in the json, and printed only when burner saw something
+# that doesn't agree: a plain run's stdout and stderr are only the job's
+run3 "$T/plain.json" --ttl 60s --json-fd 3 -- 'echo out; echo err >&2' >"$T/plain.out" 2>"$T/plain.err"; rc=$?
+[ "$rc" = 0 ] && [ "$(cat "$T/plain.out")" = out ] && [ "$(cat "$T/plain.err")" = err ] \
+  && jq -e '[.warnings[] | select(.kind == "output" and (.message | test("guest.s word")))] | length == 1' "$T/plain.json" >/dev/null \
+  && ok "the guest's-word output warning is in the json and not on stderr" \
+  || bad "the output warning on a plain run" "rc=$rc out=$(one "$T/plain.out") err=$(one "$T/plain.err") $(head -c 300 "$T/plain.json")"
+
 # 5 the time limit with a service still running
 s=$(date +%s)
 run --ttl 15s --status-fd 2 -- 'systemd-run --unit=bg /bin/sleep 600 >/dev/null 2>&1; sleep 300' >/dev/null 2>"$T/ttl.err"; rc=$?
