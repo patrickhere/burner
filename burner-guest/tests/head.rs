@@ -686,8 +686,16 @@ fn a_key_given_as_dash_comes_from_the_environment_and_never_the_argv() {
             cmd.env("BURNER_KEY", k);
         }
         let mut c = cmd.spawn().unwrap();
-        c.stdin.take().unwrap().write_all(b"err line\n").unwrap();
-        c.wait_with_output().unwrap()
+        let wrote = c.stdin.take().unwrap().write_all(b"err line\n");
+        let o = c.wait_with_output().unwrap();
+        // a head refusing its key exits without reading stdin, so the write
+        // can find the pipe closed; one that runs must take the line
+        match wrote {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe && o.status.code() == Some(2) => {}
+            Err(e) => panic!("{env:?}: {e} ({:?})", o.status),
+        }
+        o
     };
     let o = head(Some(key));
     assert!(o.status.success(), "{:?}", o.status);
