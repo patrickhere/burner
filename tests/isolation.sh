@@ -970,8 +970,8 @@ fi
 
 # 38g a guest init that can't read the key for stderr's frames fails the
 # run before the job: 125, sandbox_error, init's reason, and nothing of the
-# job's comes back, so nothing twice. a copy of the image whose init reads
-# no /dev/urandom
+# job's comes back, so nothing twice. a copy of the image with an od in
+# /usr/local/sbin, first on init's PATH, that fails on /dev/urandom
 nk=/var/lib/burner/images/$IMG-nokey
 sudo rm -rf "$nk"; sudo mkdir -p "$nk" "$T/nkmnt"
 sudo cp --sparse=always "/var/lib/burner/images/$IMG/rootfs.ext4" "$nk/rootfs.ext4"
@@ -979,21 +979,20 @@ sudo cp "/var/lib/burner/images/$IMG/init" "$nk/init"
 [ -f "/var/lib/burner/images/$IMG/defaults.toml" ] && sudo cp "/var/lib/burner/images/$IMG/defaults.toml" "$nk/"
 nks=0
 if sudo mount -o loop "$nk/rootfs.ext4" "$T/nkmnt"; then
-    # only real dirs: an absolute /sbin link would lead to the host's
-    for dir in sbin usr/sbin; do
-        f=$T/nkmnt/$dir/burner-init
-        [ ! -L "$T/nkmnt/$dir" ] && [ -f "$f" ] && [ ! -L "$f" ] \
-          && sudo sed -i 's#-N16 /dev/urandom#-N16 /nonexistent/urandom#' "$f" && nks=$((nks + 1))
-    done
+    # only a real dir: a link would lead to the host's
+    if [ ! -L "$T/nkmnt/usr" ] && [ ! -L "$T/nkmnt/usr/local" ] && [ ! -L "$T/nkmnt/usr/local/sbin" ]; then
+        printf '#!/bin/sh\nfor a; do [ "$a" = /dev/urandom ] && exit 1; done\nexec /usr/bin/od "$@"\n' > "$T/nk.od"
+        sudo mkdir -p "$T/nkmnt/usr/local/sbin" && sudo install -m 0755 "$T/nk.od" "$T/nkmnt/usr/local/sbin/od" && nks=1
+    fi
     sudo umount "$T/nkmnt"
 fi
 sudo burner run --img "$IMG-nokey" --ttl 60s --json-fd 2 -- 'echo out; echo err >&2' </dev/null >"$T/nk.out" 2>"$T/nk.err"; rk=$?
 sudo rm -rf "$nk"
-[ "$nks" -gt 0 ] && [ "$rk" = 125 ] && jq_is "$(tail -n 1 "$T/nk.err")" '.result.outcome == "sandbox_error" and .errors[0].kind == "sandbox"' \
+[ "$nks" = 1 ] && [ "$rk" = 125 ] && jq_is "$(tail -n 1 "$T/nk.err")" '.result.outcome == "sandbox_error" and .errors[0].kind == "sandbox"' \
   && grep -qx "burner: the key for stderr's frames couldn't be read from /dev/urandom" "$T/nk.out" \
   && ! grep -qx 'out\|err' "$T/nk.out" "$T/nk.err" && ! grep -q 'BURNER-' "$T/nk.out" "$T/nk.err" \
   && ok "no key for stderr's frames: 125, sandbox_error before the job, nothing of the job's" \
-  || bad "no key for stderr's frames" "sed=$nks rc=$rk out=$(head -c 200 "$T/nk.out" | tr '\n' '|') err=$(head -c 400 "$T/nk.err" | tr '\n' '|')"
+  || bad "no key for stderr's frames" "od=$nks rc=$rk out=$(head -c 200 "$T/nk.out" | tr '\n' '|') err=$(head -c 400 "$T/nk.err" | tr '\n' '|')"
 
 # 39 the run log keeps refused runs: an unknown image shows as refused
 sudo burner run --img nope -- true </dev/null >/dev/null 2>&1; rn=$?
