@@ -15,6 +15,8 @@ SMALL=(--cpus 1 --mem 512)
 pass=0; fail=0
 ok()  { echo "PASS  $1"; pass=$((pass+1)); }
 bad() { echo "FAIL  $1  ($2)"; fail=$((fail+1)); }
+# the outcome in a --status-fd 2 line, the last one of FILE
+st() { tail -n 1 "$1" | grep -o '"outcome":"[a-z_]*"' | cut -d'"' -f4; }
 clean_state() {
     sleep 1
     [ -z "$(sudo ls /var/lib/burner/jail/firecracker/ 2>/dev/null)" ] && [ -z "$(sudo ls /run/burner/vms/ 2>/dev/null)" ] \
@@ -486,7 +488,6 @@ else
               || after="$after $c$i=$r:$(st "$T/smp.err"):$(printf '%s' "$o" | tr '\n' '|')"
         done
     done
-    st() { tail -n 1 "$1" | grep -o '"outcome":"[a-z_]*"' | cut -d'"' -f4; }
     [ "$r1" = 125 ] && [ "$(st "$T/off.err")" = poweroff ] && grep -q 'powered the VM off' "$T/off.err" \
       && [ "$(tar -xOf "$T/off.tar" out/f 2>/dev/null)" = kept ] && [ "$(tar -xOf "$T/off.tar" log.txt 2>/dev/null)" = before ] \
       && [ "$r2" = 125 ] && [ "$(st "$T/halt.err")" = poweroff ] \
