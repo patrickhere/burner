@@ -2498,6 +2498,22 @@ mod tests {
         assert_eq!(guest_fail("job").0, RunOutcome::SandboxError);
     }
 
+    /// the boot line's loglevel=1 still lets KERN_EMERG onto the console,
+    /// so guest init takes the console's loglevel to 0 before BEGIN, after
+    /// the key line, on the path every job takes
+    #[test]
+    fn no_kernel_message_reaches_the_frames_console() {
+        let init = include_str!("../../../guest/init");
+        let begin = init
+            .find("        echo \"BURNER-$token-BEGIN\"\n")
+            .expect("the job's BEGIN");
+        let key = init.find("printf 'BURNER-%s-KEY ").expect("the key line");
+        let quiet = init
+            .find("echo '0 4 0 7' > /proc/sys/kernel/printk")
+            .expect("console loglevel 0");
+        assert!(key < quiet && quiet < begin, "{key} {quiet} {begin}");
+    }
+
     #[test]
     fn guest_limits() {
         assert_eq!(guest_limit(10), 5);

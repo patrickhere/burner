@@ -961,6 +961,13 @@ run_job() {
             [ -n "$jobns" ] && [ -n "$pidns" ] && reach=own
             printf 'BURNER-%s-KEY %s %s\n' "$token" "$fkey" "$reach"
         fi
+        # no kernel message on the console from here: one printed from
+        # another cpu lands between the bytes of a frame and cuts it, and
+        # one between frames is stdout. loglevel=1 on the command line still
+        # lets KERN_EMERG through (a soft lockup's BUG line), and in unit
+        # mode systemd-sysctl can have raised it. dmesg -n can't go under 1,
+        # the sysctl can. they still go to the kernel's log
+        echo '0 4 0 7' > /proc/sys/kernel/printk 2>/dev/null
         echo "BURNER-$token-BEGIN"
         # the serial console is slow (nested virt), so only the first 64K goes out live.
         # the log goes back on the result disk and the host prints the rest
