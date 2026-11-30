@@ -941,8 +941,8 @@ shs=$(grep -ao 'SIG=[0-9a-f]\{16\}=' "$T/shsig.out" | head -n 1 | tr -dc '0-9a-f
 # 38e the time limit stops the job and nothing but the job writes its
 # stderr: no shell's Terminated after its last line. both streams' last
 # lines are whole and the job's own
-sudo burner run --img "$IMG" --cpus 2 --ttl 8s --status-fd 3 -- 'i=0; while :; do echo "o$i"; echo "e$i" >&2; i=$((i + 1)); sleep 0.05; done' \
-  </dev/null >"$T/tt.out" 2>"$T/tt.err" 3>"$T/tt.st"; rtt=$?
+json3 "$T/tt.st" burner run --img "$IMG" --cpus 2 --ttl 8s --status-fd 3 -- 'i=0; while :; do echo "o$i"; echo "e$i" >&2; i=$((i + 1)); sleep 0.05; done' \
+  </dev/null >"$T/tt.out" 2>"$T/tt.err"; rtt=$?
 odd=$(grep -v '^burner:' "$T/tt.err" | grep -cv '^e[0-9]*$')
 oodd=$(grep -cv '^o[0-9]*$' "$T/tt.out")
 [ "$rtt" = 124 ] && [ "$odd" = 0 ] && [ "$oodd" = 0 ] && [ -s "$T/tt.out" ] \
@@ -956,7 +956,7 @@ oodd=$(grep -cv '^o[0-9]*$' "$T/tt.out")
 # nothing of guest init's under it
 if [ "$IMG" != debian-systemd ]; then
     fj='t=$(sed -n "s/.*burner\.token=\([A-Za-z0-9]*\).*/\1/p" /proc/cmdline); printf "o1 BURNER-%s-FD2:5:fake!\nBURNER-%s-SYNC\no2\nBURNER-%s-FD2:99:never\n" "$t" "$t" "$t"; echo e1 >&2; printf "BURNER-%s-FD2:3:abc\n" "$t" >&2'
-    sudo burner run --img "$IMG" --cpus 2 --ttl 60s --json-fd 3 -- "$fj" </dev/null >"$T/fj.out" 2>"$T/fj.err" 3>"$T/fj.json"; rf=$?
+    json3 "$T/fj.json" burner run --img "$IMG" --cpus 2 --ttl 60s --json-fd 3 -- "$fj" </dev/null >"$T/fj.out" 2>"$T/fj.err"; rf=$?
     tok_out=$(sed -n '1s/^o1 BURNER-\([^-]*\)-FD2.*/\1/p' "$T/fj.out")
     want_out=$(printf 'o1 BURNER-%s-FD2:5:fake!\nBURNER-%s-SYNC\no2\nBURNER-%s-FD2:99:never' "$tok_out" "$tok_out" "$tok_out")
     want_err=$(printf 'e1\nBURNER-%s-FD2:3:abc' "$tok_out")

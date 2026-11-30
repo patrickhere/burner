@@ -17,6 +17,9 @@ bad() { echo "FAIL  $1  ($2)"; fail=$((fail+1)); }
 st() { tail -n 1 "$1" | grep -o '"outcome":"[a-z_]*"' | cut -d'"' -f4; }
 one() { tr '\n' ' ' < "$1" | tail -c 300; }
 run() { sudo burner run --img "$IMG" "$@" </dev/null; }
+# sudo closes every fd past 2, so --json-fd 3 gets its fd from a root shell
+# that opens it and runs the command: run3 FILE ARGS...
+run3() { local j=$1; shift; sudo sh -c 'j=$1; shift; exec "$@" 3>"$j"' sh "$j" burner run --img "$IMG" "$@" </dev/null; }
 
 # 1 pid 1 is systemd and the boot got all the way: running, not degraded
 out=$(run --ttl 60s -- 'cat /proc/1/comm; systemctl is-system-running --wait; systemctl --failed --no-legend --plain' 2>&1); rc=$?
@@ -85,7 +88,7 @@ done
 # warning that says it's the guest's word, and the output one, since it
 # printed live
 swap='printf "#!/bin/sh\ncase \"\$1\" in list-jobs) echo \"1 reboot.target start waiting\" ;; *) exec /usr/bin/systemctl \"\$@\" ;; esac\n" > /usr/local/bin/systemctl; chmod +x /usr/local/bin/systemctl; echo swapped'
-run --cpus 2 --ttl 60s --json-fd 3 -- "$swap" 3>"$T/swap.json" >/dev/null 2>"$T/swap.err"; rc=$?
+run3 "$T/swap.json" --cpus 2 --ttl 60s --json-fd 3 -- "$swap" >/dev/null 2>"$T/swap.err"; rc=$?
 j=$(cat "$T/swap.json")
 printf '%s' "$j" | jq -e '(.result.outcome == "exited" and .result.rc == 0) or
     (.result.outcome == "reboot" and ([.warnings[] | select(.kind == "result" and (.message | test("guest.s word")))] | length) == 1)' >/dev/null \
