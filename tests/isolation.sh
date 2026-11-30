@@ -942,7 +942,7 @@ shs=$(grep -ao 'SIG=[0-9a-f]\{16\}=' "$T/shsig.out" | head -n 1 | tr -dc '0-9a-f
 # 38e the time limit stops the job and nothing but the job writes its
 # stderr: no shell's Terminated after its last line. both streams' last
 # lines are whole and the job's own
-json3 "$T/tt.st" burner run --img "$IMG" --cpus 2 --ttl 8s --status-fd 3 -- 'i=0; while :; do echo "o$i"; echo "e$i" >&2; i=$((i + 1)); sleep 0.05; done' \
+json3 "$T/tt.st" burner run --img "$IMG" --cpus 2 --ttl 10s --status-fd 3 -- 'i=0; while :; do echo "o$i"; echo "e$i" >&2; i=$((i + 1)); sleep 0.05; done' \
   </dev/null >"$T/tt.out" 2>"$T/tt.err"; rtt=$?
 odd=$(grep -v '^burner:' "$T/tt.err" | grep -cv '^e[0-9]*$')
 oodd=$(grep -cv '^o[0-9]*$' "$T/tt.out")
@@ -961,10 +961,10 @@ if [ "$IMG" != debian-systemd ]; then
     tok_out=$(sed -n '1s/^o1 BURNER-\([^-]*\)-FD2.*/\1/p' "$T/fj.out")
     want_out=$(printf 'o1 BURNER-%s-FD2:5:fake!\nBURNER-%s-SYNC\no2\nBURNER-%s-FD2:99:never' "$tok_out" "$tok_out" "$tok_out")
     want_err=$(printf 'e1\nBURNER-%s-FD2:3:abc' "$tok_out")
-    pj=$(sudo burner run --img "$IMG" --ttl 60s -- 'while umount /proc 2>/dev/null; do :; done; mount -t proc proc /proc 2>/dev/null; for p in /proc/[0-9]*; do tr "\0" " " < "$p/cmdline"; echo; done; ls /proc/1/root/result 2>&1' </dev/null 2>&1)
+    pj=$(sudo burner run --img "$IMG" --ttl 60s -- 'while umount /proc 2>/dev/null; do :; done; mount -t proc proc /proc 2>/dev/null; for p in /proc/[0-9]*; do tr "\0" " " < "$p/cmdline"; echo; done; for p in /proc/[0-9]*; do [ -e "$p/root/result/proto" ] && echo "result-seen $p"; done; echo scanned' </dev/null 2>&1)
     [ "$rf" = 0 ] && [ -n "$tok_out" ] && [ "$(cat "$T/fj.out")" = "$want_out" ] && [ "$(cat "$T/fj.err")" = "$want_err" ] \
       && jq_is "$(cat "$T/fj.json")" '([.warnings[] | select(.kind == "output")] == []) and .result.output.stderr_live_bytes == .result.output.stderr_bytes' \
-      && ! printf '%s' "$pj" | grep -q 'burner-init stage2\|head 65536' && printf '%s' "$pj" | grep -q 'No such file' \
+      && ! printf '%s' "$pj" | grep -q 'burner-init stage2\|head 65536\|result-seen' && printf '%s' "$pj" | grep -qx scanned \
       && ok "frames the job writes with the token are its stdout, and its /proc has nothing of init's under it" \
       || bad "the job's forged frames" "rc=$rf $(head -c 300 "$T/fj.out" | tr '\n' '|') err=$(head -c 200 "$T/fj.err" | tr '\n' '|') $(head -c 300 "$T/fj.json") proc=$(printf '%s' "$pj" | head -c 300 | tr '\n' '|')"
 fi
