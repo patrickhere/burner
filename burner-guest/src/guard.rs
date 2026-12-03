@@ -501,30 +501,149 @@ mod linux {
     /// pid 1, before systemd: the halt filter on this process, which CMD and
     /// all it starts keep, and a watcher for it. no filter, CMD as it was
     pub fn halt_watch(cmd: &[OsString]) -> ExitCode {
-        let Some((notif, _)) = this_program(Watch::Halt).and_then(|p| install(&filter(p))) else {
-            return exec(cmd);
-        };
-        // SAFETY: this process has one thread, so the child can go on in
-        // rust as it is. a fork that fails leaves no one to answer, and a
-        // halt fails with ENOSYS
-        if unsafe { libc::fork() } == 0 {
-            // the watcher runs as @burner-halt-watch: systemd-shutdown
-            // spares a root process whose argv[0] starts with @ when it
-            // kills everything before its own reboot(2), which is a halt
-            // when systemd was asked for one
-            // SAFETY: our fd, kept open across the exec
-            unsafe { libc::fcntl(notif, libc::F_SETFD, 0) };
-            if let Some(me) = std::env::args_os().next() {
-                let _ = std::process::Command::new(me)
-                    .arg0("@burner-halt-watch")
-                    .args(["halt-watch", "--listener", &notif.to_string()])
-                    .exec();
-            }
-            watch_halts(notif);
-            // SAFETY: the watcher's end
-            unsafe { libc::_exit(0) }
+        if let Some(p) = this_program(Watch::Halt) {
+            hand_off(&filter(p), be_the_watcher);
         }
         exec(cmd)
+    }
+
+    /// the watcher runs as @burner-halt-watch: systemd-shutdown spares a
+    /// root process whose argv[0] starts with @ when it kills everything
+    /// before its own reboot(2), which is a halt when systemd was asked for
+    /// one
+    fn be_the_watcher(notif: i32) {
+        // SAFETY: our fd, kept open across the exec
+        unsafe { libc::fcntl(notif, libc::F_SETFD, 0) };
+        if let Some(me) = std::env::args_os().next() {
+            let _ = std::process::Command::new(me)
+                .arg0("@burner-halt-watch")
+                .args(["halt-watch", "--listener", &notif.to_string()])
+                .exec();
+        }
+        watch_halts(notif);
+    }
+
+    /// forks WATCHER first, then puts PROG on this process and sends the
+    /// watcher the listener: true when the filter is on. a socketpair or
+    /// fork that fails, or a filter that won't go on, leaves this process
+    /// unfiltered, and the watcher reads EOF and exits without one. the
+    /// only step after the install is the send on a fresh socketpair whose
+    /// other end is waiting: if that fails a halt gets ENOSYS, as with a
+    /// watcher that's gone. the listener is never left open here, so CMD
+    /// can't hold one nobody reads, which would hang every halt
+    pub(super) fn hand_off(prog: &[libc::sock_filter], watcher: fn(i32)) -> bool {
+        let mut sv = [0i32; 2];
+        // SAFETY: a pair of fds for us, closed on exec
+        let r = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                sv.as_mut_ptr(),
+            )
+        };
+        if r != 0 {
+            return false;
+        }
+        let [mine, theirs] = sv;
+        // SAFETY: this process has one thread, so the child can go on in
+        // rust as it is
+        match unsafe { libc::fork() } {
+            -1 => {
+                // SAFETY: our two fds
+                unsafe {
+                    libc::close(mine);
+                    libc::close(theirs);
+                }
+                return false;
+            }
+            0 => {
+                // SAFETY: our copy of the parent's end, so its close is EOF
+                unsafe { libc::close(mine) };
+                if let Some(notif) = receive_fd(theirs) {
+                    // SAFETY: our fd, done with
+                    unsafe { libc::close(theirs) };
+                    watcher(notif);
+                }
+                // SAFETY: the watcher's end
+                unsafe { libc::_exit(0) }
+            }
+            _ => {}
+        }
+        // SAFETY: the watcher's end, which it has its own copy of
+        unsafe { libc::close(theirs) };
+        let Some((notif, _)) = install(prog) else {
+            // SAFETY: our fd
+            unsafe { libc::close(mine) };
+            return false;
+        };
+        send_fd(mine, notif);
+        // SAFETY: our fds: the watcher's copy of the listener is in flight
+        // or in its hands
+        unsafe {
+            libc::close(notif);
+            libc::close(mine);
+        }
+        true
+    }
+
+    /// room for a cmsghdr and one fd, u64s for the alignment
+    type Control = [u64; 4];
+
+    fn header(iov: &mut libc::iovec, control: &mut Control) -> libc::msghdr {
+        // SAFETY: a zeroed msghdr, then ours
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = std::mem::size_of::<Control>() as _;
+        msg
+    }
+
+    fn send_fd(sock: i32, fd: i32) {
+        let (mut byte, mut control) = (0u8, Control::default());
+        let mut iov = libc::iovec {
+            iov_base: (&mut byte as *mut u8).cast(),
+            iov_len: 1,
+        };
+        let mut msg = header(&mut iov, &mut control);
+        // SAFETY: one SCM_RIGHTS header in a buffer that fits it
+        unsafe {
+            msg.msg_controllen = libc::CMSG_SPACE(4) as _;
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(4) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<i32>(), fd);
+            libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL);
+        }
+    }
+
+    /// the fd on SOCK, closed on exec, or None at EOF
+    fn receive_fd(sock: i32) -> Option<i32> {
+        let (mut byte, mut control) = (0u8, Control::default());
+        let mut iov = libc::iovec {
+            iov_base: (&mut byte as *mut u8).cast(),
+            iov_len: 1,
+        };
+        let mut msg = header(&mut iov, &mut control);
+        loop {
+            // SAFETY: a msghdr whose buffers we own
+            let n = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if n != 1 {
+                return None;
+            }
+            // SAFETY: the header the kernel filled, if any: only hand_off
+            // writes to this socketpair, and only SCM_RIGHTS
+            unsafe {
+                let c = libc::CMSG_FIRSTHDR(&msg);
+                return (!c.is_null())
+                    .then(|| std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<i32>()));
+            }
+        }
     }
 
     /// a halt the kernel would let through (pid 1's pid and user namespace,
@@ -1052,6 +1171,221 @@ mod tests {
             (verdict as char, answer as char),
             ('v', 'o'),
             "the call left the kernel while the watcher had it"
+        );
+    }
+
+    /// F in a child of its own: the code it exits with, or None if it
+    /// didn't exit by itself within 10s
+    #[cfg(target_os = "linux")]
+    fn in_a_child(f: impl FnOnce() -> i32) -> Option<i32> {
+        use std::time::{Duration, Instant};
+        // SAFETY: the child runs F and exits
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let code = f();
+            // SAFETY: the child's end
+            unsafe { libc::_exit(code) }
+        }
+        let t = Instant::now();
+        let mut st = 0;
+        // SAFETY: waits on our child
+        while unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) } != pid {
+            if t.elapsed() > Duration::from_secs(10) {
+                // SAFETY: our child
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, &mut st, 0);
+                }
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        libc::WIFEXITED(st).then(|| libc::WEXITSTATUS(st))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn seccomp_mode() -> Option<String> {
+        let st = std::fs::read_to_string("/proc/self/status").ok()?;
+        st.lines()
+            .find_map(|l| l.strip_prefix("Seccomp:"))
+            .map(|v| v.trim().to_string())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn holds_a_listener() -> bool {
+        std::fs::read_dir("/proc/self/fd").is_ok_and(|d| {
+            d.flatten().any(|e| {
+                std::fs::read_link(e.path())
+                    .is_ok_and(|l| l.to_string_lossy().contains("seccomp notify"))
+            })
+        })
+    }
+
+    /// the watcher's exit code, or None if there's no child left
+    #[cfg(target_os = "linux")]
+    fn the_watcher_s_exit() -> Option<i32> {
+        let mut st = 0;
+        // SAFETY: waits on any child of ours
+        if unsafe { libc::waitpid(-1, &mut st, 0) } < 0 {
+            return None;
+        }
+        Some(if libc::WIFEXITED(st) {
+            libc::WEXITSTATUS(st)
+        } else {
+            128
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn never_called(_: i32) {
+        // SAFETY: the watcher's end
+        unsafe { libc::_exit(9) }
+    }
+
+    /// a halt-shaped call gets EXDEV from here, anything else EBADMSG
+    #[cfg(target_os = "linux")]
+    fn answer_one(notif: i32) {
+        let mut p = libc::pollfd {
+            fd: notif,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: a pollfd, a seccomp_notif and a response we own, on our fd
+        unsafe {
+            if libc::poll(&mut p, 1, 5000) != 1 {
+                libc::_exit(7)
+            }
+            let mut req: libc::seccomp_notif = std::mem::zeroed();
+            if libc::ioctl(notif, libc::SECCOMP_IOCTL_NOTIF_RECV, &mut req) != 0 {
+                libc::_exit(8)
+            }
+            let halt =
+                i64::from(req.data.nr) == libc::SYS_reboot && req.data.args[2] as u32 == HALT;
+            let mut r = libc::seccomp_notif_resp {
+                id: req.id,
+                val: 0,
+                error: -(if halt { libc::EXDEV } else { libc::EBADMSG }),
+                flags: 0,
+            };
+            libc::ioctl(notif, libc::SECCOMP_IOCTL_NOTIF_SEND, &mut r);
+        }
+    }
+
+    /// the watcher has the listener and answers a halt, and this process,
+    /// which goes on to exec CMD, holds no listener of its own. in a user
+    /// namespace of its own the call can't halt the machine if the filter
+    /// let it through: it would get EPERM
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_watcher_gets_the_listener_and_cmd_none() {
+        let prog = linux::filter(this_program(Watch::Halt).unwrap());
+        let code = in_a_child(move || {
+            // SAFETY: this process's own namespaces and flags
+            unsafe {
+                if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                    return 2;
+                }
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+            }
+            if !linux::hand_off(&prog, answer_one) {
+                return 3;
+            }
+            if holds_a_listener() {
+                return 4;
+            }
+            if seccomp_mode().as_deref() != Some("2") {
+                return 5;
+            }
+            // SAFETY: a halt the filter hands on, refused here if it doesn't
+            let r = unsafe { libc::syscall(libc::SYS_reboot, MAGIC1, MAGIC2[0], HALT, 0) };
+            let e = std::io::Error::last_os_error().raw_os_error();
+            if r != -1 || e != Some(libc::EXDEV) {
+                return 6;
+            }
+            match the_watcher_s_exit() {
+                Some(0) => 0,
+                Some(c) => c,
+                None => 10,
+            }
+        });
+        assert_eq!(
+            code,
+            Some(0),
+            "2 no userns, 3 not on, 4 a listener here, 5 no filter, 6 the halt wasn't answered, 7 or 8 the watcher got nothing, 10 no watcher"
+        );
+    }
+
+    /// a filter that won't go on: none on this process, and no watcher
+    /// called or left
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_filter_that_won_t_go_on_leaves_no_filter_and_no_watcher() {
+        let code = in_a_child(|| {
+            // SAFETY: this process's own flag
+            unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+            // an empty program: EINVAL
+            if linux::hand_off(&[], never_called) {
+                return 2;
+            }
+            if seccomp_mode().as_deref() != Some("0") {
+                return 3;
+            }
+            if !matches!(the_watcher_s_exit(), None | Some(0)) {
+                return 4;
+            }
+            if the_watcher_s_exit().is_some() {
+                return 5;
+            }
+            0
+        });
+        assert_eq!(
+            code,
+            Some(0),
+            "2 said on, 3 a filter, 4 the watcher was called, 5 more than one child"
+        );
+    }
+
+    /// a fork that fails: no filter, so no halt is left without a watcher.
+    /// the fork fails here by RLIMIT_NPROC, which root doesn't keep to, so
+    /// the child is nobody first
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fork_that_fails_leaves_no_filter() {
+        // SAFETY: geteuid can't fail
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("a_fork_that_fails_leaves_no_filter: needs root to be nobody, skipped");
+            return;
+        }
+        let prog = linux::filter(this_program(Watch::Halt).unwrap());
+        let code = in_a_child(move || {
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: this process's own flag, ids and limit
+            unsafe {
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+                if libc::setresuid(65534, 65534, 65534) != 0
+                    || libc::setrlimit(libc::RLIMIT_NPROC, &none) != 0
+                {
+                    return 2;
+                }
+            }
+            if linux::hand_off(&prog, never_called) {
+                return 3;
+            }
+            if seccomp_mode().as_deref() != Some("0") {
+                return 4;
+            }
+            if the_watcher_s_exit().is_some() {
+                return 5;
+            }
+            0
+        });
+        assert_eq!(
+            code,
+            Some(0),
+            "2 couldn't be nobody, 3 said on, 4 a filter, 5 a watcher"
         );
     }
 
