@@ -54,7 +54,9 @@ fn the_job_starts_with_default_signals() {
     let o = run("yes | head -n 1", true);
     assert_eq!((&o.stdout[..], &o.stderr[..]), (&b"y\n"[..], &b""[..]));
     if cfg!(target_os = "linux") {
-        let o = run("grep -E '^Sig(Ign|Blk):' /proc/self/status", true);
+        // exec, so grep reads its own status: busybox sh -c ignores
+        // SIGQUIT in a child it forks
+        let o = run("exec grep -E '^Sig(Ign|Blk):' /proc/self/status", true);
         let s = String::from_utf8_lossy(&o.stdout);
         assert_eq!(s, "SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\n");
     }
