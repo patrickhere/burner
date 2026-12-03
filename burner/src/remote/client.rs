@@ -770,7 +770,7 @@ pub(super) fn finish_run_with_id(
         id,
         outcome: end.failed.as_ref().map(|(o, _)| *o),
     });
-    // the far end's summary named its own log: this one is kept here too
+    // the far end's summary named its own log: a copy is kept here too
     let logged = end
         .env
         .as_ref()
@@ -783,12 +783,8 @@ pub(super) fn finish_run_with_id(
         && let Some(i) = logged
         && !log_none(a)
     {
-        let local = if std::env::var("BURNER_HOST").is_ok_and(|h| !h.is_empty()) {
-            "burner -H local log"
-        } else {
-            "burner log"
-        };
-        eprintln!("burner: kept here too, {local} {i}");
+        let env_host = std::env::var("BURNER_HOST").is_ok_and(|h| !h.is_empty());
+        eprintln!("burner: {}", copy_kept(&i, env_host));
     }
     match (end.failed, end.env, end.raw) {
         (Some((outcome, f)), _, _) => {
@@ -1143,10 +1139,33 @@ impl Spool {
     }
 }
 
+/// where the copy of the far end's log is read here. with BURNER_HOST set a
+/// plain `burner log` would ask that host, so the line says `-H local`
+fn copy_kept(id: &str, env_host: bool) -> String {
+    let log = if env_host {
+        "burner -H local log"
+    } else {
+        "burner log"
+    };
+    format!("a copy of the far end's log is kept here too, as {log} {id}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn the_copy_line_says_what_was_kept() {
+        assert_eq!(
+            copy_kept("burner-5e5f984a3e80", false),
+            "a copy of the far end's log is kept here too, as burner log burner-5e5f984a3e80"
+        );
+        assert_eq!(
+            copy_kept("burner-5e5f984a3e80", true),
+            "a copy of the far end's log is kept here too, as burner -H local log burner-5e5f984a3e80"
+        );
+    }
 
     fn conn(addrs: &[&str], configured: bool) -> Conn {
         Conn {

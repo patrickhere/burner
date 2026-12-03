@@ -31,6 +31,7 @@
 - a command stopped at its time limit got a `Terminated` line at the end of its output that it never wrote, from guest init's shell around it. that line goes nowhere now
 - a kernel message printed while the command ran (anything at KERN_EMERG, like a soft lockup's `BUG:` line) went into its output, in the middle of a line if it came at the wrong moment. guest init keeps the kernel off the console from the command's start on alpine, debian and docker, and the lines are still in `dmesg`. on debian-systemd KERN_EMERG still gets through, since the kernel's halt line is how burner sees a `poweroff -f` end the VM there. the soft lockup detector is off in every VM: on nested virt it only went off on an idle vcpu
 - with `--json` or `--result tar` a line of stdout and one of stderr could mix bytes on a VM with 2 or more vcpus. guest init puts each line on the console in one write, and burner writes both streams in the order they came (#11)
+- `-H`: the line after a run says what it kept, `a copy of the far end's log is kept here too, as burner log ID`, and a shell no longer says `mini via mini` when the host's address is its own name (#13)
 things to know:
 
 - 0.3.x images keep working, as guest protocol 1: one merged stream, `--user` refused, and `--report` gets the network part with a line saying the rest wasn't looked at. `burner setup` on a mac, or `sudo burner setup alpine` (and `debian`) on linux, gets this release's. get.sh brings them up on an upgrade

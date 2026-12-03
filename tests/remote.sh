@@ -88,10 +88,10 @@ printf '[127.0.0.1]:%s %s\n' "$P1" "$key" "$P2" "$key" "$P3" "$key" > "$T/known_
 printf '[127.0.0.1]:%s %s\n' "$P1" "$other" > "$T/bad_known_hosts"
 : > "$T/empty_known_hosts"
 cat > "$T/ssh_config" <<EOF
-Host lo nokey badkey nosudo partsudo down
+Host lo mini nokey badkey nosudo partsudo down
     HostName 127.0.0.1
     User $ME
-Host lo nokey badkey
+Host lo mini nokey badkey
     Port $P1
 Host nosudo
     Port $P2
@@ -308,6 +308,11 @@ connect_timeout = "1s"
 
 [hosts.fake]
 addrs = ["lo"]
+burner = "$T/fake-burner"
+
+# the name ssh knows it by, as a Host entry in ssh config
+[hosts.mini]
+addrs = ["mini"]
 burner = "$T/fake-burner"
 
 [hosts.nosudo]
@@ -536,14 +541,15 @@ rc=$(cat "$T/int.rc")
 # resize, the far end's exit code, and ~. getting out of a far end that hangs
 drive 'expect fake# ;; send hello\r ;; expect got:hello ;; send osc\r ;; expect osc-done ;; size 40 120 ;; wait 0.5 ;; send size\r ;; expect 40 120 ;; send exit 7\r' -- "$B" -H fake shell > "$T/d1"
 d1=$(cat "$T/d1")
+grep -aq '^burner: fake via lo'$'\r''$' "$T/pty.log"; via=$?
 grep -q $'\033]' "$T/pty.log"; leaked=$?
 drive 'expect fake# ;; send hang\r ;; wait 1 ;; send \r~.' -- "$B" -H fake shell > "$T/d2"
 d2=$(cat "$T/d2")
 case $d1 in "EXIT 7 "*OK) e1=ok ;; *) e1=no ;; esac
 case $d2 in "EXIT 0 "*OK) e2=ok ;; *) e2=no ;; esac
-[ "$e1" = ok ] && [ "$leaked" = 1 ] && [ "$e2" = ok ] && grep -q "left the shell, the VM on fake stops with it" "$T/pty.log" \
+[ "$e1" = ok ] && [ "$leaked" = 1 ] && [ "$e2" = ok ] && [ "$via" = 0 ] && grep -q "left the shell, the VM on fake stops with it" "$T/pty.log" \
   && ok "shell: keys, filter, resize, exit code, and ~. out of a hung far end" \
-  || bad "shell on the stand-in" "$d1 / $d2 leaked=$leaked"
+  || bad "shell on the stand-in" "$d1 / $d2 leaked=$leaked via=$via"
 
 # F20 doctor and burner hosts
 "$B" -H fake doctor >"$T/doc" 2>&1; rd=$?
@@ -551,7 +557,7 @@ case $d2 in "EXIT 0 "*OK) e2=ok ;; *) e2=no ;; esac
 "$B" --json hosts >"$T/hosts.json" 2>&1
 [ "$rd" = 0 ] && grep -q "fake's own doctor" "$T/doc" && grep -q '  | ok    fake' "$T/doc" \
   && [ "$rh" = 0 ] && grep -q "^lo .*192.0.2.1 (" "$T/hosts" && grep -q "lo (0 ms)\|lo ([0-9]* ms)" "$T/hosts" \
-  && json_is 'len(d["result"]["hosts"]) == 8' < "$T/hosts.json" \
+  && json_is 'len(d["result"]["hosts"]) == 9' < "$T/hosts.json" \
   && ok "doctor over -H, burner hosts --check and --json" || bad "doctor and hosts" "doctor=$rd hosts=$rh $(short "$T/doc")"
 
 # D1 what runs on the host itself says how, for that host's OS: no sudo on
@@ -625,7 +631,7 @@ printf '\n[hosts.fake2]\naddrs = ["lo"]\nburner = "%s"\n' "$T/fake2-burner" >> "
 "$B" log --list --json >"$T/cl.json" 2>/dev/null
 "$B" log burner-feedfacecafe --json >"$T/f2.json" 2>/dev/null; rj=$?
 "$B" log burner-feedfacecafe >"$T/f2.txt" 2>/dev/null; rt=$?
-[ "$rc" = 0 ] && [ "$rcn" = 0 ] && grep -q '^burner: kept here too, burner log burner-feedfacecafe$' "$T/e.f2" && ! grep -q 'kept here too' "$T/e.f2n"
+[ "$rc" = 0 ] && [ "$rcn" = 0 ] && grep -q "^burner: a copy of the far end's log is kept here too, as burner log burner-feedfacecafe$" "$T/e.f2" && ! grep -q 'kept here too' "$T/e.f2n"
 s1=$?
 python3 -I - "$T" "$copies" "$rj" "$rt" <<'PY'
 import json, os, stat, sys
@@ -743,6 +749,13 @@ rm -f "$T/fake-v2"
   && ok "protocol 2 over -H: an old far end gets 1: and no merge, --report stops there; a 0.4 one keeps 2:" \
   || bad "protocol 2 over -H" "r1=$r1 r2=$r2 r3=$r3 $(short "$T/p1") / $(short "$T/p2.e") / $(short "$T/p3")"
 
+# F19b a host whose address is its own name says the name once
+drive 'expect fake# ;; send exit 0\r' -- "$B" -H mini shell > "$T/d3"
+d3=$(cat "$T/d3")
+case $d3 in "EXIT 0 "*OK) e3=ok ;; *) e3=no ;; esac
+[ "$e3" = ok ] && grep -aq '^burner: mini'$'\r''$' "$T/pty.log" && ! grep -aq 'mini via' "$T/pty.log" \
+  && ok "shell: no 'mini via mini'" || bad "shell's host line" "$d3 $(grep -a '^burner: mini' "$T/pty.log" | head -n 1)"
+
 if [ "$FAKE_ONLY" = 1 ]; then
     echo "---- $pass passed, $fail failed"
     [ "$fail" = 0 ]
@@ -833,11 +846,13 @@ drive 'expect # ;; send echo hi$((40+2))\r ;; expect hi42 ;; size 33 77 ;; wait 
 d1=$(cat "$T/d1")
 drive 'expect # ;; send \r~.' -- "$B" -H lo shell > "$T/d2"
 d2=$(cat "$T/d2")
+# lo's first address doesn't answer: said once, and lo isn't said twice
+grep -aq '^burner: lo (192\.0\.2\.1 ' "$T/pty.log"; tried=$?
 vms_gone; g=$?
 case $d1 in "EXIT 3 "*OK) e1=ok ;; *) e1=no ;; esac
 case $d2 in "EXIT 0 "*OK) e2=ok ;; *) e2=no ;; esac
-[ "$e1" = ok ] && [ "$e2" = ok ] && [ "$g" = 0 ] && ok "real: shell keys, resize, exit 3, ~. and the VM gone" \
-  || bad "real shell" "$d1 / $d2 gone=$g"
+[ "$e1" = ok ] && [ "$e2" = ok ] && [ "$g" = 0 ] && [ "$tried" = 0 ] && ok "real: shell keys, resize, exit 3, ~. and the VM gone" \
+  || bad "real shell" "$d1 / $d2 gone=$g tried=$tried"
 
 # R8 doctor over -H
 "$B" -H lo doctor >"$T/doc" 2>&1; rd=$?

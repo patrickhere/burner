@@ -25,6 +25,19 @@ use crate::run::record::{self, RunOutcome};
 use crate::run::{Escape, RunArgs};
 use crate::sys;
 
+/// the host and the address that answered, which is left off when it's the
+/// host's own name, then the addresses tried before it
+fn reached(name: &str, addr: &str, skipped: &[String]) -> String {
+    let mut s = name.to_string();
+    if addr != name {
+        s += &format!(" via {addr}");
+    }
+    if !skipped.is_empty() {
+        s += &format!(" ({})", skipped.join(", "));
+    }
+    s
+}
+
 /// keys for a far end that isn't taking them; past this they're dropped
 const TO_PTY_CAP: usize = 1 << 20;
 
@@ -147,16 +160,7 @@ pub fn shell(host: &Host, a: &RunArgs, config: &[String]) -> ExitCode {
         .iter()
         .map(|(a, why)| format!("{a} {why}"))
         .collect();
-    if skipped.is_empty() {
-        eprintln!("burner: {} via {}", host.name, c.pick.addr);
-    } else {
-        eprintln!(
-            "burner: {} via {} ({})",
-            host.name,
-            c.pick.addr,
-            skipped.join(", ")
-        );
-    }
+    eprintln!("burner: {}", reached(&host.name, &c.pick.addr, &skipped));
     let args = client::wrap_words(
         a,
         client::with_config(a.remote_argv(&c.nonce, false), config),
@@ -411,4 +415,24 @@ fn relay(
     }
     drop(master);
     ended
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reached;
+
+    #[test]
+    fn the_address_is_said_only_when_it_isn_t_the_host_s_name() {
+        assert_eq!(reached("mini", "10.1.0.81", &[]), "mini via 10.1.0.81");
+        assert_eq!(reached("mini", "mini", &[]), "mini");
+        let tried = ["192.0.2.1 timed out".to_string()];
+        assert_eq!(
+            reached("mini", "mini.lan", &tried),
+            "mini via mini.lan (192.0.2.1 timed out)"
+        );
+        assert_eq!(
+            reached("mini", "mini", &tried),
+            "mini (192.0.2.1 timed out)"
+        );
+    }
 }
