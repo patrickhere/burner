@@ -30,9 +30,10 @@ out=$(run --ttl 60s -- 'cat /proc/1/comm; systemctl is-system-running --wait; sy
 
 # 1b systemd took burner's own unit file as it is: nothing in the boot's log
 # about a line of it
-out=$(run --ttl 60s -- 'journalctl -b --no-pager -o cat | grep "burner\.service:[0-9]*:"' 2>&1); rc=$?
-[ "$rc" = 1 ] && [ -z "$out" ] && ok "the boot logs nothing about burner.service's own lines" \
-  || bad "burner.service lines" "rc=$rc $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+out=$(run --ttl 60s -- 'journalctl -b --no-pager -o cat > /tmp/j && [ -s /tmp/j ] || exit 2
+    grep "burner\.service:[0-9]*:" /tmp/j; echo end' 2>"$T/unitlog.err"); rc=$?
+[ "$rc" = 0 ] && [ "$out" = end ] && ok "the boot logs nothing about burner.service's own lines" \
+  || bad "burner.service lines" "rc=$rc $(echo "$out" | tr '\n' ' ' | tail -c 300) $(one "$T/unitlog.err")"
 
 # 2 nothing of systemd's in a run's output
 out=$(run -- 'printf abc' 2>"$T/abc.err" | od -An -c | tr -s ' '); rc=$?
