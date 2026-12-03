@@ -85,12 +85,14 @@ esac && ok "--in tar with a ../ member: rc $rc, $st" || bad "../ in --in tar" "r
 # longest has to be 16M or more, so it really grew, and under 256M: a 256M
 # string and the 128M one it's made from don't fit in a 256M VM, so getting
 # there would mean the cap didn't hold. where it stops between those depends
-# on what else the guest holds, so neither end is a matter of luck
-out=$(sudo burner run --img "$IMG" --mem 256 -- 'awk "BEGIN{s=\"x\"; for(;;){s=s s; printf \"len %d\\n\", length(s); fflush()}}"; echo after=$?' </dev/null 2>&1); rc=$?
+# on what else the guest holds, so neither end is a matter of luck. stdout
+# alone: the shell's "Killed" goes to stderr, and burner writes the two
+# streams from threads of their own, so merged it can land inside a line
+out=$(sudo burner run --img "$IMG" --mem 256 -- 'awk "BEGIN{s=\"x\"; for(;;){s=s s; printf \"len %d\\n\", length(s); fflush()}}"; echo after=$?' </dev/null 2>"$T/mbomb.err"); rc=$?
 mlen=$(echo "$out" | sed -n 's/^len \([0-9]*\)$/\1/p' | sort -n | tail -n 1)
 [ "${mlen:-0}" -ge 16777216 ] && [ "$mlen" -lt 268435456 ] && echo "$out" | grep -qE '^after=(137|1|2)$' && [ "$rc" = 0 ] \
   && ok "memory bomb contained (guest OOM at a ${mlen}-byte string, VM survived)" \
-  || bad "memory bomb" "rc=$rc longest=${mlen:-none} out=$(echo "$out" | tail -2 | tr '\n' ' ')"
+  || bad "memory bomb" "rc=$rc longest=${mlen:-none} out=$(echo "$out" | tail -2 | tr '\n' ' ') err=$(tail -c 200 "$T/mbomb.err" | tr '\n' ' ')"
 
 # 4 fork bomb + busy loops: a 1 vcpu VM's cgroup stays within 1 core and the run ends
 # by the TTL. a bomb that brings the guest kernel down ends it early with 125,
