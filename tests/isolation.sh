@@ -759,6 +759,8 @@ want=$(( $(seq 1 300000 | wc -c) + 5000001 ))
 OLD=/var/lib/burner/images/alpine031
 if [ -f "$OLD/rootfs.ext4" ]; then
     out=$(sudo burner run --img alpine031 -- 'echo out; echo err >&2' </dev/null 2>/dev/null); rc=$?
+    # its own init's /dev, without the links a 0.4 init makes
+    odev=$(sudo burner run --img alpine031 -- '[ -e /dev/fd ] && echo fd || echo nofd' </dev/null 2>/dev/null)
     sudo burner run --img alpine031 --user --json-fd 2 -- true </dev/null >/dev/null 2>"$T/old.err"; ru=$?
     kind=$(tail -n 1 "$T/old.err" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["errors"][0]["kind"])' 2>/dev/null)
     over=/var/lib/burner/images/alpine031-says2
@@ -771,11 +773,11 @@ if [ -f "$OLD/rootfs.ext4" ]; then
     sudo burner run --img alpine031-says2 --json-fd 2 -- true </dev/null >/dev/null 2>"$T/p2.err"; r3=$?
     k3=$(tail -n 1 "$T/p2.err" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["errors"][0]["kind"])' 2>/dev/null)
     sudo rm -rf "$over"
-    [ "$rc" = 0 ] && [ "$out" = "$(printf 'out\nerr')" ] && [ "$ru" = 2 ] && [ "$kind" = old_image ] \
+    [ "$rc" = 0 ] && [ "$out" = "$(printf 'out\nerr')" ] && [ "$odev" = nofd ] && [ "$ru" = 2 ] && [ "$kind" = old_image ] \
       && [ "$r2" = 125 ] && echo "$msg" | grep -q 'says protocol 3 but its init speaks 1' \
       && [ "$r3" = 2 ] && [ "$k3" = old_image ] && grep -q 'guest protocol 2' "$T/p2.err" \
       && ok "an image from before 0.4: merged as before, --user refused (old_image), a copy that says 3 fails 125, one that says 2 is refused" \
-      || bad "an image from before 0.4" "rc=$rc out=$out ru=$ru kind=$kind r2=$r2 msg=$msg r3=$r3 k3=$k3"
+      || bad "an image from before 0.4" "rc=$rc out=$out dev=$odev ru=$ru kind=$kind r2=$r2 msg=$msg r3=$r3 k3=$k3"
 else
     echo "SKIP  an image from before 0.4  (no $OLD on this box)"
 fi
@@ -1010,6 +1012,17 @@ seq 0 2999 | sed 's/.*/err-&-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy/' > "$T/km.want-er
 [ "$rkm" = 0 ] && cmp -s "$T/km.out" "$T/km.want-out" && cmp -s "$T/km.err" "$T/km.want-err" \
   && ok "kernel messages (level $kl) during the job stay off the console: both streams byte for byte" \
   || bad "kernel messages on the frames' console" "rc=$rkm out=$(wc -c < "$T/km.out")/$(wc -c < "$T/km.want-out") err=$(wc -c < "$T/km.err")/$(wc -c < "$T/km.want-err") last=$(tail -n 1 "$T/km.out") $(grep -av '^out-[0-9]*-x*$' "$T/km.out" | head -n 3 | tr '\n' '|') $(grep -av '^err-[0-9]*-y*$' "$T/km.err" | head -n 3 | tr '\n' '|')"
+
+# 38i /dev has what a normal boot links in it (#6): bash's process
+# substitution, /dev/fd as the job's own fds (7 here is open only in the
+# job), and stdin through /dev/stdin, as root and as --user
+dj='bash -c "cat <(echo ok)"; [ -L /dev/fd ] && [ -e /dev/stdin ] && [ -L /dev/stdout ] && [ -L /dev/stderr ] && echo links; exec 7</dev/null; [ -e /dev/fd/7 ] && echo own; echo hi | cat /dev/stdin'
+dr=$(sudo burner run --img "$IMG" -- "$dj" </dev/null 2>"$T/dev.err"); rd=$?
+du=$(sudo burner run --img "$IMG" --user -- "$dj" </dev/null 2>>"$T/dev.err"); ru=$?
+want=$(printf 'ok\nlinks\nown\nhi')
+[ "$rd" = 0 ] && [ "$dr" = "$want" ] && [ "$ru" = 0 ] && [ "$du" = "$want" ] \
+  && ok "/dev/fd, /dev/stdin, stdout and stderr: <(...) works, as root and --user" \
+  || bad "/dev's links" "rc=$rd,$ru root=$(echo "$dr" | tr '\n' '|') user=$(echo "$du" | tr '\n' '|') $(head -c 200 "$T/dev.err")"
 
 # 39 the run log keeps refused runs: an unknown image shows as refused
 sudo burner run --img nope -- true </dev/null >/dev/null 2>&1; rn=$?

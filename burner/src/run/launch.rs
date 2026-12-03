@@ -2605,6 +2605,30 @@ mod tests {
     }
 
     #[test]
+    fn every_dev_the_job_gets_has_fd_and_the_std_links() {
+        let init = include_str!("../../../guest/init");
+        let mount = "mount -t devtmpfs dev /dev 2>/dev/null\n";
+        let at: Vec<usize> = init.match_indices(mount).map(|(i, _)| i).collect();
+        assert_eq!(at.len(), 2, "stage 1's /dev and stage 2's");
+        for i in at {
+            let next = init[i + mount.len()..]
+                .lines()
+                .next()
+                .expect("a line after it");
+            assert_eq!(next.trim(), "dev_links", "after the mount at {i}");
+        }
+        let f = init.find("\ndev_links() {\n").expect("dev_links");
+        let body = &init[f..f + init[f..].find("\n}\n").expect("its end")];
+        assert!(body.contains("for l in fd:fd stdin:fd/0 stdout:fd/1 stderr:fd/2; do"));
+        assert!(body.contains(r#"ln -s "/proc/self/${l#*:}" "/dev/${l%%:*}""#));
+        assert!(body.contains(r#"[ -e "/dev/${l%%:*}" ] || [ -L "/dev/${l%%:*}" ] ||"#));
+        assert!(
+            f < init.find("\n    dev_links\n").expect("a call"),
+            "defined before stage 1 calls it"
+        );
+    }
+
+    #[test]
     fn guest_limits() {
         assert_eq!(guest_limit(10), 5);
         assert_eq!(guest_limit(60), 45);

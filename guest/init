@@ -170,6 +170,15 @@ left_running() {
     done
 }
 
+# the links a normal boot's udev or tmpfiles makes in /dev, which a bare
+# devtmpfs doesn't have: bash's <(...) opens /dev/fd/N. through /proc/self,
+# so they're each process's own in its own /proc. one already there stays
+dev_links() {
+    for l in fd:fd stdin:fd/0 stdout:fd/1 stderr:fd/2; do
+        [ -e "/dev/${l%%:*}" ] || [ -L "/dev/${l%%:*}" ] || ln -s "/proc/self/${l#*:}" "/dev/${l%%:*}" 2>/dev/null
+    done
+}
+
 # the inspector VM (--report): booted on the pristine image after the job's
 # VM stopped, with the job's scratch disk read-only. it lists what the job
 # left in the overlay's upper dir and writes that to its own result disk.
@@ -376,6 +385,7 @@ fi
 if [ "${1:-}" != stage2 ] && [ "${1:-}" != unit ]; then
     mount -t proc proc /proc
     mount -t devtmpfs dev /dev 2>/dev/null
+    dev_links
     grep -q 'burner\.inspect=files' /proc/cmdline && inspect_mode
     # what pid 1 is on this image, from the read-only base before the
     # overlay is up, so nothing a job writes can change it
@@ -430,6 +440,7 @@ mount_stage2() {
     # the VM's own: the host's limits are outside it either way
     mount -t cgroup2 -o nsdelegate cgroup2 /sys/fs/cgroup 2>/dev/null
     mount -t devtmpfs dev /dev 2>/dev/null
+    dev_links
     exec < /dev/console > /dev/console 2>&1
     mkdir -p /dev/pts /tmp /run; mount -t devpts devpts /dev/pts 2>/dev/null
     # with --report /tmp stays on the scratch disk, where the inspector sees it
