@@ -19,6 +19,8 @@
 //!   listener started with --end, asked for with SIGUSR1
 //! - `reboot-guard FILE -- CMD...`: CMD with reboot(2) in its pid namespace
 //!   held until that namespace is killed
+//! - `halt-watch -- CMD...`: CMD as pid 1 with reboot(2)'s halt turned
+//!   into a power off
 //! - `running [PID]`: what the job left running in its namespace, or one
 //!   process, as R lines for --report
 //! - `inspect ...`: the inspector VM's walk of the job's scratch disk
@@ -44,6 +46,7 @@ fn usage() -> ExitCode {
        burner-guest procs-mark SOCK [DIR]
        burner-guest procs-end SOCK
        burner-guest reboot-guard FILE -- CMD...
+       burner-guest halt-watch -- CMD...
        burner-guest running [PID]
        burner-guest inspect --upper U --lower L --out F [--skip PATH]... [--resolv HEX] [--ca HEX]
        burner-guest check"
@@ -64,6 +67,7 @@ fn main() -> ExitCode {
         "procs-mark" => procs::mark_main(&args[1..]),
         "procs-end" => procs::end_main(&args[1..]),
         "reboot-guard" => guard::main(&args[1..]),
+        "halt-watch" => guard::halt_main(&args[1..]),
         "running" => running::main(&args[1..]),
         "inspect" => inspect::main(&args[1..]),
         // image-setup's check that it runs in the image at all

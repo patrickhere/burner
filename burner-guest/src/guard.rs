@@ -36,6 +36,16 @@
 //! filter can't be set up, CMD runs without it and FILE.off says so. on a
 //! kernel before 5.19, which has no WAIT_KILLABLE_RECV, the filter goes on
 //! without it and FILE.off says that too
+//!
+//! `halt-watch -- CMD...`: guest init's pid 1 runs systemd through this on
+//! an image where systemd is pid 1, and there the job shares its pid
+//! namespace, so a halt -f halts the kernel. an arm64 kernel halts by
+//! spinning, with no call libkrun sees, and the run would go on to its
+//! time limit. so pid 1 gets a filter that hands reboot(2) with HALT, and
+//! nothing else, to a watcher, which powers the VM off instead, as
+//! poweroff -f would. CMD and everything after it keep the filter. a
+//! watcher that's gone leaves the call to fail with ENOSYS, and a filter
+//! that can't be set up leaves CMD as it was
 
 // the filter and what the watcher reads are plain code tested everywhere,
 // the seccomp calls are linux only
@@ -166,54 +176,78 @@ const SIGUSR1: u32 = 10;
 const SIGUSR2: u32 = 12;
 const SIGTERM: u32 = 15;
 
-/// the filter for an arch: reboot(2) with a command that ends a pid
-/// namespace, and kill(2) of pid 1 with USR1, USR2 or TERM, go to the
-/// watcher
-pub fn program(a: &Arch) -> Vec<Ins> {
+/// which calls a filter hands to its watcher
+#[derive(Clone, Copy, PartialEq)]
+pub enum Watch {
+    /// the reboot guard's: reboot(2) with a command that ends a pid
+    /// namespace, and kill(2) of pid 1 with USR1, USR2 or TERM
+    Namespace,
+    /// the halt watch's: reboot(2) with HALT, nothing else
+    Halt,
+}
+
+/// a jump to `to` for each value the loaded word may be, in order, and to
+/// allow when it's none of them
+fn any_of(ops: &mut Vec<Op>, cases: &[(u32, &'static str)]) {
+    for (i, (k, to)) in cases.iter().enumerate() {
+        ops.push(Op::Jeq(
+            *k,
+            to,
+            if i + 1 == cases.len() { "allow" } else { "" },
+        ));
+    }
+}
+
+/// the filter for an arch and what it watches
+pub fn program(a: &Arch, w: Watch) -> Vec<Ins> {
     use Op::*;
+    let ns = w == Watch::Namespace;
     let mut ops = vec![
         Ld(ARCH),
         Jeq(a.native, "native", ""),
         Jeq(a.compat, "compat", "allow"),
         Label("native"),
         Ld(NR),
-        Jeq(a.reboot, "check", ""),
     ];
-    if a.x32 {
-        ops.extend([
-            Jeq(a.kill, "kill", ""),
-            Jeq(a.reboot | X32_BIT, "check", ""),
-            Jeq(a.kill | X32_BIT, "kill", "allow"),
-        ]);
-    } else {
-        ops.push(Jeq(a.kill, "kill", "allow"));
+    let mut native = vec![(a.reboot, "check")];
+    if ns {
+        native.push((a.kill, "kill"));
     }
+    if a.x32 {
+        native.push((a.reboot | X32_BIT, "check"));
+        if ns {
+            native.push((a.kill | X32_BIT, "kill"));
+        }
+    }
+    any_of(&mut ops, &native);
+    ops.extend([Label("compat"), Ld(NR)]);
+    let mut compat = vec![(a.compat_reboot, "check")];
+    if ns {
+        compat.push((a.compat_kill, "kill"));
+    }
+    any_of(&mut ops, &compat);
     ops.extend([
-        Label("compat"),
-        Ld(NR),
-        Jeq(a.compat_reboot, "check", ""),
-        Jeq(a.compat_kill, "kill", "allow"),
         Label("check"),
         Ld(arg(0)),
         Jeq(MAGIC1, "", "allow"),
         Ld(arg(1)),
-        Jeq(MAGIC2[0], "magic", ""),
-        Jeq(MAGIC2[1], "magic", ""),
-        Jeq(MAGIC2[2], "magic", ""),
-        Jeq(MAGIC2[3], "magic", "allow"),
-        Label("magic"),
-        Ld(arg(2)),
-        Jeq(RESTART, "notify", ""),
-        Jeq(RESTART2, "notify", ""),
-        Jeq(POWER_OFF, "notify", ""),
-        Jeq(HALT, "notify", "allow"),
-        Label("kill"),
-        Ld(arg(0)),
-        Jeq(1, "", "allow"),
-        Ld(arg(1)),
-        Jeq(SIGUSR1, "notify", ""),
-        Jeq(SIGUSR2, "notify", ""),
-        Jeq(SIGTERM, "notify", "allow"),
+    ]);
+    any_of(&mut ops, &MAGIC2.map(|m| (m, "magic")));
+    ops.extend([Label("magic"), Ld(arg(2))]);
+    if ns {
+        any_of(
+            &mut ops,
+            &[RESTART, RESTART2, POWER_OFF, HALT].map(|c| (c, "notify")),
+        );
+        ops.extend([Label("kill"), Ld(arg(0)), Jeq(1, "", "allow"), Ld(arg(1))]);
+        any_of(
+            &mut ops,
+            &[SIGUSR1, SIGUSR2, SIGTERM].map(|s| (s, "notify")),
+        );
+    } else {
+        any_of(&mut ops, &[(HALT, "notify")]);
+    }
+    ops.extend([
         Label("notify"),
         Ret(RET_USER_NOTIF),
         Label("allow"),
@@ -223,11 +257,11 @@ pub fn program(a: &Arch) -> Vec<Ins> {
 }
 
 /// this build's filter
-pub fn this_program() -> Option<Vec<Ins>> {
+pub fn this_program(w: Watch) -> Option<Vec<Ins>> {
     if cfg!(target_arch = "x86_64") {
-        Some(program(&X86_64))
+        Some(program(&X86_64, w))
     } else if cfg!(target_arch = "aarch64") {
-        Some(program(&AARCH64))
+        Some(program(&AARCH64, w))
     } else {
         None
     }
@@ -338,6 +372,34 @@ pub fn main(args: &[OsString]) -> ExitCode {
     linux::guard(file, cmd)
 }
 
+fn halt_usage() -> ExitCode {
+    eprintln!("usage: burner-guest halt-watch -- CMD...");
+    ExitCode::from(2)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn halt_main(_args: &[OsString]) -> ExitCode {
+    eprintln!("burner-guest: linux only");
+    halt_usage()
+}
+
+/// `halt-watch -- CMD...` as pid 1, and `halt-watch --listener FD` for the
+/// watcher it starts
+#[cfg(target_os = "linux")]
+pub fn halt_main(args: &[OsString]) -> ExitCode {
+    match args {
+        [dash, cmd @ ..] if dash == "--" && !cmd.is_empty() => linux::halt_watch(cmd),
+        [flag, fd] if flag == "--listener" => {
+            let Some(fd) = fd.to_str().and_then(|f| f.parse().ok()) else {
+                return halt_usage();
+            };
+            linux::watch_halts(fd);
+            ExitCode::SUCCESS
+        }
+        _ => halt_usage(),
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
@@ -403,7 +465,9 @@ mod linux {
     }
 
     pub fn guard(file: &OsString, cmd: &[OsString]) -> ExitCode {
-        let Some((notif, killable)) = this_program().and_then(|p| install(&filter(p))) else {
+        let Some((notif, killable)) =
+            this_program(Watch::Namespace).and_then(|p| install(&filter(p)))
+        else {
             off(file, "unguarded");
             return exec(cmd);
         };
@@ -431,6 +495,78 @@ mod linux {
                 unsafe { libc::close(notif) };
                 exec(cmd)
             }
+        }
+    }
+
+    /// pid 1, before systemd: the halt filter on this process, which CMD and
+    /// all it starts keep, and a watcher for it. no filter, CMD as it was
+    pub fn halt_watch(cmd: &[OsString]) -> ExitCode {
+        let Some((notif, _)) = this_program(Watch::Halt).and_then(|p| install(&filter(p))) else {
+            return exec(cmd);
+        };
+        // SAFETY: this process has one thread, so the child can go on in
+        // rust as it is. a fork that fails leaves no one to answer, and a
+        // halt fails with ENOSYS
+        if unsafe { libc::fork() } == 0 {
+            // the watcher runs as @burner-halt-watch: systemd-shutdown
+            // spares a root process whose argv[0] starts with @ when it
+            // kills everything before its own reboot(2), which is a halt
+            // when systemd was asked for one
+            // SAFETY: our fd, kept open across the exec
+            unsafe { libc::fcntl(notif, libc::F_SETFD, 0) };
+            if let Some(me) = std::env::args_os().next() {
+                let _ = std::process::Command::new(me)
+                    .arg0("@burner-halt-watch")
+                    .args(["halt-watch", "--listener", &notif.to_string()])
+                    .exec();
+            }
+            watch_halts(notif);
+            // SAFETY: the watcher's end
+            unsafe { libc::_exit(0) }
+        }
+        exec(cmd)
+    }
+
+    /// a halt the kernel would let through (pid 1's pid and user namespace,
+    /// CAP_SYS_BOOT) powers the VM off from here while the call waits: an
+    /// arm64 kernel's halt spins with nothing libkrun sees, a power off is
+    /// PSCI's. on x86 it's what poweroff -f does. any other halt goes on as
+    /// it was, and so does one whose power off came back
+    pub fn watch_halts(notif: i32) {
+        for fd in 0..1024 {
+            if fd != notif {
+                // SAFETY: closing fds this process doesn't use
+                unsafe { libc::close(fd) };
+            }
+        }
+        loop {
+            let mut p = libc::pollfd {
+                fd: notif,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: a pollfd we own
+            if unsafe { libc::poll(&mut p, 1, -1) } < 0 {
+                continue;
+            }
+            if p.revents & libc::POLLIN == 0 {
+                if p.revents != 0 {
+                    return;
+                }
+                continue;
+            }
+            // SAFETY: a zeroed seccomp_notif for the kernel to fill
+            let mut req: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+            // SAFETY: an ioctl on our fd with a struct we own
+            if unsafe { libc::ioctl(notif, libc::SECCOMP_IOCTL_NOTIF_RECV, &mut req) } != 0 {
+                continue;
+            }
+            if ends_the_namespace(req.pid as i32, 1, 22) && still_valid(notif, req.id) {
+                // SAFETY: no sync first: nothing on the disks is read after
+                // a halt, and a frozen filesystem would hold it
+                unsafe { libc::reboot(libc::RB_POWER_OFF) };
+            }
+            go_on(notif, req.id);
         }
     }
 
@@ -488,7 +624,8 @@ mod linux {
     /// the kernel would let it through. a reboot(2) needs CAP_SYS_BOOT in
     /// the namespace's user namespace, the first one. a signal to the job's
     /// pid 1 goes by the kernel's own rule (may_signal): a root caller
-    /// without CAP_KILL still gets it there, and pid 1 would drop it
+    /// without CAP_KILL still gets it there, and pid 1 would drop it. the
+    /// halt watch asks about pid 1's own, where ending it ends the VM
     fn ends_the_namespace(pid: i32, init: i32, cap: u32) -> bool {
         let own = link(&format!("/proc/{pid}/ns/pid"));
         if own.is_none() || own != link(&format!("/proc/{init}/ns/pid")) {
@@ -591,7 +728,7 @@ mod tests {
     #[test]
     fn the_filter_hands_on_only_a_reboot_that_ends_a_namespace() {
         for a in [&X86_64, &AARCH64] {
-            let prog = program(a);
+            let prog = program(a, Watch::Namespace);
             let (native, nr, compat) = (a.native, a.reboot, a.compat);
             for cmd in [RESTART, RESTART2, POWER_OFF, HALT] {
                 for m2 in MAGIC2 {
@@ -640,7 +777,7 @@ mod tests {
             );
         }
         // x32's reboot on x86_64
-        let prog = program(&X86_64);
+        let prog = program(&X86_64, Watch::Namespace);
         assert_eq!(
             run(
                 &prog,
@@ -648,7 +785,7 @@ mod tests {
             ),
             RET_USER_NOTIF
         );
-        let prog = program(&AARCH64);
+        let prog = program(&AARCH64, Watch::Namespace);
         assert_eq!(
             run(
                 &prog,
@@ -657,14 +794,95 @@ mod tests {
             RET_ALLOW
         );
         assert!(
-            this_program().is_some() || !cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+            this_program(Watch::Namespace).is_some()
+                || !cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+        );
+    }
+
+    #[test]
+    fn the_halt_filter_hands_on_a_halt_and_nothing_else() {
+        const CAD_ON: u32 = 0x89ab_cdef;
+        const CAD_OFF: u32 = 0;
+        const KEXEC: u32 = 0x4558_4543;
+        const SW_SUSPEND: u32 = 0xd000_fce2;
+        for a in [&X86_64, &AARCH64] {
+            let prog = program(a, Watch::Halt);
+            for m2 in MAGIC2 {
+                assert_eq!(
+                    run(&prog, call(a.native, a.reboot, [MAGIC1, m2, HALT])),
+                    RET_USER_NOTIF
+                );
+                assert_eq!(
+                    run(&prog, call(a.compat, a.compat_reboot, [MAGIC1, m2, HALT])),
+                    RET_USER_NOTIF
+                );
+                for cmd in [
+                    RESTART, RESTART2, POWER_OFF, CAD_ON, CAD_OFF, KEXEC, SW_SUSPEND,
+                ] {
+                    assert_eq!(
+                        run(&prog, call(a.native, a.reboot, [MAGIC1, m2, cmd])),
+                        RET_ALLOW
+                    );
+                    assert_eq!(
+                        run(&prog, call(a.compat, a.compat_reboot, [MAGIC1, m2, cmd])),
+                        RET_ALLOW
+                    );
+                }
+            }
+            // a bad magic, which the kernel refuses with EINVAL
+            for (m1, m2) in [(0, MAGIC2[0]), (MAGIC1, 7), (MAGIC2[0], MAGIC1)] {
+                assert_eq!(
+                    run(&prog, call(a.native, a.reboot, [m1, m2, HALT])),
+                    RET_ALLOW
+                );
+            }
+            // every other call with a halt's arguments, kill(2) of pid 1
+            // with what busybox's halt sends, and reboot's number on the
+            // other arch or an arch of no one's
+            for nr in [0, 1, 59, 88, 221, a.kill] {
+                assert_eq!(
+                    run(&prog, call(a.native, nr, [MAGIC1, MAGIC2[0], HALT])),
+                    RET_ALLOW
+                );
+            }
+            assert_eq!(
+                run(&prog, call(a.native, a.kill, [1, SIGUSR1, 0])),
+                RET_ALLOW
+            );
+            assert_eq!(
+                run(&prog, call(a.compat, a.reboot, [MAGIC1, MAGIC2[0], HALT])),
+                RET_ALLOW
+            );
+            assert_eq!(
+                run(&prog, call(0x1234, a.reboot, [MAGIC1, MAGIC2[0], HALT])),
+                RET_ALLOW
+            );
+        }
+        // x32's reboot on x86_64, and that number nowhere else
+        assert_eq!(
+            run(
+                &program(&X86_64, Watch::Halt),
+                call(AUDIT_ARCH_X86_64, 169 | X32_BIT, [MAGIC1, MAGIC2[2], HALT])
+            ),
+            RET_USER_NOTIF
+        );
+        assert_eq!(
+            run(
+                &program(&AARCH64, Watch::Halt),
+                call(AUDIT_ARCH_AARCH64, 142 | X32_BIT, [MAGIC1, MAGIC2[2], HALT])
+            ),
+            RET_ALLOW
+        );
+        assert!(
+            this_program(Watch::Halt).is_some()
+                || !cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
         );
     }
 
     #[test]
     fn the_filter_hands_on_busybox_inits_three_signals_to_pid_1() {
         for a in [&X86_64, &AARCH64] {
-            let prog = program(a);
+            let prog = program(a, Watch::Namespace);
             for sig in [SIGUSR1, SIGUSR2, SIGTERM] {
                 assert_eq!(
                     run(&prog, call(a.native, a.kill, [1, sig, 0])),
@@ -688,7 +906,7 @@ mod tests {
                 RET_ALLOW
             );
         }
-        let prog = program(&X86_64);
+        let prog = program(&X86_64, Watch::Namespace);
         assert_eq!(
             run(
                 &prog,
