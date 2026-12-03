@@ -25,8 +25,7 @@ TimeoutStopSec=10
 # pid 1 can't be OOM killed on the other images, neither can this. the job
 # sets its own back to 0
 OOMScoreAdjust=-1000
-# init halts the VM itself. these only catch an init that died
-SuccessAction=reboot-immediate
+# init halts the VM itself. this only catches an init that died
 FailureAction=reboot-immediate
 
 [Install]

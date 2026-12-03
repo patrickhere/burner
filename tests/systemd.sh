@@ -28,6 +28,12 @@ out=$(run --ttl 60s -- 'cat /proc/1/comm; systemctl is-system-running --wait; sy
   && ok "pid 1 is systemd and the system is running" \
   || bad "systemd boot" "rc=$rc $(echo "$out" | tr '\n' ' ' | tail -c 300)"
 
+# 1b systemd took burner's own unit file as it is: nothing in the boot's log
+# about a line of it
+out=$(run --ttl 60s -- 'journalctl -b --no-pager -o cat | grep "burner\.service:[0-9]*:"' 2>&1); rc=$?
+[ "$rc" = 1 ] && [ -z "$out" ] && ok "the boot logs nothing about burner.service's own lines" \
+  || bad "burner.service lines" "rc=$rc $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+
 # 2 nothing of systemd's in a run's output
 out=$(run -- 'printf abc' 2>"$T/abc.err" | od -An -c | tr -s ' '); rc=$?
 [ "$rc" = 0 ] && [ "$out" = " a b c" ] && ok "a run's output is the command's alone" \
