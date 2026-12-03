@@ -424,6 +424,11 @@ if [ "${1:-}" != stage2 ] && [ "${1:-}" != unit ]; then
             && tr -d '-' < /proc/sys/kernel/random/uuid > /run/machine-id \
             && mount -n --bind /run/machine-id /etc/machine-id
         umount -n /proc
+        # the job shares systemd's pid namespace, so its halt -f halts the
+        # kernel, which on arm64 spins with nothing libkrun sees. the
+        # helper's filter on pid 1 turns that into a power off. without
+        # the helper, or where the filter can't be set up, systemd as it was
+        [ ! -x "$GUEST" ] || exec "$GUEST" halt-watch -- /usr/lib/systemd/systemd
         exec /usr/lib/systemd/systemd
     fi
     exec /sbin/burner-init stage2

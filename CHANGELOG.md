@@ -44,7 +44,7 @@ things to know:
 - scripts that read a run's stderr from its stdout: add `--merge-output`, or read `--json-fd`
 - a VM's nameserver is its gateway now, not `net.resolvers`, and `doctor --probe`'s gateway dns row is answered instead of blocked. dns straight to `net.resolvers` still works for tools that hard-code one
 - the stand-in starts nothing, so a service an installer "started" isn't running. use debian-systemd when it has to be
-- on debian-systemd `poweroff -f`, `reboot -f` and `halt -f` end the run with 125 and no result, since the command isn't in a pid namespace of its own there, and a root command can see init's state through /proc. on macOS `halt -f` there runs to the time limit, since burner can't see an arm64 kernel halt
+- on debian-systemd `poweroff -f`, `reboot -f` and `halt -f` end the run with 125 and no result, `halt -f` on macOS too, since the command isn't in a pid namespace of its own there, and a root command can see init's state through /proc. a command there can't add a seccomp filter with a listener of its own
 - json stays schema 1, additions only: verdict `faked`, kinds `http` and `tls`, `files` (with `files.not_inspected`), `processes`, `network.dns`, `network.fake`, `expose` in `ls --json`. skip kinds and words you don't know
 - with `--net fake`, java's keystore, tools with their own roots built in, pinned certs and clients that only speak h2 don't take the CA: they show as tls rows with the name only
 - `jail.uid_base` needs 4096 free uids above it now (1024 before) and has to stay under 2^31, and doctor fails when an account or a subuid range has one of them. the parser no longer runs as the `burner-parse` user; install.sh keeps it for this release

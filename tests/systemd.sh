@@ -47,10 +47,11 @@ e=$(date +%s)
 # and 125, queued or forced through systemd-shutdown (systemctl -f). the
 # sysv tools' -f and systemctl's -ff call reboot(2) themselves, and with no
 # pid namespace around the job that ends the VM with no result, as does a
-# job that stops burner's own unit
+# job that stops burner's own unit. halt -f too: an arm64 kernel's halt
+# spins with nothing libkrun sees, and pid 1's filter makes it a power off
 for c in poweroff:poweroff 'systemctl reboot:reboot' halt:poweroff 'systemctl poweroff -f:poweroff' \
     'systemctl reboot -f:reboot' 'poweroff -f:sandbox_error' 'reboot -f:sandbox_error' \
-    'systemctl poweroff -ff:sandbox_error' 'systemctl stop burner.service:sandbox_error'; do
+    'halt -f:sandbox_error' 'systemctl poweroff -ff:sandbox_error' 'systemctl stop burner.service:sandbox_error'; do
     cmd=${c%:*} want=${c##*:}
     s=$(date +%s)
     run --ttl 60s --status-fd 2 -- "echo before; $cmd; sleep 30; echo after" > "$T/off.out" 2>"$T/off.err"; rc=$?
