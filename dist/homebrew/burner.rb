@@ -6,9 +6,9 @@ class Burner < Formula
   # TAG COMMIT prints the urls and the four sha256s for this file, each
   # checked against the release's build provenance or the tagged commit, not
   # taken from what github serves
-  url "https://github.com/patrickhere/burner/releases/download/v0.4.0/burner-v0.4.0-aarch64-macos.tar.gz"
-  version "0.4.0"
-  sha256 "71abc8bdc6d0a4fcef386f136876e7ee0e3acfc8be09c34bdc182520dc2d910d"
+  url "https://github.com/patrickhere/burner/releases/download/v0.4.1/burner-v0.4.1-aarch64-macos.tar.gz"
+  version "0.4.1"
+  sha256 "6c3191d1d2faa5113d9978be3d797992a5da74e114bd6caaa886bd82635ada67"
   license any_of: ["MIT", "Apache-2.0"]
 
   head do
@@ -27,15 +27,15 @@ class Burner < Formula
   # the release afterwards don't get past brew. the kernel is the one
   # install.sh pins
   resource "guest-kernel" do
-    url "https://github.com/patrickhere/burner/releases/download/v0.4.0/vmlinux-aarch64",
+    url "https://github.com/patrickhere/burner/releases/download/v0.4.1/vmlinux-aarch64",
         using: :nounzip
     sha256 "7e7f3c7073c36e334e33e8a74ae744cea06c914f0ab9303b9e557e4106840da4"
   end
 
   resource "alpine-image" do
-    url "https://github.com/patrickhere/burner/releases/download/v0.4.0/alpine-aarch64.ext4.gz",
+    url "https://github.com/patrickhere/burner/releases/download/v0.4.1/alpine-aarch64.ext4.gz",
         using: :nounzip
-    sha256 "08821d83829f8d9b51d795d76d7878e7276ecc0df8bfe7e4e6a3aaceb3412dc3"
+    sha256 "6f1fa5a9fcf9fa881406b04750b6cb040e0f6e757d32ec00f80dfec001b51197"
   end
 
   def install
@@ -71,11 +71,11 @@ class Burner < Formula
     # them for everyone. they're pinned all the same: burner setup debian (or
     # debian-systemd, or docker) fetches one from the release and checks it
     # against this
-    (pkgshare/"pins").write "a41e340b17a3124b58d21a37dd1552ef50f74c81da883cd3e78988dfbd1f2483  " \
+    (pkgshare/"pins").write "abeedd6ff3bc16a8904a33833c4ce3f3a7c587c6b0f2868f8ba472ba95bea0ed  " \
                             "debian-aarch64.ext4.gz\n" \
-                            "88ce8e227cd40e245e32609a49246516cfdf0d08de45adc550c1b1e4f9396dec  " \
+                            "172482e51272b2134c1fcb27f3dbe0447e44b7eba4131cbadcc62b3cd937655b  " \
                             "debian-systemd-aarch64.ext4.gz\n" \
-                            "3169a87a564c72a9b1b50cb029cb9a5a77ab8ea4655251e241b4a8293b094ce4  " \
+                            "ec464bbacf370d37d0c257c08acbdaa354d5763bfb0c2b5ca3938c99ca8d7b78  " \
                             "docker-aarch64.ext4.gz\n"
   end
 
