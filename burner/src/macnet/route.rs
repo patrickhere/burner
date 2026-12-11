@@ -264,6 +264,7 @@ pub fn parse_dump(mut b: &[u8], default: Option<&Route>) -> Vec<Route> {
             && !r.dst.is_loopback()
             && r.index != 0
             && !default.is_some_and(|d| allowed(&r, d))
+            && !scoped_default(&r, h.rtm_flags)
             && !out.contains(&r)
         {
             out.push(r);
@@ -271,6 +272,12 @@ pub fn parse_dump(mut b: &[u8], default: Option<&Route>) -> Vec<Route> {
         b = &b[len..];
     }
     out
+}
+
+/// a default route scoped to an interface (netstat's I flag, RTF_IFSCOPE): the
+/// kernel doesn't pick it for an unscoped lookup, so macnet doesn't block on it
+fn scoped_default(r: &Route, flags: libc::c_int) -> bool {
+    r.is_default() && flags & libc::RTF_IFSCOPE != 0
 }
 
 /// the routes the full-tunnel check reads: what dump() lists plus the
@@ -396,6 +403,22 @@ mod tests {
     /// one NET_RT_DUMP message the way the kernel writes it: the header, then
     /// dst, gateway and a netmask cut short after its last nonzero byte
     fn rt_msg(dst: [u8; 4], gw: [u8; 4], mask: &[u8], index: u16) -> Vec<u8> {
+        rt_msg_flags(
+            dst,
+            gw,
+            mask,
+            index,
+            libc::RTF_UP | libc::RTF_GATEWAY | libc::RTF_STATIC,
+        )
+    }
+
+    fn rt_msg_flags(
+        dst: [u8; 4],
+        gw: [u8; 4],
+        mask: &[u8],
+        index: u16,
+        flags: libc::c_int,
+    ) -> Vec<u8> {
         let mut body = Vec::new();
         for ip in [dst, gw] {
             let mut sa = [0u8; SIN];
@@ -417,7 +440,7 @@ mod tests {
         h.rtm_version = libc::RTM_VERSION as u8;
         h.rtm_type = libc::RTM_GET as u8;
         h.rtm_addrs = libc::RTA_DST | libc::RTA_GATEWAY | libc::RTA_NETMASK;
-        h.rtm_flags = libc::RTF_UP | libc::RTF_GATEWAY | libc::RTF_STATIC;
+        h.rtm_flags = flags;
         h.rtm_index = index;
         let mut out = vec![0u8; HDR];
         // SAFETY: out is HDR bytes, an unaligned write of a plain struct
@@ -541,6 +564,96 @@ mod tests {
         assert_eq!(
             (n[0].prefix, n[5].dst, n[5].prefix),
             (1, "128.0.0.0".parse().unwrap(), 1)
+        );
+    }
+
+    #[test]
+    fn scoped_defaults_are_not_blocked() {
+        // ethernet and wifi on the same router, wifi's default scoped (I),
+        // plus a real non-default route that stays blocked
+        let table = "\
+            Destination        Gateway            Flags               Netif Expire\n\
+            default            192.168.1.1        UGScg                en12\n\
+            default            192.168.1.1        UGScIg                en0\n";
+        let mut buf = Vec::new();
+        let mut default = None;
+        for l in table.lines().skip(1) {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let gw: Ipv4Addr = f[1].parse().unwrap();
+            let idx: u16 = match f[3] {
+                "en12" => 12,
+                "en0" => 6,
+                _ => unreachable!(),
+            };
+            let mut flags = libc::RTF_UP | libc::RTF_GATEWAY | libc::RTF_STATIC;
+            if f[2].contains('I') {
+                flags |= libc::RTF_IFSCOPE;
+            }
+            if default.is_none() && !f[2].contains('I') {
+                default = Some(Route {
+                    dst: Ipv4Addr::UNSPECIFIED,
+                    prefix: 0,
+                    gateway: Gateway::Inet(gw),
+                    index: idx,
+                });
+            }
+            buf.extend(rt_msg_flags([0, 0, 0, 0], gw.octets(), &[], idx, flags));
+        }
+        buf.extend(rt_msg([8, 8, 8, 0], [10, 8, 0, 1], &[0xff, 0xff, 0xff], 23));
+        let dumped = parse_dump(&buf, default.as_ref());
+        assert_eq!(dumped, vec![r("8.8.8.0", 24, Some("10.8.0.1"), 23)]);
+        let blocked: Vec<crate::net::Blocked> = dumped
+            .iter()
+            .map(|rt| crate::net::Blocked {
+                net: rt.dst,
+                prefix: rt.prefix,
+                why: crate::net::Why::Route {
+                    dev: match rt.index {
+                        12 => "en12",
+                        6 => "en0",
+                        _ => "utun3",
+                    }
+                    .into(),
+                    via: match rt.gateway {
+                        Gateway::Inet(g) => Some(g),
+                        Gateway::Link => None,
+                    },
+                    table: "main".into(),
+                },
+            })
+            .collect();
+        let mut cfg = crate::config::Config::default();
+        assert!(
+            crate::net::blocked_resolvers(&cfg, &blocked, crate::netmodel::Platform::Mac)
+                .is_empty()
+        );
+        // a resolver in the real blocked route is caught while 9.9.9.9 and 1.1.1.1 stay reachable
+        cfg.net.resolvers.push(Ipv4Addr::new(8, 8, 8, 8));
+        let bad = crate::net::blocked_resolvers(&cfg, &blocked, crate::netmodel::Platform::Mac);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert_eq!(bad[0].0, Ipv4Addr::new(8, 8, 8, 8));
+
+        // a scoped default through another gateway (lan under a vpn default) is skipped
+        let scoped_other = rt_msg_flags(
+            [0, 0, 0, 0],
+            [10, 0, 0, 1],
+            &[],
+            6,
+            libc::RTF_UP | libc::RTF_GATEWAY | libc::RTF_STATIC | libc::RTF_IFSCOPE,
+        );
+        assert!(parse_dump(&scoped_other, default.as_ref()).is_empty());
+
+        // a non-default scoped route stays blocked
+        let scoped_net = rt_msg_flags(
+            [10, 8, 0, 0],
+            [10, 8, 0, 1],
+            &[0xff, 0xff, 0xff],
+            6,
+            libc::RTF_UP | libc::RTF_GATEWAY | libc::RTF_STATIC | libc::RTF_IFSCOPE,
+        );
+        assert_eq!(
+            parse_dump(&scoped_net, default.as_ref()),
+            vec![r("10.8.0.0", 24, Some("10.8.0.1"), 6)]
         );
     }
 
