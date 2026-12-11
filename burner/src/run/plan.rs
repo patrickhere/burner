@@ -515,6 +515,8 @@ pub struct Image {
     pub defaults: Option<ImageDefaults>,
     /// the guest protocol its init speaks: 1 is from before 0.4
     pub guest_proto: u32,
+    /// true when the image's guest init differs from this burner's
+    pub stale: bool,
 }
 
 pub fn images_result(cfg: &Config) -> ImagesResult {
@@ -535,6 +537,7 @@ pub fn images_result(cfg: &Config) -> ImagesResult {
                 rootfs_bytes: fs::metadata(d.join("rootfs.ext4")).map_or(0, |m| m.len()),
                 init_matches: init.ours,
                 guest_proto: init.proto,
+                stale: !init.ours,
                 defaults,
                 name,
             }
@@ -1098,12 +1101,66 @@ mod tests {
                     ..Default::default()
                 }),
                 guest_proto: 2,
+                stale: false,
             }],
         };
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
-            r#"{"images":[{"name":"alpine","rootfs_bytes":268435456,"init_matches":true,"defaults":{"vcpus":null,"mem_mib":512,"disk_gib":null,"ttl_secs":null},"guest_proto":2}]}"#
+            r#"{"images":[{"name":"alpine","rootfs_bytes":268435456,"init_matches":true,"defaults":{"vcpus":null,"mem_mib":512,"disk_gib":null,"ttl_secs":null},"guest_proto":2,"stale":false}]}"#
         );
+    }
+
+    #[test]
+    fn stale_images_marked() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let d = TempDir(std::env::temp_dir().join(format!("burner-stale-{}", std::process::id())));
+        let _ = fs::remove_dir_all(&d.0);
+        let mk = |name: &str, init: Option<&[u8]>| {
+            let p = d.0.join("images").join(name);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("rootfs.ext4"), b"").unwrap();
+            if let Some(bytes) = init {
+                fs::write(p.join("init"), bytes).unwrap();
+            }
+        };
+        mk("alpine", Some(crate::doctor::GUEST_INIT));
+        let mut other = crate::doctor::GUEST_INIT.to_vec();
+        other.extend_from_slice(b"\n# older\n");
+        mk("debian", Some(&other));
+        mk("old", None);
+        mk("proto2", Some(b"#!/bin/sh\nPROTO=2\n"));
+        let mut cfg = Config::default();
+        cfg.paths.root = d.0.clone();
+
+        // --json marks stale images via `stale` (matching `!init_matches`)
+        let res = images_result(&cfg);
+        let by_name = |n: &str| res.images.iter().find(|i| i.name == n).unwrap();
+        assert!(!by_name("alpine").stale && by_name("alpine").init_matches);
+        assert!(by_name("debian").stale && !by_name("debian").init_matches);
+        assert!(by_name("old").stale && !by_name("old").init_matches);
+        assert!(by_name("proto2").stale && !by_name("proto2").init_matches);
+
+        // plain `burner images` stays bare image names only (get.sh uses grep -qx)
+        assert_eq!(images(&cfg), vec!["alpine", "debian", "old", "proto2"]);
+
+        // plan marks stale images as legacy for both runs and shells
+        let p_cur = plan(&cfg, &parse(&["--img", "alpine", "--net", "none", "--", "true"])).unwrap();
+        assert!(!p_cur.legacy && p_cur.proto == GUEST_PROTO);
+        let p_stale = plan(&cfg, &parse(&["--img", "debian", "--net", "none", "--", "true"])).unwrap();
+        assert!(p_stale.legacy && p_stale.proto == GUEST_PROTO);
+        let p_old = plan(&cfg, &parse(&["--img", "old", "--net", "none", "--", "true"])).unwrap();
+        assert!(p_old.legacy && p_old.proto == 1);
+        let sh_args = {
+            let s = <Sh as clap::Parser>::try_parse_from(["shell", "--net", "none", "debian"]).unwrap();
+            shell_run_args(&s.a)
+        };
+        let p_sh = plan(&cfg, &sh_args).unwrap();
+        assert!(p_sh.legacy && p_sh.shell);
     }
 
     #[test]

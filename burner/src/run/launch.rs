@@ -669,11 +669,7 @@ fn run_vm(
     // from the init copy as plan read it, the read the protocol came from
     let legacy = p.legacy;
     if legacy {
-        let msg = format!(
-            "image {} was built with a different guest init, {}",
-            p.img,
-            image_fix(&p.img)
-        );
+        let msg = stale_image_warning(&p.img, p.proto, p.shell);
         json::note_warning(Kind::Image, &msg, false);
         diag.put(format!("burner: {msg}\n").as_bytes(), None);
     }
@@ -2212,6 +2208,20 @@ fn say_guest_word(shown: &Live, differs: bool, ended: Option<&str>, diag: &Out) 
     }
 }
 
+fn stale_image_warning(img: &str, proto: u32, shell: bool) -> String {
+    let impact = if shell {
+        "the shell still runs, but keys typed during boot may be lost, and ctrl-c during boot goes to the VM instead of stopping burner"
+    } else if proto < 2 {
+        "output and exit code still come back, but stdout and stderr are merged, --report leaves files and processes not seen (image_proto), and a guest failure before the command or a poweroff/reboot inside it comes back as exit 125 instead of its own outcome"
+    } else {
+        "output and exit code still come back, but a guest failure before the command or a poweroff/reboot inside it comes back as exit 125 instead of its own outcome"
+    };
+    format!(
+        "image {img} was built with a different guest init ({impact}); {}",
+        image_fix(img)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2646,6 +2656,37 @@ mod tests {
         assert_eq!(first_free(&[0, 2], 4), Some(1));
         assert_eq!(first_free(&[1, 0, 2], 4), Some(3));
         assert_eq!(first_free(&[0, 1, 2, 3], 4), None);
+    }
+
+    #[test]
+    fn stale_image_warnings() {
+        let same_proto = stale_image_warning("debian", GUEST_PROTO, false);
+        assert!(
+            same_proto.contains("exit 125 instead of its own outcome")
+                && same_proto.contains("poweroff/reboot")
+                && !same_proto.contains("only the image is old")
+                && !same_proto.contains("merged"),
+            "{same_proto}"
+        );
+        assert!(same_proto.contains("debian"), "{same_proto}");
+
+        let old_proto = stale_image_warning("debian", 1, false);
+        assert!(
+            old_proto.contains("stdout and stderr are merged")
+                && old_proto.contains("--report leaves files and processes not seen (image_proto)")
+                && old_proto.contains("exit 125 instead of its own outcome")
+                && !old_proto.contains("without --report"),
+            "{old_proto}"
+        );
+
+        for proto in [1, GUEST_PROTO] {
+            let sh = stale_image_warning("debian", proto, true);
+            assert!(
+                sh.contains("the shell still runs, but keys typed during boot may be lost, and ctrl-c during boot goes to the VM instead of stopping burner")
+                    && !sh.contains("exit 125"),
+                "{sh}"
+            );
+        }
     }
 
     #[test]

@@ -240,9 +240,10 @@ each of `runs` is a `run` above without `result`. `this_machine` is false when t
 
 // images. guest_proto is what the image's init speaks: 1 is an image from before 0.4 (stdout and
 // stderr merged, no --report or --user), 3 has them. 2 is an image built from a 0.4 tree before
-// release, which run and shell refuse (kind old_image) and doctor warns about: rebuild it
+// release, which run and shell refuse (kind old_image) and doctor warns about: rebuild it. stale
+// is true whenever init_matches is false
 {"images":[{"name":"alpine","rootfs_bytes":96468992,"init_matches":true,
-            "defaults":{"vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600},"guest_proto":3}]}
+            "defaults":{"vcpus":1,"mem_mib":512,"disk_gib":2,"ttl_secs":600},"guest_proto":3,"stale":false}]}
 
 // doctor: a FAIL is exit 1 with kind doctor_failed. detail is for people and can change
 {"root":true,"worst":"warn","checks":[{"name":"kvm","level":"ok","detail":"/dev/kvm usable"}, ...]}
