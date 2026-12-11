@@ -660,10 +660,17 @@ check $? "reload: a reader stuck right after a reload (frozen, state $st) stops 
 # can't ask it anything, only the VM can, at its own gateway
 ( sudo burner run --img "$IMG" --net web --ttl 2m --tag gwdns -- "$PRE"'sleep 100' </dev/null > "$T/gw.txt" 2>&1; echo "rc=$?" >> "$T/gw.txt" ) &
 gp=$!
-for _ in $(seq 120); do sudo burner ls | awk '$2 == "gwdns" && /running/ {f = 1} END {exit !f}' && break; sleep 0.25; done
+# the VM is marked running before the jailer joins its cgroup and drops
+# root, so cgroup.procs is briefly empty or root-owned
+gvid=""; vmuid=""
+for _ in $(seq 120); do
+    [ -n "$gvid" ] || gvid=$(sudo burner ls | awk '$2 == "gwdns" && /running/ {print $1; exit}')
+    [ -n "$gvid" ] && vmuid=$(for p in $(cat "/sys/fs/cgroup/burner/$gvid/cgroup.procs" 2>/dev/null); do awk '/^Uid:/{print $3}' "/proc/$p/status" 2>/dev/null; done | sort -u | head -n 1)
+    [ -n "$vmuid" ] && [ "$vmuid" != 0 ] && break
+    sleep 0.25
+done
 gpid=$(pgrep -f -- ' __gateway ' | head -n 1)
 guid=$(awk '/^Uid:/{print $3}' "/proc/$gpid/status" 2>/dev/null)
-vmuid=$(for p in $(cat /sys/fs/cgroup/burner/burner-*/cgroup.procs 2>/dev/null); do awk '/^Uid:/{print $3}' "/proc/$p/status"; done | sort -u | head -n 1)
 gfilt=$(sudo grep -E '^(Seccomp|NoNewPrivs|CapEff):' "/proc/$gpid/status" 2>/dev/null | tr -s '\t ' ' ' | tr '\n' ' ')
 ggw=$(tr '\0' ' ' < "/proc/$gpid/cmdline" 2>/dev/null | awk '{print $4}')
 hostq=$(python3 -I - "$ggw" <<'PY'
