@@ -1,5 +1,12 @@
 # changelog
 
+## 0.4.1
+
+- doctor and explain on a mac with two default routes (ethernet and wifi, same router) no longer call the default resolvers blocked. the second default has the scoped flag (`I` in netstat), the kernel doesn't send traffic by it, and it was counted as a blocked 0.0.0.0/0. runs were never affected, only the report (#14)
+- `burner images --json` has `stale` on each image: true when its guest init isn't the one this burner ships. `burner images` without `--json` is unchanged, one name per line, since get.sh and other scripts match on it
+- the warning for a stale image says what the run loses. a shell may drop keys typed during boot and ctrl-c during boot goes to the VM. on a protocol 1 image stdout and stderr come back merged and `--report` has files and processes as not seen. on any stale image a guest failure before the command, or a poweroff or reboot inside it, comes back as exit 125 instead of its own outcome (#17)
+- tests/network.sh waits for the VM to join its cgroup before reading its uid (#16)
+
 ## 0.4.0
 
 - `--report` on run: what the command did inside the VM, after its output. the files it created, changed and deleted, the programs it ran, the services it asked for and where it connected. the file list comes from a second VM, an inspector, that boots after the run with the job's scratch disk attached read-only (the host never mounts it), the programs from the guest's own exec listener. `--json` has it as `files` and `processes`, and `sudo burner log ID --report` shows it again later. it costs a second boot and the walk, usually a second or two, 90s at most, and never changes the exit code. on linux and macs
