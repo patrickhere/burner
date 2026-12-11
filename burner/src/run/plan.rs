@@ -1149,14 +1149,27 @@ mod tests {
         assert_eq!(images(&cfg), vec!["alpine", "debian", "old", "proto2"]);
 
         // plan marks stale images as legacy for both runs and shells
-        let p_cur = plan(&cfg, &parse(&["--img", "alpine", "--net", "none", "--", "true"])).unwrap();
+        let p_cur = plan(
+            &cfg,
+            &parse(&["--img", "alpine", "--net", "none", "--", "true"]),
+        )
+        .unwrap();
         assert!(!p_cur.legacy && p_cur.proto == GUEST_PROTO);
-        let p_stale = plan(&cfg, &parse(&["--img", "debian", "--net", "none", "--", "true"])).unwrap();
+        let p_stale = plan(
+            &cfg,
+            &parse(&["--img", "debian", "--net", "none", "--", "true"]),
+        )
+        .unwrap();
         assert!(p_stale.legacy && p_stale.proto == GUEST_PROTO);
-        let p_old = plan(&cfg, &parse(&["--img", "old", "--net", "none", "--", "true"])).unwrap();
+        let p_old = plan(
+            &cfg,
+            &parse(&["--img", "old", "--net", "none", "--", "true"]),
+        )
+        .unwrap();
         assert!(p_old.legacy && p_old.proto == 1);
         let sh_args = {
-            let s = <Sh as clap::Parser>::try_parse_from(["shell", "--net", "none", "debian"]).unwrap();
+            let s =
+                <Sh as clap::Parser>::try_parse_from(["shell", "--net", "none", "debian"]).unwrap();
             shell_run_args(&s.a)
         };
         let p_sh = plan(&cfg, &sh_args).unwrap();
