@@ -1,0 +1,690 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#fa794a">
+  <meta name="description" content="burner runs a shell or command in a disposable vm on your own linux host or apple silicon mac.">
+  <title>burner: throwaway linux vms on your own hardware</title>
+  <link rel="icon" href="/brand/favicon/favicon.ico" sizes="32x32">
+  <link rel="icon" href="/brand/favicon/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/brand/favicon/apple-touch-icon.png">
+  <link rel="manifest" href="/brand/favicon/site.webmanifest">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="burner">
+  <meta property="og:title" content="burner: throwaway linux vms on your own hardware">
+  <meta property="og:description" content="burner runs a shell or command in a disposable vm on your own linux host or apple silicon mac.">
+  <meta property="og:url" content="https://burnervm.dev/">
+  <meta property="og:image" content="https://burnervm.dev/brand/social/og-1200x630.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="the burner mark, >], next to the word burner, with the line: throwaway linux vms on your own hardware.">
+  <meta property="og:video" content="https://burnervm.dev/og-video.mp4">
+  <meta property="og:video:secure_url" content="https://burnervm.dev/og-video.mp4">
+  <meta property="og:video:type" content="video/mp4">
+  <meta property="og:video:width" content="1200">
+  <meta property="og:video:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:site" content="@burnervm">
+  <link rel="stylesheet" href="assets/asciinema-player/asciinema-player.css">
+  <script>if (!matchMedia("(prefers-reduced-motion: reduce)").matches) document.documentElement.classList.add("motion");</script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --ember: #fa794a;
+      --char: #191916;
+      --ink: #f0f0ee;
+      --soft: #c4c4c0;
+      --rule: #42423b;
+      --gutter: clamp(1rem, 4vw, 6rem);
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-family: var(--sans);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--char); color: var(--ink); font-size: 1.0625rem; line-height: 1.5; -webkit-text-size-adjust: 100%; }
+    h1,h2,p,pre,figure,dl,dd { margin: 0; }
+    a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: .22em; }
+    a:hover { text-decoration-thickness: 2px; }
+    :focus-visible { outline: 2px solid currentColor; outline-offset: 4px; }
+    code,pre,samp { font-family: var(--mono); }
+    pre { font-size: .95em; white-space: pre-wrap; overflow-wrap: anywhere; }
+    :not(pre) > code { white-space: nowrap; }
+    code.parts { white-space: normal; }
+    code.parts > span { white-space: nowrap; }
+    .inset { padding-left: max(var(--gutter), calc(env(safe-area-inset-left, 0px) + .5rem)); padding-right: max(var(--gutter), calc(env(safe-area-inset-right, 0px) + .5rem)); }
+    .skip { position: absolute; z-index: 4; top: max(.5rem,env(safe-area-inset-top)); left: var(--gutter); background: var(--char); color: var(--ink); padding: .6rem; transform: translateY(calc(-100% - max(1rem, env(safe-area-inset-top)))); }
+    .skip:focus { transform: none; }
+    .mast { position: absolute; inset: 0 0 auto; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding-top: calc(env(safe-area-inset-top, 0px) + clamp(.5rem,1.6vw,1.7rem)); color: var(--char); }
+    .wordmark { display: inline-flex; align-items: center; min-height: 44px; gap: .62rem; font: 600 clamp(1.25rem,1.65vw,1.65rem)/1 var(--mono); letter-spacing: -.08em; text-decoration: none; }
+    .mark { display: block; width: 1.2em; height: 1.2em; }
+    nav { display: flex; align-items: center; gap: clamp(.75rem,2.3vw,2.8rem); }
+    nav a,.hero-links a { display: inline-flex; align-items:center; min-height:44px; font-size: clamp(.9rem,1.1vw,1.125rem); }
+    nav a { min-width:44px; justify-content:center; text-decoration:none; }
+    nav a:hover { text-decoration: underline; }
+    .opening { display:flex; flex-direction:column; align-items:flex-start; justify-content:flex-end; background:var(--ember); color:var(--char); padding-top:calc(env(safe-area-inset-top,0px) + 7rem); padding-bottom:calc(env(safe-area-inset-bottom,0px) + clamp(1.8rem,6vh,5rem)); }
+    h1 { max-width: 34ch; font-size:clamp(1.4rem,2.65vw,3.6rem); font-weight:500; letter-spacing:-.047em; line-height:1.08; text-wrap:balance; }
+    .command-line { display:flex; position:relative; align-items:baseline; gap:.22em; max-width:100%; margin-block:clamp(.7rem,1.7vw,1.8rem) clamp(1.6rem,3.3vw,3rem); font:500 clamp(1.35rem,7.25vw,13.5rem)/1.14 var(--mono); letter-spacing:-.062em; }
+    .command-line .prompt { opacity:.61; }
+    .copy { display:inline-flex; align-items:center; gap:clamp(.25rem,1.1vw,1.4rem); padding:0; min-height:44px; border:0; background:transparent; color:inherit; font:inherit; letter-spacing:inherit; cursor:copy; touch-action:manipulation; }
+    .copy code { font:inherit; white-space:nowrap; }
+    .copy:disabled { cursor:text; }
+    .copy:disabled .copy-icon { visibility:hidden; }
+    .copy-icon { position:relative; align-self:flex-start; width:clamp(12px,1.3vw,24px); height:clamp(12px,1.3vw,24px); margin:.2em 0 0 2px; color:#63331f; }
+    .copy-icon::before,.copy-icon::after { content:''; position:absolute; width:65%; height:65%; border:1.5px solid currentColor; border-radius:2px; }
+    .copy-icon::before { top:0; right:0; }
+    .copy-icon::after { bottom:0; left:0; background:var(--ember); }
+    .copy:hover .copy-icon { color:var(--char); }
+    #copy-status { position:absolute; top:100%; left:1.6em; padding-top:.25em; font:400 .82rem/1.2 var(--mono); letter-spacing:0; }
+    .explanation { max-width:48ch; font-size:clamp(1.075rem,1.55vw,1.8rem); line-height:1.34; letter-spacing:-.02em; }
+    .hero-links { display:flex; gap:1.55rem; margin-top:clamp(.85rem,2vw,2rem); }
+    .manual, .foot { color:var(--ink); background:var(--char); }
+    .manual p { max-width:31em; color:var(--soft); }
+    .manual h2 { font-size:clamp(2rem,4.1vw,5rem); line-height:1.02; font-weight:500; letter-spacing:-.02em; text-wrap:balance; }
+    .manual a, summary { text-decoration: underline; text-underline-offset:.23em; text-decoration-thickness:1px; }
+    .manual a:hover, summary:hover, .foot a:hover { color:var(--ember); }
+    .manual a,summary,.foot a { min-height:44px; align-content:center; }
+    summary { cursor:pointer; width:fit-content; padding:.65rem 0; font-size:.9375rem; }
+    .demo,.usage { display:grid; grid-template-columns:minmax(0,.73fr) minmax(0,1.27fr); gap:clamp(2.5rem,6vw,7rem); padding-block:clamp(3rem,6vw,7.5rem); }
+    .demo { align-items:start; }
+    .demo-copy p,.usage-copy p,.ref-copy p,.install-copy p { margin-top:1rem; }
+    .demo-copy > a,.examples > a { display:inline-flex; align-items:center; margin-top:.65rem; }
+    .demo-copy p,.usage-copy p { font-size:clamp(1.0625rem,1.37vw,1.45rem); max-width:41ch; }
+    .recording { min-width:0; position:sticky; top:1.5rem; }
+    .cast-screen { background:#121314; }
+    .cast .ap-wrapper { max-width:100%; }
+    .cast :is(.ap-tooltip,.ap-overlay-help,.ap-overlay-info,.ap-overlay-error) { text-transform:lowercase; }
+    figcaption,.recording-tools { font-size:.875rem; }
+    figcaption { color:var(--soft); margin-top:.6rem; }
+    .recording-tools { display:flex; align-items:flex-start; justify-content:space-between; gap:.65rem 1.4rem; flex-wrap:wrap; margin-top:.15rem; }
+    .recording-tools > a { display:inline-flex; align-items:center; }
+    .steps { list-style:none; padding:0; margin:1.6rem 0 .4rem; }
+    .step { border-top:1px solid var(--rule); }
+    .step-go { display:flex; align-items:center; gap:.9rem; width:100%; min-height:44px; padding:.5rem 0; border:0; background:none; color:var(--soft); font:inherit; font-size:1rem; text-align:left; cursor:pointer; }
+    .step-go:hover,.step-go[aria-current="step"] { color:var(--ink); }
+    .step-n { min-width:2ch; font:400 .8rem/1 var(--mono); color:var(--soft); }
+    .step-go[aria-current="step"] .step-n { color:var(--ember); }
+    .term { display:none; margin:0 0 1rem; padding:.85rem .95rem; background:#121314; border-radius:6px; font-size:.84rem; line-height:1.5; color:var(--ink); }
+    .term .ps { color:var(--ember); }
+    .term .out { color:var(--soft); }
+    .term .todo { color:transparent; }
+    .term .cur { background:var(--soft); color:transparent; animation:blink 1s steps(1) infinite; }
+    @keyframes blink { 50% { background:transparent; } }
+    .cast-toggle > summary { display:none; }
+    .usage { border-top:1px solid var(--rule); align-items:baseline; }
+    .usage-copy details { margin-top:.65rem; }
+    .examples,.ref-copy,.install-copy,.facts { min-width:0; }
+    .row { padding:.85rem 0; border-top:1px solid var(--rule); }
+    .row:first-child { padding-top:0; border:0; }
+    .row dt,.facts dt,.check-label { font:400 .88rem/1.5 var(--mono); color:var(--soft); }
+    .row dd { margin-top:.35rem; font-size:clamp(.95rem,1.25vw,1.35rem); }
+    .dim { color:var(--ember); }
+    .row samp { display:block; color:var(--soft); }
+    .reference { display:grid; grid-template-columns:minmax(0,.73fr) minmax(0,1.27fr); align-items:start; gap:clamp(2.5rem,6vw,7rem); border-top:1px solid var(--rule); padding-block:clamp(3rem,5vw,7rem); }
+    .reference h2,.install-band h2 { font-size:clamp(1.9rem,3.3vw,3.8rem); }
+    .facts { margin-top:0; }
+    .facts > div { display:grid; grid-template-columns:4.5rem minmax(0,1fr); gap:.7rem; padding:.7rem 0; border-top:1px solid var(--rule); }
+    .facts dd,.reference p,.install-copy p { color:var(--soft); font-size:1rem; }
+    .facts dd { max-width:32em; }
+    .links { display:flex; flex-wrap:wrap; gap:0 1.5rem; }
+    .links a { display:inline-flex; align-items:center; color:var(--ink); }
+    .host-commands { margin-top:.4rem; }
+    .install-band { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); align-items:start; gap:clamp(2.5rem,6vw,7rem); border-top:1px solid var(--rule); padding-block:clamp(3rem,5vw,7rem); }
+    .oneliner { position:relative; display:flex; align-items:center; gap:.9rem; margin-top:1.4rem; padding:.55rem .55rem .55rem 1rem; background:#121314; border-radius:6px; font-family:var(--mono); }
+    .oneliner code { flex:1 1 auto; min-width:0; white-space:normal; overflow-wrap:anywhere; font-size:clamp(.9rem,1.15vw,1.05rem); line-height:1.5; color:var(--ink); }
+    .oneliner code::before { content:"$ "; color:var(--ember); }
+    .copy-btn { flex:none; min-width:64px; min-height:44px; padding:0 .9rem; border:1px solid var(--rule); border-radius:6px; background:transparent; color:var(--ink); font:400 .85rem/1 var(--mono); cursor:pointer; }
+    .copy-btn:hover { border-color:var(--ember); color:var(--ember); }
+    .copy-btn:disabled { visibility:hidden; }
+    .copy-status { position:absolute; right:.6rem; top:100%; padding-top:.3rem; font:400 .8rem/1.2 var(--mono); color:var(--soft); }
+    .install-copy .check-label { margin-top:1.6rem; max-width:none; }
+    .install-copy .dl-count { margin-top:.5rem; max-width:calc(100% - 10rem); font:400 .8rem/1.5 var(--mono); color:var(--soft); }
+    .foot-links { display:flex; flex-wrap:wrap; gap:0 1.2rem; }
+    .foot-links a { min-width:24px; justify-content:center; }
+    .foot { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0 1.2rem; border-top:1px solid var(--rule); padding-top:.8rem; padding-bottom:calc(env(safe-area-inset-bottom,0px) + .9rem); font:400 .875rem/1.5 var(--mono); }
+    .foot a { display:inline-flex; align-items:center; }
+    @media (max-width:47.99rem) {
+      :root { --gutter:clamp(1rem,4.6vw,1.8rem); }
+      .opening { padding-bottom:calc(env(safe-area-inset-bottom,0px) + clamp(1.8rem,8svh,5rem)); }
+      h1 { max-width:22ch; font-size:clamp(1.6rem,7.2vw,2.75rem); }
+      .command-line { font-size:clamp(1.3rem,7.75vw,3.4rem); margin-block:.8rem 1.75rem; }
+      .explanation { max-width:35ch; }
+      .hero-links { margin-top:1rem; }
+      .demo,.usage,.reference,.install-band { grid-template-columns:minmax(0,1fr); gap:1.35rem; padding-block:2.85rem; }
+      .demo-copy > a { margin:0; }
+      .demo-copy p,.usage-copy p { margin-top:.75rem; }
+      .recording { position:static; }
+      .term { display:block; }
+      .step-go { color:var(--ink); padding-top:.75rem; }
+      .step-go::after { content:"replay"; margin-left:auto; font:400 .75rem/1 var(--mono); color:var(--soft); }
+      .cast-toggle > summary { display:block; }
+      .reference { gap:2.8rem; }
+      .oneliner { flex-wrap:wrap; gap:.4rem; padding:.75rem .55rem .55rem .85rem; }
+      .oneliner code { flex-basis:100%; white-space:nowrap; overflow-x:auto; font-size:min(.9rem,3.1vw); }
+      .copy-btn { margin-left:auto; }
+
+    }
+    @media (pointer:coarse) {
+      .cast .ap-wrapper .ap-player { padding-bottom:12px; }
+      .cast .ap-player .ap-control-bar { height:44px; align-items:center; }
+      .cast .ap-control-bar button.ap-button { box-sizing:border-box; width:44px; height:44px; padding:0; justify-content:center; align-items:center; }
+      .cast .ap-control-bar .ap-progressbar { align-self:stretch; }
+    }
+    @media (max-height:32rem) and (orientation:landscape) {
+      .opening { padding-top:calc(env(safe-area-inset-top,0px) + 4.8rem); padding-bottom:calc(env(safe-area-inset-bottom,0px) + 1rem); }
+      .command-line { font-size:clamp(1.55rem,6.1vw,9vh); margin-block:.35rem .85rem; }
+      .explanation { font-size:1.05rem; max-width:55ch; }
+      .hero-links { margin-top:.25rem; }
+    }
+    [hidden] { display:none !important; }
+    /* motion: everything below starts in its final state unless the page script adds .motion to <html> */
+    .netmap { margin-top:clamp(1.8rem,3vw,2.6rem); max-width:27rem; }
+    .netmap svg { display:block; width:100%; height:auto; overflow:visible; }
+    .netmap text { letter-spacing:0; word-spacing:0; }
+    .netmap figcaption { margin-top:.8rem; color:var(--soft); font-size:.9rem; max-width:44ch; }
+    .nm-mode { font:400 12px var(--mono); fill:var(--soft); }
+    .nm-label { font:400 13px var(--mono); fill:var(--soft); }
+    .nm-net-label { fill:var(--ink); }
+    .nm-vm { fill:var(--char); stroke:var(--ember); stroke-width:2; }
+    .nm-vm-mark { fill:none; stroke:var(--ember); stroke-width:3; }
+    .nm-vm-label { font:600 15px var(--mono); fill:var(--ink); }
+    .nm-live { fill:none; stroke-width:2; stroke-linecap:round; }
+    .nm-pass { stroke:var(--ember); }
+    .nm-block { stroke:var(--soft); }
+    .nm-rest { fill:none; stroke:var(--rule); stroke-width:1.5; stroke-dasharray:3 5; }
+    .nm-wall { stroke:var(--ember); stroke-width:3.5; stroke-linecap:round; }
+    .nm-end { fill:var(--char); stroke:var(--rule); stroke-width:1.5; }
+    .nm-net { stroke:var(--ember); fill:var(--ember); }
+    .nm-pkt { fill:var(--ink); }
+    .nm-pkt.pass { fill:var(--ember); }
+
+    .motion .netmap .nm-live { stroke-dasharray:1; stroke-dashoffset:1; }
+    .motion .netmap .nm-wall { opacity:0; transform-box:fill-box; transform-origin:center; transform:scale(.2); }
+    .motion .netmap .nm-net { transform-box:fill-box; transform-origin:center; }
+    .motion .netmap.run .nm-live { stroke-dashoffset:0; transition:stroke-dashoffset .7s ease-out calc(.25s + var(--d,0) * .15s); }
+    .motion .netmap.run .nm-pass { transition-delay:0s; }
+    .motion .netmap.run .nm-wall { opacity:1; transform:none; transition:opacity .2s calc(.95s + var(--d,0) * .15s), transform .35s cubic-bezier(.3,1.6,.5,1) calc(.95s + var(--d,0) * .15s); }
+    .nm-wall.hit { animation:wallhit .4s ease-out; }
+    .nm-net.hit { animation:nethit .5s ease-out; }
+    @keyframes wallhit { 0% { stroke-width:6; stroke:var(--ink); } 100% { stroke-width:3.5; } }
+    @keyframes nethit { 0% { transform:scale(1.8); } 100% { transform:scale(1); } }
+
+    .motion .mark path { stroke-dasharray:1; stroke-dashoffset:1; animation:markdraw .55s ease-out .15s forwards; }
+    .motion .mark path + path { animation-delay:.5s; }
+    @keyframes markdraw { to { stroke-dashoffset:0; } }
+
+    .motion #shell-command:not(.typed), .motion .ex-cmd:not(.typed) { color:transparent; }
+    .typing .todo { color:transparent; }
+    .typing .cur { background:currentColor; animation:blink 1s steps(1) infinite; }
+    .typing .cur > span { color:var(--ember); }
+    .hero-out { margin:-.8rem 0 1.6rem; font:400 clamp(.85rem,1.2vw,1.1rem)/1.4 var(--mono); }
+    .motion .hero-out { opacity:0; transform:translateY(6px); transition:opacity .5s, transform .5s; }
+    .motion .hero-out.on { opacity:.8; transform:none; }
+
+    .examples .row { position:relative; }
+    .examples .gone { display:none; margin-left:.6rem; font:400 .8rem var(--mono); color:var(--ember); }
+    .motion .examples .row.burnt pre { animation:burn 1.1s ease-in forwards; }
+    .motion .examples .row.burnt .gone { display:inline; }
+    @keyframes burn { 0% { color:var(--ink); text-shadow:none; } 35% { color:var(--ember); text-shadow:0 0 10px rgba(250,121,74,.8); text-decoration-line:none; } 70%,100% { color:var(--soft); text-shadow:none; text-decoration-line:line-through; } }
+    .motion .examples samp.wait { visibility:hidden; }
+
+    @media (prefers-reduced-motion: reduce) { .motion * { animation:none !important; transition:none !important; } }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#main">skip to content</a>
+  <div class="wrap" id="top">
+      <header class="mast inset">
+        <a class="wordmark" href="#top" aria-label="burner home"><svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><path pathLength="1" d="M8 10 L23 24 L8 38" fill="none" stroke="currentColor" stroke-width="6" stroke-linejoin="miter" stroke-miterlimit="10"/><path pathLength="1" d="M30 8 H39 V40 H30" fill="none" stroke="currentColor" stroke-width="6" stroke-linejoin="miter"/></svg>burner</a>
+        <nav aria-label="main navigation"><a href="#install">install</a><a href="#threat-model">isolation</a><a href="/roadmap">roadmap</a><a href="https://github.com/patrickhere/burner">github</a></nav>
+      </header>
+    <main id="main">
+      <section class="opening intro inset" aria-labelledby="intro-title">
+        <h1 id="intro-title">throwaway linux vms on your own hardware</h1>
+        <div class="command-line">
+          <span class="prompt" aria-hidden="true">$</span>
+          <button class="copy" type="button" data-copy="shell-command" aria-label="copy sudo burner shell" disabled><code id="shell-command">sudo burner shell</code><span class="copy-icon" aria-hidden="true"></span></button>
+          <span id="copy-status" role="status"></span>
+        </div>
+        <p class="hero-out" aria-hidden="true">burner: fresh Alpine Linux v3.24 VM. nothing is kept when you exit.</p>
+        <p class="explanation">open a root shell in a fresh vm on your linux host with kvm, or natively on an apple silicon mac. exit the shell and burner deletes the vm and its scratch disk.</p>
+        <div class="hero-links"><a href="#install">install burner</a><a href="#demo">watch the demo</a></div>
+      </section>
+    <div class="manual">
+      <section class="demo inset" id="demo" aria-labelledby="demo-title">
+        <div class="demo-copy">
+          <h2 id="demo-title">a burner session</h2>
+          <p>run a command, pass files through a vm, and open an alpine shell. watch what comes back to the host when each vm exits.</p>
+          <ol class="steps" aria-label="steps in the recording">
+          <li class="step"><button class="step-go" type="button"><span class="step-n" aria-hidden="true">01</span>run a command</button><pre class="term"><code><span class="ps">$ </span><span class="cmd" data-wait="2">sudo burner run -- 'uname -sr; cat /etc/alpine-release'</span>
+<span class="out">Linux 6.1.188+
+3.24.4</span></code></pre></li>
+          <li class="step"><button class="step-go" type="button"><span class="step-n" aria-hidden="true">02</span>exit codes</button><pre class="term"><code><span class="ps">$ </span><span class="cmd" data-wait="2">sudo burner run -- 'echo hi; exit 7'; echo "exit: $?"</span>
+<span class="out">hi
+exit: 7</span></code></pre></li>
+          <li class="step"><button class="step-go" type="button"><span class="step-n" aria-hidden="true">03</span>web access</button><pre class="term"><code><span class="ps">$ </span><span class="cmd" data-wait="2">sudo burner run --net web -- 'curl -sI https://github.com | head -1'</span>
+<span class="out">HTTP/2 200</span></code></pre></li>
+          <li class="step"><button class="step-go" type="button"><span class="step-n" aria-hidden="true">04</span>lan blocked</button><pre class="term"><code><span class="ps">$ </span><span class="cmd" data-wait="2">sudo burner run --net web -- 'nc -z -w 3 192.168.1.1 80 &amp;&amp; echo reachable || echo blocked'</span>
+<span class="out">blocked</span></code></pre></li>
+          <li class="step"><button class="step-go" type="button"><span class="step-n" aria-hidden="true">05</span>files in</button><pre class="term"><code><span class="ps">$ </span><span class="cmd" data-wait="0.3">mkdir -p demo &amp;&amp; echo 'echo "hello from $(hostname), $(nproc) cpu"' &gt; demo/run.sh</span>
+<span class="ps">$ </span><span class="cmd" data-wait="2">tar -C demo -c . | sudo burner run --in tar -- 'sh run.sh'</span>
+<span class="out">hello from burner, 1 cpu</span></code></pre></li>
+          <li class="step"><button class="step-go" type="button"><span class="step-n" aria-hidden="true">06</span>files out</button><pre class="term"><code><span class="ps">$ </span><span class="cmd" data-wait="2">sudo burner run --result tar -- 'echo built &gt; /out/artifact.txt' | tar -xOf - out/artifact.txt</span>
+<span class="out">built</span></code></pre></li>
+          <li class="step"><button class="step-go" type="button"><span class="step-n" aria-hidden="true">07</span>time limit</button><pre class="term"><code><span class="ps">$ </span><span class="cmd" data-wait="2">sudo burner run --ttl 15s -- 'sleep 60'; echo "exit: $?"</span>
+<span class="out">Terminated
+burner: stopped at the 15s time limit, the output and /out up to then are above
+exit: 124</span></code></pre></li>
+          <li class="step"><button class="step-go" type="button"><span class="step-n" aria-hidden="true">08</span>alpine shell</button><pre class="term"><code><span class="ps">$ </span><span class="cmd" data-wait="2">sudo burner shell alpine</span>
+<span class="out">burner: fresh Alpine Linux v3.24 VM. nothing is kept when you exit.</span>
+<span class="ps">burner:~# </span><span class="cmd" data-wait="0.2">cat /etc/os-release | head -2</span>
+<span class="out">NAME="Alpine Linux"
+ID=alpine</span>
+<span class="ps">burner:~# </span><span class="cmd" data-wait="0.6">exit</span>
+<span class="ps">$ </span></code></pre></li>
+          <li class="step"><button class="step-go" type="button"><span class="step-n" aria-hidden="true">09</span>launcher</button><pre class="term"><code><span class="ps">$ </span><span class="cmd" data-wait="0.4">burner-tui</span>
+<span class="out"> will run:
+ sudo burner shell alpine
+ 0 of 2 VMs, 0M of 3072M memory
+ no VMs running</span></code></pre></li>
+          </ol>
+          <a href="https://github.com/patrickhere/burner/blob/main/README.md#what-it-does">command reference</a>
+        </div>
+        <div class="recording">
+          <details class="cast-toggle" open>
+            <summary>watch the full recording, best on a wider screen</summary>
+            <figure class="cast">
+              <div class="cast-screen" id="demo-player" role="group" aria-label="recorded burner session" aria-describedby="demo-caption"></div>
+              <figcaption id="demo-caption">1:07 · recorded on a linux host · real alpine microvms · pauses over 2s are cut to 2s</figcaption>
+            </figure>
+          </details>
+          <div class="recording-tools"><a href="burner-demo.cast" download>download the .cast</a></div>
+        </div>
+      </section>
+      <section class="usage inset" id="usage" aria-labelledby="usage-title">
+        <div class="usage-copy">
+          <h2 id="usage-title">what's left after a run</h2>
+          <p>a command's output and exit code come back to your shell. everything else stays on a scratch disk that disappears with the vm, unless you pass <code>--result tar</code>, which hands back whatever the command left in <code>/out</code>.</p>
+          <details><summary>why the file disappears</summary><p>each run starts from the same read-only image and gets a fresh writable disk. create a file in one vm and the next starts clean.</p></details>
+        </div>
+        <div class="examples"><dl><div class="row"><dt>first vm<span class="gone">deleted</span></dt><dd><pre><code><span class="dim" aria-hidden="true">$ </span><span class="ex-cmd">sudo burner run -- 'touch /tmp/marker'</span></code></pre></dd></div><div class="row"><dt>fresh vm</dt><dd><pre><code><span class="dim" aria-hidden="true">$ </span><span class="ex-cmd">sudo burner run -- 'test ! -e /tmp/marker &amp;&amp; echo clean'</span></code></pre><samp>clean</samp></dd></div></dl></div>
+      </section>
+      <section class="reference inset" id="threat-model" aria-labelledby="isolation-title">
+        <div class="ref-copy">
+          <h2 id="isolation-title">isolation</h2>
+          <p>burner started on my homelab as a way to try unfamiliar install scripts away from the machine with my keys.</p>
+          <p class="links"><a href="https://github.com/patrickhere/burner/blob/main/README.md#what-it-protects-against">threat model</a><a href="https://github.com/patrickhere/burner/blob/main/tests/network.sh">network tests</a></p>
+<figure class="netmap" id="netmap">
+<svg viewBox="0 0 420 290" role="img" aria-labelledby="netmap-title">
+<title id="netmap-title">a burner vm with web access: traffic to the internet goes through, traffic to your lan, the host, other vms and vpn routes is blocked</title>
+<text class="nm-mode" x="0" y="12">--net web</text>
+<path class="nm-live nm-pass" id="nm-r-net" d="M210 128 L210 40"/>
+<circle class="nm-end nm-net" cx="210" cy="32" r="6"/>
+<text class="nm-label nm-net-label" x="224" y="36">internet</text>
+<path class="nm-rest" d="M104.9 109.2 L64 84"/>
+<path class="nm-live nm-block" id="nm-r-lan" style="--d:0" d="M155 140 L104.9 109.2"/>
+<line class="nm-wall" id="nm-w-lan" style="--d:0" x1="110.2" y1="100.7" x2="99.7" y2="117.7"/>
+<circle class="nm-end" cx="64" cy="84" r="4"/>
+<text class="nm-label" x="14" y="74" text-anchor="start">your lan</text>
+<path class="nm-rest" d="M104.9 190.8 L64 216"/>
+<path class="nm-live nm-block" id="nm-r-host" style="--d:1" d="M155 160 L104.9 190.8"/>
+<line class="nm-wall" id="nm-w-host" style="--d:1" x1="99.7" y1="182.3" x2="110.2" y2="199.3"/>
+<circle class="nm-end" cx="64" cy="216" r="4"/>
+<text class="nm-label" x="14" y="236" text-anchor="start">the host</text>
+<path class="nm-rest" d="M315.1 109.2 L356 84"/>
+<path class="nm-live nm-block" id="nm-r-vms" style="--d:2" d="M265 140 L315.1 109.2"/>
+<line class="nm-wall" id="nm-w-vms" style="--d:2" x1="320.3" y1="117.7" x2="309.8" y2="100.7"/>
+<circle class="nm-end" cx="356" cy="84" r="4"/>
+<text class="nm-label" x="406" y="74" text-anchor="end">other vms</text>
+<path class="nm-rest" d="M315.1 190.8 L356 216"/>
+<path class="nm-live nm-block" id="nm-r-vpn" style="--d:3" d="M265 160 L315.1 190.8"/>
+<line class="nm-wall" id="nm-w-vpn" style="--d:3" x1="309.8" y1="199.3" x2="320.3" y2="182.3"/>
+<circle class="nm-end" cx="356" cy="216" r="4"/>
+<text class="nm-label" x="406" y="236" text-anchor="end">vpn, tailnet</text>
+<rect class="nm-vm" x="155" y="125" width="110" height="50" rx="6"/>
+<path class="nm-vm-mark" d="M174 140 L183 150 L174 160 M190 139 H196 V161 H190" />
+<text class="nm-vm-label" x="206" y="155">vm</text>
+<g id="nm-packets"></g>
+</svg>
+<figcaption>with web access a vm reaches the internet. the lan, the host, other vms and anything behind a vpn stay blocked, checked by <a href="https://github.com/patrickhere/burner/blob/main/tests/network.sh">the network tests</a>.</figcaption>
+</figure>
+        </div>
+        <dl class="facts"><div><dt>network</dt><dd><code>run</code> starts offline. <code>shell</code> defaults to web access. guest traffic to the host, lan, and other vms is blocked. if the filter can't refresh, vms lose the network instead of keeping a stale one. on a home network, configure the block for your router's public ip too.</dd></div><div><dt>files</dt><dd>each guest gets its own kernel and scratch disk. you choose which files go in. with web access, anything you send to the guest can leave.</dd></div><div><dt>process</dt><dd>on linux each vm's firecracker runs under the jailer as its own uid, in its own cgroup with cpu, memory and pid caps. on a mac each vm is libkrun on hypervisor.framework and runs as you, which is weaker. the <a href="https://github.com/patrickhere/burner/blob/main/README.md#what-it-protects-against">threat model</a> says how.</dd></div><div><dt>results</dt><dd>the host never mounts anything a guest wrote. result tars are read by a separate unprivileged user with hard limits, and only files and directories get through.</dd></div><div><dt>status</dt><dd>early, with one maintainer, and nobody outside the project has reviewed its security yet. the threat model excludes bugs in firecracker or kvm and cpu side channels.</dd></div></dl>
+      </section>
+      <section class="install-band inset" id="install" aria-labelledby="install-title">
+        <div class="install-copy">
+          <h2 id="install-title">install burner</h2>
+          <p>one line on a linux host with kvm, or an apple silicon mac on macos 15 or later (through homebrew). on linux it installs what burner needs, checks the release's sha256, sets up firecracker and the reaper, and builds the alpine image. on a mac homebrew builds burner, pulls in libkrun, and <code>burner setup</code> installs the pinned kernel and image.</p>
+          <div class="oneliner"><code id="install-command">curl -fsSL https://get.burnervm.dev | sh</code><button class="copy-btn" type="button" data-copy="install-command" aria-label="copy the install command" disabled>copy</button><span class="copy-status" role="status"></span></div>
+          <p class="dl-count" id="dl-count" title="burner release downloads from github plus the crate on crates.io, updated hourly" hidden></p>
+          <p>piping to sh means trusting the script. read it first with <code class="parts"><span>curl -fsSL</span> <span>https://get.burnervm.dev</span> <span>| less</span></code>, or install from the release tarball by hand.</p>
+          <p>tested most on ubuntu and debian on x86_64. arm64 installs and boots vms too (that's the recording), but it's newer.</p>
+          <p class="links"><a href="https://github.com/patrickhere/burner/releases/latest">latest release</a><a href="https://github.com/patrickhere/burner/blob/main/README.md#install-details">installation guide</a><a href="https://crates.io/crates/burnervm">crates.io</a></p>
+          <p class="check-label">then check the host and open a shell. no sudo on a mac.</p><pre class="host-commands"><code>sudo burner doctor
+sudo burner shell</code></pre>
+        </div>
+        <div class="recording">
+          <details class="cast-toggle" id="install-toggle" open>
+            <summary>watch the install, best on a wider screen</summary>
+            <figure class="cast">
+              <div class="cast-screen" id="install-player" role="group" aria-label="recorded burner install" aria-describedby="install-caption"></div>
+              <figcaption id="install-caption">0:20 · a fresh arm64 linux machine · the real installer, then a first vm</figcaption>
+            </figure>
+          </details>
+          <div class="recording-tools"><a href="burner-installer.cast" download>download the .cast</a></div>
+        </div>
+      </section>
+    </div>
+    </main>
+    <footer class="foot inset"><span>burner · mit or apache-2.0</span><nav class="foot-links" aria-label="burner elsewhere"><a href="https://x.com/burnervm">x</a><a href="https://bsky.app/profile/burnervm.dev">bluesky</a><a href="https://github.com/burnervm">github</a><a href="https://crates.io/crates/burnervm">crates.io</a><a href="https://github.com/patrickhere/burner/blob/main/SECURITY.md">report a security issue</a></nav></footer>
+  </div>
+  <script src="assets/asciinema-player/asciinema-player.min.js"></script>
+  <script>
+    // desktop: the full recording, steps jump to its chapter markers.
+    // phone: each step is a card that types out the same commands with the recording's timing.
+    const narrow = matchMedia("(max-width:47.99rem)");
+    const calm = matchMedia("(prefers-reduced-motion: reduce)");
+    const toggle = document.querySelector(".cast-toggle");
+    const stepButtons = [...document.querySelectorAll(".step-go")];
+    let demo;
+
+    function makePlayer() {
+      if (demo) return demo;
+      demo = AsciinemaPlayer.create("burner-demo.cast", document.getElementById("demo-player"), {
+        controls: true,
+        fit: "width",
+        poster: "npt:5",
+        theme: "asciinema",
+        terminalFontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+      });
+      demo.addEventListener("marker", ({ index }) => markStep(index));
+      return demo;
+    }
+    function markStep(i) {
+      stepButtons.forEach((b, n) => n === i ? b.setAttribute("aria-current", "step") : b.removeAttribute("aria-current"));
+    }
+
+    // text after the playhead stays in place, just transparent, so cards never
+    // change height while they type and screen readers and copy get the full text
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const runs = new WeakMap();
+    function show(el, n, cursor) {
+      const t = el.dataset.text;
+      const done = document.createElement("span");
+      const rest = document.createElement("span");
+      done.textContent = t.slice(0, n);
+      rest.className = "todo";
+      if (cursor && n < t.length) {
+        const cur = document.createElement("span");
+        cur.className = "cur";
+        cur.textContent = t[n];
+        rest.textContent = t.slice(n + 1);
+        el.replaceChildren(done, cur, rest);
+      } else {
+        rest.textContent = t.slice(n);
+        el.replaceChildren(done, rest);
+      }
+    }
+    function parts(term) {
+      const ps = [...term.querySelectorAll(".ps,.cmd,.out")];
+      ps.forEach(p => { if (p.dataset.text === undefined) p.dataset.text = p.textContent; });
+      return ps;
+    }
+    async function play(term) {
+      const run = (runs.get(term) || 0) + 1;
+      runs.set(term, run);
+      const live = () => runs.get(term) === run;
+      const ps = parts(term);
+      ps.forEach(p => show(p, 0, false));
+      for (const [i, p] of ps.entries()) {
+        if (!live()) return;
+        const t = p.dataset.text;
+        if (!p.classList.contains("cmd")) {
+          show(p, t.length, false);
+          if (p.classList.contains("out")) await sleep(150);
+          continue;
+        }
+        for (let n = 0; n < t.length; n++) {
+          if (!live()) return;
+          show(p, n, true);
+          await sleep(45);
+        }
+        show(p, t.length, false);
+        await sleep(250);
+        // the cursor waits where the output will start, like the VM booting in the recording
+        const next = ps[i + 1];
+        if (next) show(next, 0, true);
+        await sleep(Number(p.dataset.wait || 0.15) * 1000);
+      }
+    }
+
+    function setUp() {
+      if (narrow.matches) {
+        toggle.open = false;
+        if (!calm.matches) {
+          const terms = document.querySelectorAll(".term");
+          terms.forEach(t => parts(t).forEach(p => show(p, 0, false)));
+          // cards on screen start 0.7s apart, in page order. a card scrolled past
+          // before it ever showed is filled in complete, so nothing sits blank
+          const list = [...terms];
+          const started = new Set();
+          let nextAt = 0;
+          const finish = t => { started.add(t); parts(t).forEach(p => show(p, p.dataset.text.length, false)); };
+          const io = new IntersectionObserver(entries => entries
+            .filter(e => e.isIntersecting)
+            .sort((a, b) => list.indexOf(a.target) - list.indexOf(b.target))
+            .forEach(e => {
+              const t = e.target;
+              io.unobserve(t);
+              if (started.has(t)) return;
+              list.slice(0, list.indexOf(t)).forEach(x => { if (!started.has(x)) { io.unobserve(x); finish(x); } });
+              started.add(t);
+              const now = performance.now();
+              nextAt = Math.max(now, nextAt);
+              setTimeout(() => play(t), nextAt - now);
+              nextAt += 700;
+            }), { threshold: 0.6 });
+          terms.forEach(t => io.observe(t));
+        }
+      } else {
+        toggle.open = true;
+        makePlayer();
+      }
+    }
+    toggle.addEventListener("toggle", () => { if (toggle.open) makePlayer(); });
+    narrow.addEventListener("change", e => { if (!e.matches) { toggle.open = true; makePlayer(); } });
+    stepButtons.forEach((b, i) => b.addEventListener("click", () => {
+      if (narrow.matches) {
+        if (!calm.matches) play(b.nextElementSibling);
+        return;
+      }
+      const p = makePlayer();
+      markStep(i);
+      Promise.resolve(p.seek({ marker: i })).then(() => p.play()).catch(() => {});
+    }));
+    setUp();
+
+    // the install recording plays while it's on screen, holds its last frame for 5s so the
+    // first vm's output can be read, then starts over. reduced motion: it waits on its last frame
+    const installToggle = document.getElementById("install-toggle");
+    const INSTALL_HOLD_MS = 5000;
+    let installer;
+    function makeInstaller() {
+      if (installer) return installer;
+      const box = document.getElementById("install-player");
+      installer = AsciinemaPlayer.create("burner-installer.cast", box, {
+        controls: true,
+        fit: "width",
+        loop: false,
+        idleTimeLimit: 2,
+        poster: "npt:20",
+        theme: "asciinema",
+        terminalFontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+      });
+      if (!calm.matches) {
+        let onScreen = false, restart;
+        const replay = () => Promise.resolve(installer.seek(0)).then(() => installer.play()).catch(() => {});
+        installer.addEventListener("ended", () => {
+          clearTimeout(restart);
+          restart = setTimeout(() => { if (onScreen) replay(); }, INSTALL_HOLD_MS);
+        });
+        new IntersectionObserver(entries => entries.forEach(e => {
+          onScreen = e.isIntersecting;
+          if (onScreen) Promise.resolve(installer.play()).catch(() => {});
+          else { clearTimeout(restart); Promise.resolve(installer.pause()).catch(() => {}); }
+        }), { threshold: 0.4 }).observe(box);
+      }
+      return installer;
+    }
+    if (narrow.matches) installToggle.open = false; else makeInstaller();
+    installToggle.addEventListener("toggle", () => { if (installToggle.open) makeInstaller(); });
+    narrow.addEventListener("change", e => { if (!e.matches) { installToggle.open = true; makeInstaller(); } });
+  </script>
+  <script>
+    document.querySelectorAll("[data-copy]").forEach(btn => {
+      const source = document.getElementById(btn.dataset.copy);
+      const status = btn.parentElement.querySelector('[role="status"]');
+      let clear;
+      btn.disabled = false;
+      btn.addEventListener("click", async () => {
+        clearTimeout(clear);
+        try {
+          await navigator.clipboard.writeText(source.textContent);
+          status.textContent = "copied";
+        } catch {
+          const selection = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(source);
+          selection.removeAllRanges();
+          selection.addRange(range);
+          let copied = false;
+          try { copied = document.execCommand("copy"); } catch {}
+          if (copied) selection.removeAllRanges();
+          status.textContent = copied ? "copied" : "command selected";
+        }
+        clear = setTimeout(() => { status.textContent = ""; }, 2200);
+      });
+    });
+    document.querySelector('.hero-links a[href="#demo"]').addEventListener("click", () => {
+      if (!narrow.matches) Promise.resolve(makePlayer().play()).catch(() => {});
+    });
+    // stays hidden if the count can't be had
+    fetch("/stats.json").then(r => r.ok ? r.json() : null).then(s => {
+      if (!s || !Number.isInteger(s.downloads) || s.downloads < 1) return;
+      const el = document.getElementById("dl-count");
+      el.textContent = `${s.downloads.toLocaleString("en-US")} downloads so far`;
+      el.hidden = false;
+    }).catch(() => {});
+
+  </script>
+  <script>
+  (() => {
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    document.documentElement.classList.add("motion");
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const onView = (el, fn, threshold = 0.35) => {
+      const io = new IntersectionObserver(es => es.forEach(e => {
+        if (e.isIntersecting) { io.unobserve(e.target); fn(e.target); }
+      }), { threshold });
+      io.observe(el);
+    };
+
+    // typed text keeps its full content in the DOM (copy buttons read textContent),
+    // the part not typed yet is only transparent
+    async function type(el, speed = 45) {
+      const t = el.textContent;
+      el.classList.add("typing", "typed");
+      for (let n = 0; n <= t.length; n++) {
+        const done = document.createElement("span");
+        const cur = document.createElement("span");
+        const rest = document.createElement("span");
+        done.textContent = t.slice(0, n);
+        cur.className = "cur";
+        rest.className = "todo";
+        rest.textContent = t.slice(n + 1);
+        const c = document.createElement("span");
+        c.textContent = n < t.length ? t[n] : "";
+        cur.append(c);
+        if (n < t.length) el.replaceChildren(done, cur, rest); else el.replaceChildren(done);
+        await sleep(speed + Math.random() * 25);
+      }
+      el.textContent = t;
+      el.classList.remove("typing");
+    }
+
+    // hero
+    const cmd = document.getElementById("shell-command");
+    const out = document.querySelector(".hero-out");
+    (async () => {
+      await sleep(700);
+      await type(cmd, 60);
+      await sleep(450);
+      out && out.classList.add("on");
+    })();
+
+    // what's left after a run
+    const ex = document.querySelector(".examples");
+    if (ex) {
+      const [first, fresh] = ex.querySelectorAll(".row");
+      const freshOut = fresh && fresh.querySelector("samp");
+      const code = r => r.querySelector(".ex-cmd");
+      freshOut && freshOut.classList.add("wait");
+      onView(ex, async () => {
+        await sleep(300);
+        await type(code(first), 32);
+        await sleep(500);
+        first.classList.add("burnt");
+        await sleep(1300);
+        await type(code(fresh), 28);
+        await sleep(600);
+        freshOut && freshOut.classList.remove("wait");
+      }, 0.5);
+    }
+
+    // isolation map: draw the routes, then keep sending packets while it's on screen
+    const map = document.getElementById("netmap");
+    if (map) {
+      const svg = map.querySelector("svg");
+      const box = map.querySelector("#nm-packets");
+      const net = map.querySelector(".nm-net");
+      const routes = ["net", "lan", "host", "vms", "vpn"].map(k => ({
+        k, path: map.querySelector("#nm-r-" + k), wall: map.querySelector("#nm-w-" + k)
+      }));
+      let live = false, timer;
+      const bump = (el, cls) => { el.classList.remove(cls); void el.getBBox(); el.classList.add(cls); };
+      function send(r) {
+        const len = r.path.getTotalLength();
+        const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+        dot.setAttribute("r", "3.2");
+        dot.setAttribute("class", "nm-pkt" + (r.k === "net" ? " pass" : ""));
+        box.append(dot);
+        const t0 = performance.now(), dur = 900 + len * 6;
+        const step = now => {
+          const f = Math.min(1, (now - t0) / dur);
+          const p = r.path.getPointAtLength(f * len);
+          dot.setAttribute("cx", p.x);
+          dot.setAttribute("cy", p.y);
+          if (f < 1) return requestAnimationFrame(step);
+          if (r.k === "net") bump(net, "hit"); else bump(r.wall, "hit");
+          dot.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 250 }).onfinish = () => dot.remove();
+        };
+        requestAnimationFrame(step);
+      }
+      function loop() {
+        clearTimeout(timer);
+        if (!live || document.hidden) return;
+        send(Math.random() < 0.35 ? routes[0] : routes[1 + Math.floor(Math.random() * 4)]);
+        timer = setTimeout(loop, 520 + Math.random() * 380);
+      }
+      onView(map, () => { map.classList.add("run"); setTimeout(() => { live = true; loop(); }, 1900); }, 0.4);
+      new IntersectionObserver(es => es.forEach(e => {
+        if (!map.classList.contains("run")) return;
+        live = e.isIntersecting;
+        if (live) loop();
+      })).observe(svg);
+      document.addEventListener("visibilitychange", loop);
+    }
+  })();
+  </script>
+</body>
+</html>

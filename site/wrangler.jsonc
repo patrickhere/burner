@@ -1,0 +1,12 @@
+{
+  "name": "burnervm-site",
+  "compatibility_date": "2026-11-18",
+  "main": "src/worker.js",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/*.mp4", "/stats.json"]
+  },
+  "triggers": { "crons": ["7 * * * *"] },
+  "d1_databases": [{ "binding": "DB", "database_name": "burner-stats", "database_id": "782ec870-f06b-4a1c-8abf-ed030d6d836a" }]
+}
