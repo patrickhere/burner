@@ -496,6 +496,10 @@ fn install(r: &mut Report, cfg: &Config) {
     ] {
         let p = root.join(rel);
         if p.exists() {
+            if let Err(e) = config::trusted_file(&p) {
+                r.line(Level::Fail, what, format!("{e:#}"));
+                continue;
+            }
             let ver = if rel.starts_with("bin/") {
                 run_ok(&p.to_string_lossy(), &["--version"])
             } else {

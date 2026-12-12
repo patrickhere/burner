@@ -276,7 +276,7 @@ fn launch_vm(
     // before the VMM, so nothing after it can fail
     let dir = cfg.paths.root.join("run").join(id).join("inspect");
     fs::create_dir(&dir)?;
-    let bin = fs::canonicalize(cfg.paths.root.join("bin")).context("no firecracker installed")?;
+    let bin = launch::trusted_bin(cfg)?;
     let mut jailer = Command::new(bin.join("jailer"));
     jailer.process_group(0);
     let me = std::process::id() as libc::pid_t;
