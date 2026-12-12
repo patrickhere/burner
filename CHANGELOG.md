@@ -1,5 +1,10 @@
 # changelog
 
+## 0.4.2
+
+- as root, burner reads its config through the path it checked instead of opening `--config` again, so a symlink changed in between can no longer hand it a config that was never checked
+- as root, burner refuses a `paths.root`, jailer, firecracker, kernel or image that anyone but root can write, at run time and in `doctor`, so a writable file can no longer be swapped in for what burner runs as root
+
 ## 0.4.1
 
 - doctor and explain on a mac with two default routes (ethernet and wifi, same router) no longer call the default resolvers blocked. the second default has the scoped flag (`I` in netstat), the kernel doesn't send traffic by it, and it was counted as a blocked 0.0.0.0/0. runs were never affected, only the report (#14)

@@ -1,6 +1,6 @@
 [package]
 name = "burner-guest"
-version = "0.4.1"
+version = "0.4.2"
 description = "burner's helper inside the VM: exec events, the file walk for --report, --user"
 publish = false
 edition.workspace = true

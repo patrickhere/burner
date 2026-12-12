@@ -280,7 +280,7 @@ each of `runs` is a `run` above without `result`. `this_machine` is false when t
  "images":["/var/lib/burner/images/alpine/rootfs.ext4"]}
 
 // version: needs no config. guest_protos is every guest protocol it boots
-{"version":"0.4.1","schema":1,"guest_proto":3,"guest_protos":[1,3],"backend":"firecracker","os":"linux","arch":"x86_64"}
+{"version":"0.4.2","schema":1,"guest_proto":3,"guest_protos":[1,3],"backend":"firecracker","os":"linux","arch":"x86_64"}
 
 // hosts: what ~/.config/burner/hosts.toml has. checks is null without --check
 {"path":"/home/pat/.config/burner/hosts.toml","hosts":[{"name":"mini","addrs":["10.1.0.81","mini.tail1234.ts.net"],
