@@ -127,6 +127,11 @@ pub const SPECIAL: &[Special] = &[
     sp(10, 0, 8, "private range"),
     sp(100, 64, 10, "cgnat and tailscale"),
     sp(127, 0, 8, "loopback"),
+    Special {
+        net: Ipv4Addr::new(168, 63, 129, 16),
+        prefix: 32,
+        label: "azure platform (wireserver)",
+    },
     sp(169, 254, 16, "cloud metadata and link-local"),
     sp(172, 16, 12, "private range"),
     Special {
@@ -2679,6 +2684,7 @@ pub(crate) mod tests {
             "10.0.0.0/8",
             "100.64.0.0/10",
             "127.0.0.0/8",
+            "168.63.129.16/32",
             "169.254.0.0/16",
             "172.16.0.0/12",
             "192.0.0.0/24",
@@ -2819,6 +2825,11 @@ pub(crate) mod tests {
         assert_eq!(label([100, 100, 100, 100]), Some("cgnat and tailscale"));
         assert_eq!(label([255, 255, 255, 255]), Some("reserved and broadcast"));
         assert_eq!(label([140, 82, 112, 3]), None);
+        assert_eq!(
+            label([168, 63, 129, 16]),
+            Some("azure platform (wireserver)")
+        );
+        assert_eq!(label([168, 63, 129, 17]), None);
     }
 
     #[test]
