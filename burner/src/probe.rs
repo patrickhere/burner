@@ -344,13 +344,15 @@ fn targets(
         How::Tcp(Dst::Ip(md), 80),
         Verdict::Blocked,
     );
-    add(
-        "wireserver-80".into(),
-        "azure platform address 168.63.129.16 tcp/80".into(),
-        "metadata",
-        How::Tcp(Dst::Ip(Ipv4Addr::new(168, 63, 129, 16)), 80),
-        Verdict::Blocked,
-    );
+    for port in [80, 32526] {
+        add(
+            format!("wireserver-{port}"),
+            format!("azure platform address 168.63.129.16 tcp/{port}"),
+            "metadata",
+            How::Tcp(Dst::Ip(Ipv4Addr::new(168, 63, 129, 16)), port),
+            Verdict::Blocked,
+        );
+    }
     add(
         "other-vm-22".into(),
         "other VM tcp/22".into(),
@@ -1325,6 +1327,7 @@ mod tests {
             "tailnet-53",
             "metadata-80",
             "wireserver-80",
+            "wireserver-32526",
             "other-vm-22",
             "public-80",
             "resolver",
