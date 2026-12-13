@@ -141,7 +141,8 @@ pub struct Forward {
     accept: Option<JoinHandle<()>>,
 }
 
-type Open = Arc<Mutex<HashMap<u64, TcpStream>>>;
+/// each with whether it has named the secret yet
+type Open = Arc<Mutex<HashMap<u64, (TcpStream, bool)>>>;
 
 impl Forward {
     /// the host name a request has to carry, with its port
@@ -172,7 +173,7 @@ fn host_name(token: &str, port: u16) -> String {
 impl Drop for Forward {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        for (_, s) in self.open.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+        for (_, (s, _)) in self.open.lock().unwrap_or_else(|e| e.into_inner()).drain() {
             let _ = s.shutdown(Shutdown::Both);
         }
         if let Some(t) = self.accept.take() {
@@ -378,19 +379,31 @@ pub fn start(vm: u16, connect: Connect) -> io::Result<Forward> {
             unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, 200) };
             for l in &ls {
                 let Ok((c, _)) = l.accept() else { continue };
+                // a caller that hasn't named the secret yet gives up its
+                // place to one that does: the oldest of them goes
                 if busy.load(Ordering::SeqCst) >= CONNS {
-                    let _ = (&c).write_all(&answer(
-                        "503 Service Unavailable",
-                        "burner: too many connections through this forward\n",
-                    ));
-                    continue;
+                    let o = op.lock().unwrap_or_else(|e| e.into_inner());
+                    let idle = o.iter().filter(|(_, (_, ok))| !ok).map(|(i, _)| *i).min();
+                    match idle.and_then(|i| o.get(&i)) {
+                        Some((s, _)) => {
+                            let _ = s.shutdown(Shutdown::Both);
+                        }
+                        None => {
+                            drop(o);
+                            let _ = (&c).write_all(&answer(
+                                "503 Service Unavailable",
+                                "burner: too many connections through this forward\n",
+                            ));
+                            continue;
+                        }
+                    }
                 }
                 let Ok(keep) = c.try_clone() else { continue };
                 next += 1;
                 let id = next;
                 op.lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(id, keep);
+                    .insert(id, (keep, false));
                 busy.fetch_add(1, Ordering::SeqCst);
                 let (want, connect, busy, st, op) = (
                     want.clone(),
@@ -400,7 +413,12 @@ pub fn start(vm: u16, connect: Connect) -> io::Result<Forward> {
                     op.clone(),
                 );
                 std::thread::spawn(move || {
-                    let _ = serve(c, &want, &connect, &st);
+                    let named = || {
+                        if let Some(e) = op.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+                            e.1 = true;
+                        }
+                    };
+                    let _ = serve(c, &want, &connect, &st, &named);
                     op.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                     busy.fetch_sub(1, Ordering::SeqCst);
                 });
@@ -418,7 +436,13 @@ pub fn start(vm: u16, connect: Connect) -> io::Result<Forward> {
 }
 
 /// one caller: its first request's head, checked, then both ways as it is
-fn serve(c: TcpStream, want: &str, connect: &Connect, stop: &AtomicBool) -> io::Result<()> {
+fn serve(
+    c: TcpStream,
+    want: &str,
+    connect: &Connect,
+    stop: &AtomicBool,
+    named: &dyn Fn(),
+) -> io::Result<()> {
     c.set_nonblocking(false)?;
     let _ = c.set_nodelay(true);
     let deadline = Instant::now() + HEAD_WAIT;
@@ -445,6 +469,7 @@ fn serve(c: TcpStream, want: &str, connect: &Connect, stop: &AtomicBool) -> io::
             Head::Ok => break,
         }
     }
+    named();
     c.set_read_timeout(None)?;
     let mut vm = match connect() {
         Ok(v) => v,
@@ -642,6 +667,23 @@ mod tests {
         let mut s = String::new();
         let _ = c.read_to_string(&mut s);
         assert!(s.starts_with("HTTP/1.1 403"), "{s}");
+    }
+
+    #[test]
+    fn silent_callers_can_not_fill_the_forward() {
+        let (vm_port, vm) = echo_vm();
+        let connect: Connect = Arc::new(move || {
+            Ok(Box::new(TcpStream::connect(("127.0.0.1", vm_port))?) as Box<dyn Duplex>)
+        });
+        let f = start(80, connect).unwrap();
+        let idle: Vec<TcpStream> = (0..CONNS + 8)
+            .map(|_| TcpStream::connect(("127.0.0.1", f.local)).unwrap())
+            .collect();
+        std::thread::sleep(Duration::from_millis(500));
+        let r = ask(f.local, &f.host());
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        vm.join().unwrap();
+        drop(idle);
     }
 
     #[test]
