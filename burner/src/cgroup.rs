@@ -48,18 +48,59 @@ fn one_populated(id: &str) -> bool {
 
 pub fn kill(id: &str) {
     for c in both(id) {
-        let _ = fs::write(path(&c).join("cgroup.kill"), "1");
+        kill_tree(&path(&c));
     }
 }
 
 /// every VM at once, for when there's no telling which ones have a network
 pub fn kill_all() {
-    let _ = fs::write(
-        PathBuf::from("/sys/fs/cgroup")
-            .join(PARENT)
-            .join("cgroup.kill"),
-        "1",
-    );
+    kill_tree(&PathBuf::from("/sys/fs/cgroup").join(PARENT));
+}
+
+/// SIGKILL passes over cgroup.procs when there is no cgroup.kill
+const SWEEPS: u32 = 20;
+
+/// cgroup.kill only exists from Linux 5.14. before that, and when it can't be
+/// written, SIGKILL whatever cgroup.procs lists until nothing answers
+fn kill_tree(dir: &std::path::Path) {
+    // not fs::write: that would make the file on a kernel that has none
+    let wrote = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("cgroup.kill"))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"1"));
+    match wrote {
+        Ok(()) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => crate::sys::syslog(&format!("{}: cgroup.kill: {e}", dir.display())),
+    }
+    for _ in 0..SWEEPS {
+        if sigkill_procs(dir) == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// how many pids in the cgroup and its children were signalled
+fn sigkill_procs(dir: &std::path::Path) -> usize {
+    let mut n = 0;
+    if let Ok(procs) = fs::read_to_string(dir.join("cgroup.procs")) {
+        for pid in procs
+            .lines()
+            .filter_map(|l| l.trim().parse::<libc::pid_t>().ok())
+        {
+            // SAFETY: plain kill(2); pid > 0 never reaches a group or everyone
+            if pid > 0 && unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
+                n += 1;
+            }
+        }
+    }
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            n += sigkill_procs(&e.path());
+        }
+    }
+    n
 }
 
 /// true when the cgroups no longer exist
@@ -114,4 +155,55 @@ pub fn join_from_child(procs: &std::ffi::CStr, parent: libc::pid_t) -> std::io::
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Child, Command};
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("burner-cg-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn sleeper() -> Child {
+        crate::sys::spawn(Command::new("sleep").arg("60")).unwrap()
+    }
+
+    #[test]
+    fn kills_the_pids_when_cgroup_kill_is_missing() {
+        let d = scratch("procs");
+        let sub = d.join("child");
+        fs::create_dir(&sub).unwrap();
+        let (mut a, mut b) = (sleeper(), sleeper());
+        fs::write(d.join("cgroup.procs"), format!("{}\n", a.id())).unwrap();
+        fs::write(sub.join("cgroup.procs"), format!("{}\n", b.id())).unwrap();
+        kill_tree(&d);
+        assert_eq!(a.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(b.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cgroup_kill_is_enough_when_it_is_there() {
+        let d = scratch("kill");
+        let mut a = sleeper();
+        fs::write(d.join("cgroup.kill"), "").unwrap();
+        fs::write(d.join("cgroup.procs"), format!("{}\n", a.id())).unwrap();
+        kill_tree(&d);
+        assert_eq!(fs::read_to_string(d.join("cgroup.kill")).unwrap(), "1");
+        assert!(a.try_wait().unwrap().is_none());
+        a.kill().unwrap();
+        let _ = a.wait();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_missing_cgroup_is_not_an_error() {
+        kill_tree(&std::env::temp_dir().join("burner-cg-none"));
+    }
 }
