@@ -1395,9 +1395,9 @@ fn launch(
         .mode(0o600)
         .open(jail.join("firecracker.log"))?;
     let mut jailer = Command::new(bin.join("jailer"));
-    // own process group so a ctrl-c meant for burner doesn't hit the VM first.
+    // own session so a ctrl-c meant for burner doesn't hit the VM first.
     // firecracker never sees the caller's terminal, even for a shell: burner relays it
-    jailer.process_group(0);
+    sys::own_session(&mut jailer);
     let me = std::process::id() as libc::pid_t;
     // SAFETY: join_from_child only makes plain syscalls (prctl, getppid, open, write, close)
     unsafe {

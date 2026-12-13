@@ -237,6 +237,21 @@ pub fn spawn(cmd: &mut Command) -> io::Result<std::process::Child> {
     cmd.spawn()
 }
 
+/// the child leads a session of its own: out of the caller's terminal group, so
+/// ctrl-c, ctrl-z and ctrl-\\ reach burner alone, and with no controlling terminal
+pub fn own_session(cmd: &mut Command) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async-signal-safe
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
+    }
+}
+
 /// Command::output through spawn: stdin null, stdout and stderr captured, as
 /// output() sets them
 pub fn output(cmd: &mut Command) -> io::Result<Output> {
@@ -1093,6 +1108,19 @@ impl Drop for Awake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_session_leaves_the_callers() {
+        let mut cmd = Command::new("sleep");
+        let mut child = spawn(own_session(cmd.arg("30"))).unwrap();
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: getsid(2) of our own child, not yet waited for
+        let (sid, ours) = unsafe { (libc::getsid(pid), libc::getsid(0)) };
+        child.kill().unwrap();
+        let _ = child.wait();
+        assert_eq!(sid, pid);
+        assert_ne!(sid, ours);
+    }
 
     #[test]
     fn hang_ups() {

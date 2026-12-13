@@ -695,6 +695,8 @@ pub(super) fn start_gateway(
         .current_dir("/")
         .uid(gu)
         .gid(gu);
+    // not in burner's terminal group: a ctrl-c stops the run, not its log
+    crate::sys::own_session(&mut cmd);
     // SAFETY: dup2, setrlimit, prctl and getppid only, all async-signal-safe
     unsafe {
         cmd.pre_exec(move || {
@@ -992,6 +994,7 @@ pub(super) fn start_linux(
         .current_dir("/")
         .uid(ru)
         .gid(ru);
+    crate::sys::own_session(&mut cmd);
     // SAFETY: setrlimit, prctl and getppid only, all async-signal-safe
     unsafe {
         cmd.pre_exec(move || {

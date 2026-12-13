@@ -278,7 +278,7 @@ fn launch_vm(
     fs::create_dir(&dir)?;
     let bin = launch::trusted_bin(cfg)?;
     let mut jailer = Command::new(bin.join("jailer"));
-    jailer.process_group(0);
+    sys::own_session(&mut jailer);
     let me = std::process::id() as libc::pid_t;
     // SAFETY: join_from_child only makes plain syscalls
     unsafe {
