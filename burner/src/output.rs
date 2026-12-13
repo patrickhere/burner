@@ -19,6 +19,8 @@ pub struct Out {
     /// set by finish: what's still queued is dropped, only the last chunk goes out
     skip: Arc<AtomicBool>,
     last_done: Arc<AtomicBool>,
+    /// held by the writer while it writes a chunk
+    writing: Arc<Mutex<()>>,
     dropped: AtomicBool,
     /// bytes handed to put, before any escaping
     taken: AtomicU64,
@@ -65,12 +67,14 @@ impl Out {
         let broken = Arc::new(AtomicBool::new(false));
         let skip = Arc::new(AtomicBool::new(false));
         let last_done = Arc::new(AtomicBool::new(false));
-        let (q, b, sk, done, scr) = (
+        let writing = Arc::new(Mutex::new(()));
+        let (q, b, sk, done, scr, wr) = (
             queued.clone(),
             broken.clone(),
             skip.clone(),
             last_done.clone(),
             screen.clone(),
+            writing.clone(),
         );
         let lock = |s: &Arc<Mutex<Screen>>| s.lock().unwrap_or_else(|e| e.into_inner()).clone();
         std::thread::spawn(move || {
@@ -82,6 +86,7 @@ impl Out {
                         true,
                     ),
                 };
+                let _writing = wr.lock().unwrap_or_else(|e| e.into_inner());
                 if !b.load(Ordering::Relaxed) && (last || !sk.load(Ordering::Relaxed)) {
                     if w.write_all(&chunk).is_err() || w.flush().is_err() {
                         b.store(true, Ordering::Relaxed);
@@ -103,6 +108,7 @@ impl Out {
             broken,
             skip,
             last_done,
+            writing,
             dropped: AtomicBool::new(false),
             taken: AtomicU64::new(0),
             tty,
@@ -156,6 +162,7 @@ impl Out {
             broken: self.broken.clone(),
             skip: self.skip.clone(),
             last_done: self.last_done.clone(),
+            writing: self.writing.clone(),
             dropped: AtomicBool::new(false),
             taken: AtomicU64::new(0),
             tty: self.tty,
@@ -172,12 +179,26 @@ impl Out {
     }
 
     /// waits until everything queued is written. false if anything was dropped,
-    /// the writer broke, or the deadline came first
+    /// the writer broke, or the deadline came first. past the deadline the
+    /// writer is stopped, after the write it's in (for 10s at most):
+    /// whatever is written to the same fd next can't land inside it
     pub fn complete(&self, until: Instant) -> bool {
         self.drain(until);
-        self.queued.load(Ordering::Relaxed) == 0
-            && !self.broken.load(Ordering::Relaxed)
-            && !self.dropped()
+        let all = self.queued.load(Ordering::Relaxed) == 0;
+        let ok = all && !self.broken.load(Ordering::Relaxed) && !self.dropped();
+        if !all {
+            self.broken.store(true, Ordering::Relaxed);
+            // the write it's in gets to end, but not for ever
+            let limit = Instant::now() + Duration::from_secs(10);
+            while matches!(
+                self.writing.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ) && Instant::now() < limit
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        ok
     }
 
     pub fn drain(&self, until: Instant) {
@@ -850,6 +871,35 @@ fn sgr(params: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a reader that takes its time over every write
+    struct Slow(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Slow {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(200));
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_once_complete_gave_up() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let out = Out::to(Box::new(Slow(seen.clone())), false, None);
+        for c in [b"aaa", b"bbb", b"ccc"] {
+            out.put(c, None);
+        }
+        assert!(!out.complete(Instant::now() + Duration::from_millis(100)));
+        let at_giving_up = seen.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(seen.lock().unwrap().len(), at_giving_up);
+        // the write that was under way ended whole before complete returned
+        assert_eq!(at_giving_up % 3, 0);
+    }
 
     /// a reader that stalls: each write waits until the test lets it through
     struct Stalled(mpsc::Receiver<()>, Arc<Mutex<Vec<u8>>>);
