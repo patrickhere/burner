@@ -25,6 +25,9 @@ pub const FILE_CAP: usize = 1 << 20;
 /// request text kept while a run goes: past this, requests are counted and
 /// not kept, so a guest can't fill the host's memory with them
 const REQUEST_BYTES: usize = 4 * FILE_CAP;
+/// what a kept request and each of its headers cost besides their text
+const REQUEST_FIXED: usize = 256;
+const HEADER_FIXED: usize = 64;
 /// blocked lines in the summary after a run
 const SUMMARY_LINES: usize = 5;
 /// names kept per address, and addresses kept with names
@@ -735,13 +738,16 @@ impl Collector {
             } => {
                 if let Some(i) = self.faked_row((sport, dst, port), Kind::Http, host, now) {
                     let e = &mut self.rows[i];
-                    let size = req.method.len()
+                    // each header is two Strings and a tuple: counted as that
+                    // when it's short, not only as its text
+                    let size = REQUEST_FIXED
+                        + req.method.len()
                         + req.path.len()
                         + req.body_start.len()
                         + req
                             .headers
                             .iter()
-                            .map(|(k, v)| k.len() + v.len())
+                            .map(|(k, v)| HEADER_FIXED + k.len() + v.len())
                             .sum::<usize>();
                     if e.requests.len() < REQUESTS && self.request_bytes + size <= REQUEST_BYTES {
                         self.request_bytes += size;
@@ -2163,6 +2169,34 @@ mod tests {
             .sum();
         assert!(kept < 6 << 20, "{kept}");
         assert!(c.allowed_not_itemized > 0);
+    }
+
+    #[test]
+    fn request_headers_kept_are_bounded() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        let mut c = Collector::new(model(Mode::Fake).with_gateway(gw), GUEST, t0);
+        let headers = vec![r#"["a",""]"#; 32].join(",");
+        for h in 0..1500u16 {
+            for k in 0..16u16 {
+                let sport = h * 16 + k + 1;
+                c.take_gateway(
+                    &format!(r#"{{"k":"caught","sport":{sport},"dst":"172.29.217.1","port":80}}"#),
+                    t0,
+                );
+                c.take_gateway(
+                    &format!(r#"{{"k":"http","sport":{sport},"dst":"172.29.217.1","port":80,"host":"h{h}","req":{{"method":"GET","path":"/","headers":[{headers}],"body_bytes":0,"body_start":"","cut":false}}}}"#),
+                    t0,
+                );
+            }
+        }
+        let kept: usize = c
+            .rows
+            .iter()
+            .flat_map(|e| &e.requests)
+            .map(|r| r.headers.len())
+            .sum();
+        assert!(kept * 48 < 8 << 20, "{kept}");
     }
 
     #[test]
