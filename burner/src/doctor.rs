@@ -240,12 +240,35 @@ fn cgroups(r: &mut Report) {
         .collect();
     if missing.is_empty() {
         r.line(Level::Ok, "cgroups", "v2 with cpu, memory and pids");
+        let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        if !has_cgroup_kill(release.trim()) {
+            r.line(
+                Level::Warn,
+                "cgroup.kill",
+                format!(
+                    "kernel {} has none (it came with 5.14): VMs are stopped pid by pid, which a forking guest can race",
+                    printable(release.trim())
+                ),
+            );
+        }
     } else {
         r.line(
             Level::Fail,
             "cgroups",
             format!("v2 is missing controllers: {}", missing.join(", ")),
         );
+    }
+}
+
+/// cgroup.kill, the one-write way to stop everything in a cgroup, is Linux 5.14 and later.
+/// a release that doesn't parse counts as new enough
+fn has_cgroup_kill(release: &str) -> bool {
+    let mut parts = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|p| p.parse::<u32>());
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= (5, 14),
+        _ => true,
     }
 }
 
@@ -828,6 +851,18 @@ mod tests {
         assert!(no_kvm("", false).contains("firmware"));
         assert!(no_kvm("", true).contains("(unknown)"));
         assert!(cpu_flag(HOST_TYPE, "hypervisor") && !cpu_flag(BIOS_OFF, "hypervisor"));
+    }
+
+    #[test]
+    fn kernels_with_cgroup_kill() {
+        assert!(!has_cgroup_kill("5.10.0-28-amd64"));
+        assert!(!has_cgroup_kill("5.13.19"));
+        assert!(!has_cgroup_kill("4.19.0"));
+        assert!(has_cgroup_kill("5.14.0-1"));
+        assert!(has_cgroup_kill("5.15.153+"));
+        assert!(has_cgroup_kill("6.1.188+"));
+        assert!(has_cgroup_kill("7.0"));
+        assert!(has_cgroup_kill(""));
     }
 
     #[test]
