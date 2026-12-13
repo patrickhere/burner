@@ -2,7 +2,9 @@
 //! argv, http paths and headers. it stays the guest's words, but escaped so
 //! it can't break a line, move the cursor or read as something else: bytes
 //! that aren't utf-8, the C0 controls, DEL and `\` become `\xHH`, one per
-//! byte. the C1 controls and the bidi and zero-width characters become
+//! byte. the C1 controls, the bidi, zero-width and line and paragraph
+//! separator characters, the soft hyphen, the fillers and the unicode tags
+//! (the default-ignorable characters except the variation selectors) become
 //! `\u{HHHH}`. everything else stays, so a utf-8 name reads normally. the
 //! parser escapes once and the parent checks with is_escaped
 
@@ -10,13 +12,23 @@
 fn hidden(c: char) -> bool {
     matches!(c,
         '\u{80}'..='\u{9f}'
+        | '\u{ad}'
+        | '\u{34f}'
         | '\u{61c}'
-        | '\u{180e}'
+        | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}'
+        | '\u{180b}'..='\u{180f}'
         | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{2069}'
-        | '\u{feff}')
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{3164}'
+        | '\u{feff}'
+        | '\u{ffa0}'
+        | '\u{fff0}'..='\u{fffb}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e00ff}'
+        | '\u{e01f0}'..='\u{e0fff}')
 }
 
 pub fn escape(b: &[u8]) -> String {
@@ -111,6 +123,22 @@ mod tests {
                 "join\u{2060}er\u{2064}\u{180e}".as_bytes(),
                 "join\\u{2060}er\\u{2064}\\u{180e}",
             ),
+            (
+                "soft\u{ad}hy\u{2028}ph\u{2029}en".as_bytes(),
+                "soft\\u{00ad}hy\\u{2028}ph\\u{2029}en",
+            ),
+            (
+                "tag\u{e0001}s\u{e0041}\u{e007f}".as_bytes(),
+                "tag\\u{e0001}s\\u{e0041}\\u{e007f}",
+            ),
+            (
+                "fill\u{34f}\u{115f}\u{3164}\u{ffa0}\u{17b4}".as_bytes(),
+                "fill\\u{034f}\\u{115f}\\u{3164}\\u{ffa0}\\u{17b4}",
+            ),
+            (
+                "ctl\u{2065}\u{206a}\u{206f}\u{180b}\u{1d173}".as_bytes(),
+                "ctl\\u{2065}\\u{206a}\\u{206f}\\u{180b}\\u{1d173}",
+            ),
             (b"", ""),
         ] {
             let e = escape(raw);
@@ -137,6 +165,10 @@ mod tests {
             "\\u{00g5}",
             "\u{85}",
             "a\u{202e}b",
+            "\u{ad}",
+            "a\u{2028}b",
+            "\u{e0041}",
+            "\u{2065}",
             "\u{7f}",
         ] {
             assert!(!is_escaped(bad), "{bad:?}");
