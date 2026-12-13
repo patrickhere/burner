@@ -2,7 +2,8 @@
 //! argv, http paths and headers. it stays the guest's words, but escaped so
 //! it can't break a line, move the cursor or read as something else: bytes
 //! that aren't utf-8, the C0 controls, DEL and `\` become `\xHH`, one per
-//! byte. the C1 controls and the bidi and zero-width characters become
+//! byte. the C1 controls, the bidi, zero-width and invisible format
+//! characters and the line and paragraph separators become
 //! `\u{HHHH}`. everything else stays, so a utf-8 name reads normally. the
 //! parser escapes once and the parent checks with is_escaped
 
@@ -12,7 +13,12 @@ fn hidden(c: char) -> bool {
         '\u{80}'..='\u{9f}'
         | '\u{200b}'..='\u{200f}'
         | '\u{202a}'..='\u{202e}'
+        | '\u{061c}'
+        | '\u{2028}'..='\u{2029}'
+        | '\u{2060}'..='\u{2064}'
         | '\u{2066}'..='\u{2069}'
+        | '\u{206a}'..='\u{206f}'
+        | '\u{fff9}'..='\u{fffb}'
         | '\u{feff}')
 }
 
@@ -85,6 +91,18 @@ fn unescape(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_and_format_controls_are_escaped() {
+        for c in [
+            '\u{061c}', '\u{2028}', '\u{2029}', '\u{2060}', '\u{2064}', '\u{206a}', '\u{206f}',
+            '\u{fff9}', '\u{fffb}',
+        ] {
+            let want = format!("\\u{{{:04x}}}", c as u32);
+            assert_eq!(escape(c.to_string().as_bytes()), want, "{c:?}");
+        }
+        assert_eq!(escape("\u{2065}x".as_bytes()), "\u{2065}x");
+    }
 
     #[test]
     fn escapes() {
