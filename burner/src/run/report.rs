@@ -406,7 +406,7 @@ fn not_seen_lines(why: &str, img: &str) -> Vec<String> {
         "stopped" => vec!["the run was stopped (burner kill, ctrl-c, or the host's time limit), so nothing was looked at after it".into()],
         "no_vm" => vec!["the run never got a VM".into()],
         "scratch_unreadable" => vec!["the inspector VM couldn't mount the scratch disk (the job may have written to it raw)".into()],
-        "inspector_timeout" => vec!["the inspector VM ran past its time and was stopped. the list is what it had by then".into()],
+        "inspector_timeout" => vec!["the inspector VM ran past its time and was stopped, and nothing it had listed could be read back".into()],
         "remote_old" => vec!["the far end's burner doesn't make a report".into()],
         "no_listener" => vec!["the exec listener didn't start, so the processes weren't listed".into()],
         _ => vec!["the inspector VM failed, so the files weren't listed".into()],
