@@ -1032,7 +1032,7 @@ fn run_vm(
             }
             say_guest_word(&shown, disagree, meta.ended.as_deref(), &diag);
             if p.proto >= 2 && meta.ctl.as_deref() == Some("shared") {
-                let msg = "this image's guest init couldn't keep its control state out of the job's reach (no mount namespace)";
+                let msg = "this image's guest init couldn't keep its control state out of the job's reach (no mount namespace, or the job's copy of /result wouldn't unmount)";
                 json::note_warning(Kind::Result, msg, false);
                 diag.put(format!("burner: {msg}\n").as_bytes(), None);
             }
