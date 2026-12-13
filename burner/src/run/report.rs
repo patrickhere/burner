@@ -524,6 +524,16 @@ fn files_lines(f: &serde_json::Value, out: &mut Vec<String>, limits: &mut Vec<St
     }
 }
 
+/// the line for rows the text leaves out. they're rows of the list as it came,
+/// which isn't the real count when the list itself was cut
+fn more_rows(n: usize, whole: bool, indent: &str) -> String {
+    if whole {
+        format!("{indent}+{n} more")
+    } else {
+        format!("{indent}+{n} more in the list")
+    }
+}
+
 /// the services part: every call, 10 at most. on an image with systemd as
 /// pid 1 the rows are systemd's (source systemd): units it really ran
 fn services_lines(p: Option<&serde_json::Value>, out: &mut Vec<String>) {
@@ -556,7 +566,7 @@ fn services_lines(p: Option<&serde_json::Value>, out: &mut Vec<String>) {
             ));
         }
         if units.len() > SERVICE_LINES {
-            out.push(format!("    +{} more", units.len() - SERVICE_LINES));
+            out.push(more_rows(units.len() - SERVICE_LINES, whole, "    "));
         }
         if calls.is_empty() {
             if !whole {
@@ -587,7 +597,7 @@ fn services_lines(p: Option<&serde_json::Value>, out: &mut Vec<String>) {
         ));
     }
     if calls.len() > SERVICE_LINES {
-        out.push(format!("    +{} more", calls.len() - SERVICE_LINES));
+        out.push(more_rows(calls.len() - SERVICE_LINES, whole, "    "));
     }
     if !whole {
         out.push("    (the list may be missing some)".into());
@@ -660,7 +670,7 @@ fn processes_lines(p: &serde_json::Value, out: &mut Vec<String>, limits: &mut Ve
             ));
         }
         if left.len() > SERVICE_LINES {
-            out.push(format!("      +{} more", left.len() - SERVICE_LINES));
+            out.push(more_rows(left.len() - SERVICE_LINES, whole, "      "));
         }
         if !whole {
             out.push("      (the list may be missing some)".into());
@@ -1033,6 +1043,25 @@ mod tests {
         ] {
             assert!(t.contains(want), "{want}\n{t}");
         }
+    }
+
+    #[test]
+    fn a_cut_list_does_not_count_the_real_rows() {
+        let calls: Vec<_> = (0..13)
+            .map(|i| serde_json::json!({"t": 1.0, "tool": "systemctl", "argv": [format!("u{i}")], "uid": 0, "source": "stand-in", "states": []}))
+            .collect();
+        let r = |complete| {
+            serde_json::json!({
+                "files": {"seen": false, "why": "no_vm"},
+                "processes": {"seen": true, "by": "guest", "why": null, "complete": complete, "started": 1, "programs": 1, "lost": 0,
+                  "not_listed": 0, "rows_cut": 0, "execs": [], "left_running": [], "services": calls}
+            })
+        };
+        let whole = lines(&head("exited"), &r(true), None).join("\n");
+        assert!(whole.contains("    +3 more\n"), "{whole}");
+        let cut = lines(&head("exited"), &r(false), None).join("\n");
+        assert!(cut.contains("    +3 more in the list\n"), "{cut}");
+        assert!(cut.contains("(the list may be missing some)"), "{cut}");
     }
 
     #[test]
