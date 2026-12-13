@@ -1,6 +1,7 @@
 //! a terminal UI for burner. it only runs the burner binary ($BURNER, or
-//! burner on PATH), through sudo on linux when not root and through env for a
-//! remote host. all of them are found on the caller's PATH
+//! burner on PATH), through sudo on linux when not root. the calls it makes
+//! behind the screen for a remote host also go through env. a name without a
+//! slash is looked up on the caller's PATH, or by sudo where it runs through it
 
 mod app;
 mod burner;
