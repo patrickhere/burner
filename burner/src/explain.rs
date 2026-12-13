@@ -198,13 +198,24 @@ pub fn allowed(cfg: &Config, mode: Mode, platform: Platform, way: &str) -> Vec<A
     });
     out.push(Allowed {
         what: "dns",
-        detail: dns_words(cfg, net::dns_upstreams(cfg).map_err(|e| format!("{e:#}"))),
+        detail: dns_words(
+            cfg,
+            platform,
+            net::dns_upstreams(cfg).map_err(|e| format!("{e:#}")),
+        ),
     });
     match platform {
-        Platform::Linux => out.push(Allowed {
-            what: "ping",
-            detail: "ping to the internet, 5 new flows a second (a flow that has been answered is held only to the tap's 3000 packets a second)".into(),
-        }),
+        Platform::Linux => {
+            let over = if mode == Mode::Open {
+                "; the ones over it count as new connections, 50 a second"
+            } else {
+                ""
+            };
+            out.push(Allowed {
+                what: "ping",
+                detail: format!("ping to the internet, 5 echo requests a second until one is answered{over} (after that the flow only counts against the tap's 3000 packets a second)"),
+            })
+        }
         Platform::Mac => out.push(Allowed {
             what: "ping",
             detail: "no ping, and no udp but dns (macnet carries tcp and dns only)".into(),
@@ -237,7 +248,11 @@ pub fn tunnel_notes(tunnels: &[net::Tunnel], uplink: Option<&str>) -> Vec<String
 
 /// where a VM's dns goes, in words: burner at its gateway, asking these
 /// upstreams, and straight to net.resolvers too
-pub fn dns_words(cfg: &Config, ups: Result<Vec<std::net::IpAddr>, String>) -> String {
+pub fn dns_words(
+    cfg: &Config,
+    platform: Platform,
+    ups: Result<Vec<std::net::IpAddr>, String>,
+) -> String {
     let direct: Vec<String> = cfg.net.resolvers.iter().map(|r| r.to_string()).collect();
     let asks = match (cfg.net.dns, ups) {
         (_, Err(e)) => format!("which can't ask anyone here ({e})"),
@@ -256,8 +271,12 @@ pub fn dns_words(cfg: &Config, ups: Result<Vec<std::net::IpAddr>, String>) -> St
     let straight = match direct.len() {
         0 => String::new(),
         _ => format!(
-            ", and straight to {} (udp and tcp 53, 20 new flows a second)",
-            and_list(&direct)
+            ", and straight to {} (udp and tcp 53, 20 {} a second)",
+            and_list(&direct),
+            match platform {
+                Platform::Linux => "new flows",
+                Platform::Mac => "queries",
+            }
         ),
     };
     format!(
@@ -938,6 +957,32 @@ mod tests {
             "{sni}"
         );
         assert!(!sni.contains("CA"), "{sni}");
+    }
+
+    #[test]
+    fn meter_words_say_what_is_enforced() {
+        let cfg = crate::config::Config::default();
+        let say = |mode, platform, what: &str| {
+            allowed(&cfg, mode, platform, "out")
+                .into_iter()
+                .find(|a| a.what == what)
+                .unwrap()
+                .detail
+        };
+        let web = say(Mode::Web, Platform::Linux, "ping");
+        assert!(
+            web.contains("5 echo requests a second until one is answered"),
+            "{web}"
+        );
+        assert!(!web.contains("new connections"), "{web}");
+        assert!(web.contains("3000 packets a second"), "{web}");
+        let open = say(Mode::Open, Platform::Linux, "ping");
+        assert!(
+            open.contains("count as new connections, 50 a second"),
+            "{open}"
+        );
+        assert!(say(Mode::Web, Platform::Linux, "dns").contains("20 new flows a second"));
+        assert!(say(Mode::Web, Platform::Mac, "dns").contains("20 queries a second"));
     }
 
     #[test]
