@@ -1,6 +1,6 @@
 //! `burner run --expose PORT`: one port in the VM, reached from this host's
 //! loopback for as long as the run lives. burner run listens on 127.0.0.1
-//! on a port the kernel picks and connects each caller through to the VM:
+//! and ::1 on a port the kernel picks and connects each caller through to the VM:
 //! on linux straight to the guest over its tap, from the tap's gateway
 //! address, on a mac through macnet, which opens the connection inside the
 //! VM's network. the VM gets no new reach: nothing here lets it start a
@@ -328,13 +328,36 @@ pub fn new_token() -> io::Result<String> {
     crate::sys::random_hex(TOKEN_HEX / 2)
 }
 
-/// listen on 127.0.0.1, a port the kernel picks, and pass every connection
-/// whose first request names the forward's host on to `connect`
+/// 127.0.0.1 and ::1 on one port the kernel picks: TOKEN.localhost names
+/// both, and a client may try either, so a local process mustn't be able
+/// to hold the one burner didn't. a host with no ::1 has nothing to hold
+fn listeners() -> io::Result<Vec<TcpListener>> {
+    for _ in 0..16 {
+        let v4 = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = v4.local_addr()?.port();
+        match TcpListener::bind(("::1", port)) {
+            Ok(v6) => return Ok(vec![v4, v6]),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(e) if e.raw_os_error() == Some(libc::EADDRNOTAVAIL) => return Ok(vec![v4]),
+            Err(e) if e.raw_os_error() == Some(libc::EAFNOSUPPORT) => return Ok(vec![v4]),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "no port free on both 127.0.0.1 and ::1",
+    ))
+}
+
+/// listen on 127.0.0.1 and ::1, a port the kernel picks, and pass every
+/// connection whose first request names the forward's host on to `connect`
 pub fn start(vm: u16, connect: Connect) -> io::Result<Forward> {
     let token = new_token()?;
-    let l = TcpListener::bind(("127.0.0.1", 0))?;
-    l.set_nonblocking(true)?;
-    let local = l.local_addr()?.port();
+    let ls = listeners()?;
+    for l in &ls {
+        l.set_nonblocking(true)?;
+    }
+    let local = ls[0].local_addr()?.port();
     let want = host_name(&token, local);
     let stop = Arc::new(AtomicBool::new(false));
     let open: Open = Arc::new(Mutex::new(HashMap::new()));
@@ -343,40 +366,45 @@ pub fn start(vm: u16, connect: Connect) -> io::Result<Forward> {
     let accept = std::thread::spawn(move || {
         let mut next = 0u64;
         while !st.load(Ordering::SeqCst) {
-            let mut p = libc::pollfd {
-                fd: l.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: poll on one pollfd we own
-            unsafe { libc::poll(&mut p, 1, 200) };
-            let Ok((c, _)) = l.accept() else { continue };
-            if busy.load(Ordering::SeqCst) >= CONNS {
-                let _ = (&c).write_all(&answer(
-                    "503 Service Unavailable",
-                    "burner: too many connections through this forward\n",
-                ));
-                continue;
+            let mut p: Vec<libc::pollfd> = ls
+                .iter()
+                .map(|l| libc::pollfd {
+                    fd: l.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                })
+                .collect();
+            // SAFETY: poll on pollfds of listeners we own
+            unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, 200) };
+            for l in &ls {
+                let Ok((c, _)) = l.accept() else { continue };
+                if busy.load(Ordering::SeqCst) >= CONNS {
+                    let _ = (&c).write_all(&answer(
+                        "503 Service Unavailable",
+                        "burner: too many connections through this forward\n",
+                    ));
+                    continue;
+                }
+                let Ok(keep) = c.try_clone() else { continue };
+                next += 1;
+                let id = next;
+                op.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, keep);
+                busy.fetch_add(1, Ordering::SeqCst);
+                let (want, connect, busy, st, op) = (
+                    want.clone(),
+                    connect.clone(),
+                    busy.clone(),
+                    st.clone(),
+                    op.clone(),
+                );
+                std::thread::spawn(move || {
+                    let _ = serve(c, &want, &connect, &st);
+                    op.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                    busy.fetch_sub(1, Ordering::SeqCst);
+                });
             }
-            let Ok(keep) = c.try_clone() else { continue };
-            next += 1;
-            let id = next;
-            op.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id, keep);
-            busy.fetch_add(1, Ordering::SeqCst);
-            let (want, connect, busy, st, op) = (
-                want.clone(),
-                connect.clone(),
-                busy.clone(),
-                st.clone(),
-                op.clone(),
-            );
-            std::thread::spawn(move || {
-                let _ = serve(c, &want, &connect, &st);
-                op.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                busy.fetch_sub(1, Ordering::SeqCst);
-            });
         }
     });
     Ok(Forward {
@@ -598,6 +626,22 @@ mod tests {
             .peer_addr()
             .unwrap();
         assert!(addr.ip().is_loopback());
+    }
+
+    #[test]
+    fn the_secret_is_held_on_both_loopbacks() {
+        // a host with no ::1 has nothing for anyone to hold
+        if TcpListener::bind("[::1]:0").is_err() {
+            return;
+        }
+        let connect: Connect = Arc::new(|| Err(io::Error::from(io::ErrorKind::ConnectionRefused)));
+        let f = start(80, connect).unwrap();
+        let mut c = TcpStream::connect(("::1", f.local)).expect("nothing listens on [::1]");
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut s = String::new();
+        let _ = c.read_to_string(&mut s);
+        assert!(s.starts_with("HTTP/1.1 403"), "{s}");
     }
 
     #[test]
