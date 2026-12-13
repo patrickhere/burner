@@ -1090,10 +1090,10 @@ mod linux {
         format!(
             "table inet {name} {{\n{own}\
              \x20   chain w_fwd {{\n        type filter hook forward priority filter - 5; policy accept;\n{fwd}    }}\n\
-             \x20   chain w_in {{\n        type filter hook input priority filter + 50; policy accept;\n{skip}        iifname \"bn*\" counter comment \"in\"\n    }}\n\
+             \x20   chain w_in {{\n        type filter hook input priority filter + 50; policy accept;\n{skip}        iifname \"bn*\" iifname != \"bnep*\" counter comment \"in\"\n    }}\n\
              \x20   chain w_post {{\n        type filter hook postrouting priority filter; policy accept;\n        ip saddr {subnet} oifname != \"{uplink}\" oifname != \"bn*\" counter comment \"post\"\n    }}\n\
-             \x20   chain w_v6sent {{\n        type filter hook prerouting priority -451; policy accept;\n        iifname \"bn*\" meta nfproto ipv6 counter comment \"v6sent\"\n    }}\n\
-             \x20   chain w_v6past {{\n        type filter hook prerouting priority -449; policy accept;\n        iifname \"bn*\" meta nfproto ipv6 counter comment \"v6past\"\n    }}\n\
+             \x20   chain w_v6sent {{\n        type filter hook prerouting priority -451; policy accept;\n        iifname \"bn*\" iifname != \"bnep*\" meta nfproto ipv6 counter comment \"v6sent\"\n    }}\n\
+             \x20   chain w_v6past {{\n        type filter hook prerouting priority -449; policy accept;\n        iifname \"bn*\" iifname != \"bnep*\" meta nfproto ipv6 counter comment \"v6past\"\n    }}\n\
              }}\n"
         )
     }
@@ -1616,7 +1616,13 @@ mod tests {
         // burner's own dns and fake port at a gateway aren't a way in
         // only at a tap's own gateway: bn0 to bn1's gateway still counts
         assert!(t.contains("elements = { \"bn0\" . 172.29.217.1, \"bn1\" . 172.29.217.5 }"));
-        assert!(t.contains("iifname . ip daddr @w_gw meta l4proto { tcp, udp } th dport { 53, 29217 } return\n        iifname \"bn*\" counter comment \"in\""));
+        assert!(t.contains("iifname . ip daddr @w_gw meta l4proto { tcp, udp } th dport { 53, 29217 } return\n        iifname \"bn*\" iifname != \"bnep*\" counter comment \"in\""));
+        assert!(t.contains(
+            "iifname \"bn*\" iifname != \"bnep*\" meta nfproto ipv6 counter comment \"v6sent\""
+        ));
+        assert!(t.contains(
+            "iifname \"bn*\" iifname != \"bnep*\" meta nfproto ipv6 counter comment \"v6past\""
+        ));
         let mut c = std::collections::HashMap::new();
         assert_eq!(linux::v6_saw(None), "inconclusive");
         c.insert("v6sent".to_string(), 4u64);

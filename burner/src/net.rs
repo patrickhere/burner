@@ -578,6 +578,7 @@ table inet {TABLE} {{
     }}
 
     chain input {{
+        iifname "{t}ep*" ip daddr {subnet} drop
         iifname "{t}ep*" return
         # burner's own dns, at a VM's own gateway address from its own tap
         # only, before the log's jump: the gateway process logs what it
@@ -613,7 +614,8 @@ table inet {TABLE} {{
     }}
 
     chain forward {{
-        iifname "{t}ep*" return
+        iifname "{t}ep*" oifname "{t}ep*" return
+        iifname "{t}ep*" oifname != "{t}*" return
         iifname != "{t}*" oifname "{t}ep*" return
         iifname "{t}*" ct state new iifname vmap @log_try
         # nothing from or to a fake tap is ever forwarded
@@ -2508,12 +2510,27 @@ pub(crate) mod tests {
                 .unwrap_or_default()
                 .to_string()
         };
-        for c in ["ingress", "input", "forward"] {
-            assert_eq!(first(c), "iifname \"bnep*\" return", "{c}");
+        assert_eq!(first("ingress"), "iifname \"bnep*\" return");
+        let fwd = chain(&r, "forward");
+        assert!(fwd.contains(&"iifname != \"bn*\" oifname \"bnep*\" return"));
+        assert!(fwd.contains(&"iifname \"bnep*\" oifname \"bnep*\" return"));
+        assert!(fwd.contains(&"iifname \"bnep*\" oifname != \"bn*\" return"));
+        // a pan's packets to a real tap still meet every check on that tap
+        for l in fwd.iter().filter(|l| l.ends_with("return")) {
+            assert!(
+                l.contains("oifname") && l.contains("bnep*"),
+                "{l} skips a destination check"
+            );
         }
-        assert!(
-            chain(&r, "forward").contains(&"iifname != \"bn*\" oifname \"bnep*\" return"),
-            "traffic the host forwards out a bluetooth pan is not a VM's"
+        let input = chain(&r, "input");
+        let ret = input
+            .iter()
+            .position(|l| *l == "iifname \"bnep*\" return")
+            .unwrap();
+        assert_eq!(
+            input[ret - 1],
+            "iifname \"bnep*\" ip daddr 172.29.217.0/24 drop",
+            "a pan has no business at a VM's gateway address"
         );
     }
 
@@ -2548,13 +2565,14 @@ pub(crate) mod tests {
             .filter(|l| !l.starts_with('#'))
             .collect();
         assert_eq!(
-            fwd[..2],
+            fwd[..3],
             [
-                "iifname \"bnep*\" return",
+                "iifname \"bnep*\" oifname \"bnep*\" return",
+                "iifname \"bnep*\" oifname != \"bn*\" return",
                 "iifname != \"bn*\" oifname \"bnep*\" return"
             ]
         );
-        let fwd = &fwd[2..];
+        let fwd = &fwd[3..];
         assert_eq!(fwd[0], "iifname \"bn*\" ct state new iifname vmap @log_try");
         assert_eq!(
             fwd[1..3],
@@ -2586,8 +2604,14 @@ pub(crate) mod tests {
             .into_iter()
             .filter(|l| !l.starts_with('#'))
             .collect();
-        assert_eq!(input[0], "iifname \"bnep*\" return");
-        let input = &input[1..];
+        assert_eq!(
+            input[..2],
+            [
+                "iifname \"bnep*\" ip daddr 172.29.217.0/24 drop",
+                "iifname \"bnep*\" return"
+            ]
+        );
+        let input = &input[2..];
         assert_eq!(
             input,
             [
