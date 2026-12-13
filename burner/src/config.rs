@@ -317,6 +317,7 @@ impl Config {
             || l.mem_mib < 128
             || l.disk_gib == 0
             || l.ttl_secs < 10
+            || l.ttl_shell_secs < 10
             || l.max_vms == 0
             || l.stdin_idle_secs < 5
         {
@@ -912,6 +913,16 @@ mod tests {
         assert!(toml::from_str::<Config>("[net]\nsubnett = \"10.0.0.0/24\"\n").is_err());
         let c: Config = toml::from_str("[limits]\nmem_mib = 4096\ntotal_mem_mib = 2048\n").unwrap();
         assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn a_shell_ttl_has_the_same_floor() {
+        for bad in [0, 9] {
+            let c: Config = toml::from_str(&format!("[limits]\nttl_shell_secs = {bad}\n")).unwrap();
+            assert!(c.check().is_err(), "{bad}");
+        }
+        let c: Config = toml::from_str("[limits]\nttl_shell_secs = 10\n").unwrap();
+        c.check().unwrap();
     }
 
     #[test]
