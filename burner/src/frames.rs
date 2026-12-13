@@ -44,6 +44,9 @@ pub struct Fd2 {
     /// a marker start that broke off, held while what follows it may still
     /// be a SYNC, which says it was a frame the console cut
     orphan: Vec<u8>,
+    /// where in `orphan` the marker start that last broke off begins: what
+    /// is before it is the job's own
+    orphan_from: usize,
     frame: Option<Frame>,
     /// a frame was cut by something other than a newline: what's left of
     /// the line it's on, a SYNC in the guest's own case, isn't the job's
@@ -62,6 +65,7 @@ impl Fd2 {
             sync: format!("BURNER-{token}-SYNC\n").into_bytes(),
             held: Vec::new(),
             orphan: Vec::new(),
+            orphan_from: 0,
             frame: None,
             skip: false,
             shown: 0,
@@ -202,12 +206,14 @@ impl Fd2 {
             }
             self.held.push(data[i]);
             i += 1;
+            let mark = self.orphan.len();
             loop {
                 match self.prefix() {
                     Prefix::Partial => break,
                     Prefix::Frame(open) => {
                         self.held.clear();
                         out.append(&mut self.orphan);
+                        self.orphan_from = 0;
                         self.frame = Some(Frame {
                             open,
                             digits: Vec::new(),
@@ -218,17 +224,23 @@ impl Fd2 {
                     }
                     Prefix::Sync => {
                         self.held.clear();
-                        // a marker start right before it was a cut frame's
-                        if !self.orphan.is_empty() {
-                            self.orphan.clear();
+                        // a marker start right before it was a cut frame's:
+                        // what came before that is the job's
+                        let from = self.orphan_from.min(self.orphan.len());
+                        if self.orphan.len() > from {
                             self.cut += 1;
                         }
+                        self.orphan.truncate(from);
+                        out.append(&mut self.orphan);
+                        self.orphan_from = 0;
                         break;
                     }
                     Prefix::No => {
+                        self.orphan_from = mark;
                         self.orphan.push(self.held.remove(0));
                         if self.held.is_empty() {
                             out.append(&mut self.orphan);
+                            self.orphan_from = 0;
                             break;
                         }
                     }
@@ -241,6 +253,7 @@ impl Fd2 {
     /// stdout, a frame that never got whole is a cut one
     pub fn release(&mut self, out: &mut Vec<u8>) {
         out.append(&mut self.orphan);
+        self.orphan_from = 0;
         out.append(&mut self.held);
         if self.frame.is_some() {
             self.drop_frame();
@@ -280,6 +293,28 @@ mod tests {
             let (o, e, _) = split(b"BURNER-x-FD2:1:e\nBUBURN BURNER-t0k-FD\n", step);
             assert_eq!(o, b"BURNER-x-FD2:1:e\nBUBURN BURNER-t0k-FD\n");
             assert!(e.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_cut_marker_start_takes_none_of_the_jobs_bytes() {
+        let marker = b"BURNER-t0k-FD2:";
+        for lead in ["B", "BB", "BBB", "BURNER-", "BURNER-t0k-", "x\nB", "xBU"] {
+            for cut in 1..marker.len() {
+                for step in [1, 3, 1000] {
+                    let mut con = lead.as_bytes().to_vec();
+                    con.extend_from_slice(&marker[..cut]);
+                    con.extend_from_slice(b"BURNER-t0k-SYNC\nafter\n");
+                    let (o, e, c) = split(&con, step);
+                    let want = format!("{lead}after\n");
+                    assert_eq!(
+                        String::from_utf8_lossy(&o),
+                        want,
+                        "lead {lead:?} cut {cut} step {step}"
+                    );
+                    assert!(e.is_empty() && c == 1, "lead {lead:?} cut {cut}");
+                }
+            }
         }
     }
 
