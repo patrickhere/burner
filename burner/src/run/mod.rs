@@ -73,7 +73,7 @@ fn usage(msg: impl Into<String>) -> anyhow::Error {
     exit(EXIT_USAGE, Kind::Usage, msg)
 }
 
-/// SIGINT, SIGTERM and SIGHUP so far. a count, not a flag: a wait that starts
+/// SIGINT, SIGTERM, SIGHUP, SIGQUIT and SIGTSTP so far. a count, not a flag: a wait that starts
 /// late can still tell a signal that came after it from one before
 static SIGNALS: AtomicUsize = AtomicUsize::new(0);
 
@@ -84,6 +84,9 @@ pub(crate) fn interrupted() {
             signal_hook::consts::SIGINT,
             signal_hook::consts::SIGTERM,
             signal_hook::consts::SIGHUP,
+            // ctrl-\ and ctrl-z would otherwise leave the VM without its wrapper
+            signal_hook::consts::SIGQUIT,
+            signal_hook::consts::SIGTSTP,
         ] {
             // SAFETY: the handler only does an atomic add, which is async-signal-safe
             let _ = unsafe {
@@ -118,7 +121,7 @@ pub(crate) fn watch_peer() {
     });
 }
 
-/// SIGINT, SIGTERM and SIGHUP count from here on instead of ending burner
+/// the signals above count from here on instead of ending or stopping burner
 pub fn catch_signals() {
     interrupted()
 }
@@ -153,4 +156,20 @@ enum Outcome {
     Timeout,
     Cancelled,
     Interrupted,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quit_and_stop_end_the_run_like_ctrl_c() {
+        interrupted();
+        for sig in [libc::SIGQUIT, libc::SIGTSTP] {
+            let before = signals();
+            // SAFETY: raising a signal that has a handler now
+            unsafe { libc::raise(sig) };
+            assert!(signals() > before, "signal {sig} was not counted");
+        }
+    }
 }
