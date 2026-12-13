@@ -10,8 +10,11 @@
 fn hidden(c: char) -> bool {
     matches!(c,
         '\u{80}'..='\u{9f}'
+        | '\u{61c}'
+        | '\u{180e}'
         | '\u{200b}'..='\u{200f}'
         | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
         | '\u{2066}'..='\u{2069}'
         | '\u{feff}')
 }
@@ -103,6 +106,11 @@ mod tests {
                 "zero\\u{200b}width\\u{feff}",
             ),
             ("iso\u{2066}late".as_bytes(), "iso\\u{2066}late"),
+            ("arabic\u{61c}mark".as_bytes(), "arabic\\u{061c}mark"),
+            (
+                "join\u{2060}er\u{2064}\u{180e}".as_bytes(),
+                "join\\u{2060}er\\u{2064}\\u{180e}",
+            ),
             (b"", ""),
         ] {
             let e = escape(raw);
