@@ -1,5 +1,6 @@
-//! a terminal UI for burner. it only ever runs the burner binary ($BURNER, or
-//! burner on PATH), through sudo on linux when not root
+//! a terminal UI for burner. it only runs the burner binary ($BURNER, or
+//! burner on PATH), through sudo on linux when not root and through env for a
+//! remote host. all of them are found on the caller's PATH
 
 mod app;
 mod burner;
