@@ -90,12 +90,19 @@ in
 
     # the nixos firewall drops what burner's own input chain accepts, since each base chain gets its
     # own verdict. VMs reach the host only for dns, and burner's chain drops everything else from bn*
-    # first, so letting bn* through here adds nothing.
+    # first, so letting bn* through here adds nothing. bluetooth pan (bnep) is no tap: burner's chain
+    # leaves it alone, so it stays under the nixos firewall.
     networking.firewall.extraCommands = lib.mkIf (!config.networking.nftables.enable) ''
-      iptables -w -I nixos-fw -i bn+ -j nixos-fw-accept
+      iptables -w -N burner-fw 2>/dev/null || true
+      iptables -w -F burner-fw
+      iptables -w -A burner-fw -i bnep+ -j RETURN
+      iptables -w -A burner-fw -j nixos-fw-accept
+      iptables -w -I nixos-fw -i bn+ -j burner-fw
     '';
     networking.firewall.extraStopCommands = lib.mkIf (!config.networking.nftables.enable) ''
-      iptables -w -D nixos-fw -i bn+ -j nixos-fw-accept 2>/dev/null || true
+      iptables -w -D nixos-fw -i bn+ -j burner-fw 2>/dev/null || true
+      iptables -w -F burner-fw 2>/dev/null || true
+      iptables -w -X burner-fw 2>/dev/null || true
     '';
     # the nftables firewall refuses extraCommands, so the same rule goes in its own input chain
     networking.firewall.extraInputRules = lib.mkIf config.networking.nftables.enable ''

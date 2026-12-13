@@ -2498,6 +2498,9 @@ pub(crate) mod tests {
         let nix = include_str!("../../dist/nix/module.nix");
         assert!(nix.contains("partOf = [ \"nftables.service\" ];"));
         assert!(nix.contains("ReloadPropagatedFrom = \"nftables.service\";"));
+        // a bluetooth pan is not a tap for the nixos firewall either
+        assert!(!nix.contains("-i bn+ -j nixos-fw-accept"));
+        assert!(nix.contains("-A burner-fw -i bnep+ -j RETURN"));
     }
 
     #[test]
