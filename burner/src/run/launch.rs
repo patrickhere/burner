@@ -434,18 +434,6 @@ fn run(cfg: &Config, a: &RunArgs) -> Result<u8> {
         guest_proto: Some(p.proto),
         user: Some(if p.user { "burner" } else { "root" }),
     });
-    // the parser reads what a VM wrote, so it must never share an id with one
-    #[cfg(target_os = "linux")]
-    {
-        let (pu, pg) = sys::user_ids(result::PARSE_USER)
-            .with_context(|| format!("no {} user, see burner doctor", result::PARSE_USER))?;
-        if cfg.vm_uids().contains(&pu) || cfg.vm_uids().contains(&pg) {
-            anyhow::bail!(
-                "{} has a uid or gid in the VM range (jail.uid_base), see burner doctor",
-                result::PARSE_USER
-            );
-        }
-    }
     let runs = cfg.paths.root.join("run");
     fs::create_dir_all(&runs)?;
     fs::set_permissions(&runs, fs::Permissions::from_mode(0o700))?;

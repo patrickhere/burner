@@ -29,9 +29,6 @@ pub const ERR_CAP: u64 = (4 << 20) + (64 << 10);
 const MEMBERS: u32 = 20_000;
 const PARSE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const PARSE_ARG: &str = "__parse-result";
-/// the parser's own account, so a parser bug can't touch what the VM's user owns
-#[cfg(target_os = "linux")]
-pub const PARSE_USER: &str = "burner-parse";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Meta {
