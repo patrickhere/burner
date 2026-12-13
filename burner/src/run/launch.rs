@@ -434,6 +434,10 @@ fn run(cfg: &Config, a: &RunArgs) -> Result<u8> {
         guest_proto: Some(p.proto),
         user: Some(if p.user { "burner" } else { "root" }),
     });
+    #[cfg(target_os = "linux")]
+    if let Some(why) = old_parse_clash(cfg, sys::user_ids(OLD_PARSE_USER)) {
+        anyhow::bail!(why);
+    }
     let runs = cfg.paths.root.join("run");
     fs::create_dir_all(&runs)?;
     fs::set_permissions(&runs, fs::Permissions::from_mode(0o700))?;
@@ -1861,6 +1865,24 @@ fn build_job(
     Ok(())
 }
 
+/// the account older installs ran the result parser as. nothing runs as it
+/// now and a host without it is fine, but one that still has it can't also
+/// have a VM or helper run under its uid or gid
+#[cfg(target_os = "linux")]
+const OLD_PARSE_USER: &str = "burner-parse";
+
+/// `ids` are that account's uid and gid, if it exists
+#[cfg(target_os = "linux")]
+fn old_parse_clash(cfg: &Config, ids: Option<(u32, u32)>) -> Option<String> {
+    let (u, g) = ids?;
+    let all = cfg.all_uids();
+    (all.contains(&u) || all.contains(&g)).then(|| {
+        format!(
+            "{OLD_PARSE_USER} has a uid or gid in the VM range (jail.uid_base), see burner doctor"
+        )
+    })
+}
+
 /// the lowest of 0..n not in `taken`
 fn first_free(taken: &[u32], n: u32) -> Option<u32> {
     (0..n).find(|i| !taken.contains(i))
@@ -2734,6 +2756,20 @@ mod tests {
 mod linux_tests {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    #[test]
+    fn the_old_parser_account_may_be_missing_but_not_overlap() {
+        let cfg = Config::default();
+        let base = cfg.jail.uid_base;
+        assert_eq!(old_parse_clash(&cfg, None), None);
+        assert_eq!(old_parse_clash(&cfg, Some((990, 990))), None);
+        assert_eq!(old_parse_clash(&cfg, Some((base - 1, base + 4096))), None);
+        for ids in [(base, 990), (990, base), (base + 4095, 990)] {
+            assert!(old_parse_clash(&cfg, Some(ids)).is_some(), "{ids:?}");
+        }
+    }
 
     #[test]
     fn bin_has_to_be_roots_alone() {
