@@ -431,6 +431,7 @@ pub fn child_main(mode: &str) -> ExitCode {
         .and_then(|()| walk_guest(src, logs, out.as_mut(), &mut meta, layout, &mut guest))
     {
         meta.problem = Some(e.to_string());
+        meta.guest_error = false;
         meta.fatal = true;
     }
     let report = guest.report();
@@ -711,6 +712,7 @@ fn walk_guest<W: Write>(
         }
         let Some(mut name) = clean_name(&e.path()?) else {
             meta.problem = Some("result had unsafe entries, dropped".into());
+            meta.guest_error = false;
             continue;
         };
         if layout == Layout::Inspect && !inspect_name(&name, kind.is_dir()) {
@@ -851,8 +853,12 @@ fn walk_guest<W: Write>(
                 }
             }
             "result/error" if size <= 1000 => {
-                meta.problem = Some(read_small(&mut e)?.trim().to_string());
-                meta.guest_error = true;
+                let said = read_small(&mut e)?.trim().to_string();
+                // burner's own note on the result stays what it was
+                if meta.problem.is_none() {
+                    meta.problem = Some(said);
+                    meta.guest_error = true;
+                }
             }
             "result/log.txt" => {
                 logged = logged
@@ -1015,6 +1021,28 @@ mod tests {
             &mut meta,
         )?;
         Ok(meta)
+    }
+
+    #[test]
+    fn a_dropped_entry_note_is_not_the_guests_error() {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_ustar();
+        h.set_size(4);
+        h.set_mode(0o644);
+        b.append_data(&mut h, "result/error", &b"boom"[..]).unwrap();
+        // a name the tar crate won't write: set by hand
+        let mut h = tar::Header::new_ustar();
+        h.as_old_mut().name[..4].copy_from_slice(b"../x");
+        h.set_size(1);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append(&h, &b"y"[..]).unwrap();
+        let m = walk_bytes(&b.into_inner().unwrap()).unwrap();
+        assert_eq!(
+            m.problem.as_deref(),
+            Some("result had unsafe entries, dropped")
+        );
+        assert!(!m.guest_error);
     }
 
     #[cfg(target_os = "linux")]
