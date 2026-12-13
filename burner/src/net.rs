@@ -2478,6 +2478,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn open_mode_drops_the_mail_ports_the_model_names() {
+        let r = ruleset_for(&Config::default(), "eth0", &[], Load::Fresh);
+        let ports = crate::netmodel::MAIL.map(|p| p.to_string()).join(", ");
+        let want = format!("iifname @mode_open tcp dport {{ {ports} }} drop");
+        assert!(chain(&r, "forward").contains(&want.as_str()), "{want}");
+    }
+
+    #[test]
     fn the_filter_itself_is_unchanged() {
         let cfg = Config::default();
         let r = ruleset_for(&cfg, "eth0", &["10.0.0.0/8".into()], Load::Fresh);
