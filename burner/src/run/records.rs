@@ -6,8 +6,6 @@
 //! is dropped and counted, and anything that may be missing makes
 //! `complete` false
 
-// the run doesn't call these yet; the tests and the fuzz checks do
-
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
