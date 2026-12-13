@@ -138,6 +138,8 @@ pub struct Forward {
     stop: Arc<AtomicBool>,
     /// a handle on every connection through it, to close them with it
     open: Open,
+    #[cfg(test)]
+    busy: Arc<AtomicUsize>,
     accept: Option<JoinHandle<()>>,
 }
 
@@ -363,6 +365,8 @@ pub fn start(vm: u16, connect: Connect) -> io::Result<Forward> {
     let stop = Arc::new(AtomicBool::new(false));
     let open: Open = Arc::new(Mutex::new(HashMap::new()));
     let busy = Arc::new(AtomicUsize::new(0));
+    #[cfg(test)]
+    let counted = busy.clone();
     let (st, op) = (stop.clone(), open.clone());
     let accept = std::thread::spawn(move || {
         let mut next = 0u64;
@@ -379,23 +383,34 @@ pub fn start(vm: u16, connect: Connect) -> io::Result<Forward> {
             unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, 200) };
             for l in &ls {
                 let Ok((c, _)) = l.accept() else { continue };
+                let full = || {
+                    let _ = (&c).write_all(&answer(
+                        "503 Service Unavailable",
+                        "burner: too many connections through this forward\n",
+                    ));
+                };
                 // a caller that hasn't named the secret yet gives up its
-                // place to one that does: the oldest of them goes
+                // place to a new one: the oldest of them goes, and the new
+                // one waits for its worker to end, so there are never more
+                // than CONNS
                 if busy.load(Ordering::SeqCst) >= CONNS {
-                    let o = op.lock().unwrap_or_else(|e| e.into_inner());
-                    let idle = o.iter().filter(|(_, (_, ok))| !ok).map(|(i, _)| *i).min();
-                    match idle.and_then(|i| o.get(&i)) {
-                        Some((s, _)) => {
-                            let _ = s.shutdown(Shutdown::Both);
-                        }
-                        None => {
-                            drop(o);
-                            let _ = (&c).write_all(&answer(
-                                "503 Service Unavailable",
-                                "burner: too many connections through this forward\n",
-                            ));
-                            continue;
-                        }
+                    let idle = {
+                        let mut o = op.lock().unwrap_or_else(|e| e.into_inner());
+                        let id = o.iter().filter(|(_, (_, ok))| !ok).map(|(i, _)| *i).min();
+                        id.and_then(|i| o.remove(&i))
+                    };
+                    let Some((old, _)) = idle else {
+                        full();
+                        continue;
+                    };
+                    let _ = old.shutdown(Shutdown::Both);
+                    let up = Instant::now() + Duration::from_secs(1);
+                    while busy.load(Ordering::SeqCst) >= CONNS && Instant::now() < up {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    if busy.load(Ordering::SeqCst) >= CONNS {
+                        full();
+                        continue;
                     }
                 }
                 let Ok(keep) = c.try_clone() else { continue };
@@ -405,23 +420,23 @@ pub fn start(vm: u16, connect: Connect) -> io::Result<Forward> {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(id, (keep, false));
                 busy.fetch_add(1, Ordering::SeqCst);
-                let (want, connect, busy, st, op) = (
-                    want.clone(),
-                    connect.clone(),
-                    busy.clone(),
-                    st.clone(),
-                    op.clone(),
-                );
-                std::thread::spawn(move || {
+                let (want, connect, st) = (want.clone(), connect.clone(), st.clone());
+                let (b2, op2) = (busy.clone(), op.clone());
+                let worker = std::thread::Builder::new().spawn(move || {
                     let named = || {
-                        if let Some(e) = op.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+                        if let Some(e) = op2.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id)
+                        {
                             e.1 = true;
                         }
                     };
                     let _ = serve(c, &want, &connect, &st, &named);
+                    op2.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                    b2.fetch_sub(1, Ordering::SeqCst);
+                });
+                if worker.is_err() {
                     op.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                     busy.fetch_sub(1, Ordering::SeqCst);
-                });
+                }
             }
         }
     });
@@ -431,6 +446,8 @@ pub fn start(vm: u16, connect: Connect) -> io::Result<Forward> {
         token,
         stop,
         open,
+        #[cfg(test)]
+        busy: counted,
         accept: Some(accept),
     })
 }
@@ -656,7 +673,14 @@ mod tests {
     #[test]
     fn the_secret_is_held_on_both_loopbacks() {
         // a host with no ::1 has nothing for anyone to hold
-        if TcpListener::bind("[::1]:0").is_err() {
+        if let Err(e) = TcpListener::bind("[::1]:0") {
+            assert!(
+                matches!(
+                    e.raw_os_error(),
+                    Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT)
+                ),
+                "{e}"
+            );
             return;
         }
         let connect: Connect = Arc::new(|| Err(io::Error::from(io::ErrorKind::ConnectionRefused)));
@@ -679,11 +703,52 @@ mod tests {
         let idle: Vec<TcpStream> = (0..CONNS + 8)
             .map(|_| TcpStream::connect(("127.0.0.1", f.local)).unwrap())
             .collect();
-        std::thread::sleep(Duration::from_millis(500));
+        let up = Instant::now() + Duration::from_secs(10);
+        while f.busy.load(Ordering::SeqCst) < CONNS && Instant::now() < up {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let r = ask(f.local, &f.host());
         assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
         vm.join().unwrap();
         drop(idle);
+    }
+
+    #[test]
+    fn evicting_never_runs_past_the_worker_limit() {
+        let connect: Connect = Arc::new(|| Err(io::Error::from(io::ErrorKind::ConnectionRefused)));
+        let f = start(80, connect).unwrap();
+        let mut held: Vec<TcpStream> = Vec::new();
+        for _ in 0..CONNS {
+            held.push(TcpStream::connect(("127.0.0.1", f.local)).unwrap());
+        }
+        let up = Instant::now() + Duration::from_secs(10);
+        while f.busy.load(Ordering::SeqCst) < CONNS && Instant::now() < up {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (busy, stop, top) = (
+            f.busy.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let seen = {
+            let (busy, stop, top) = (busy.clone(), stop.clone(), top.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    top.fetch_max(busy.load(Ordering::SeqCst), Ordering::SeqCst);
+                }
+            })
+        };
+        for _ in 0..600 {
+            held.push(TcpStream::connect(("127.0.0.1", f.local)).unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::SeqCst);
+        seen.join().unwrap();
+        assert!(
+            top.load(Ordering::SeqCst) <= CONNS,
+            "{}",
+            top.load(Ordering::SeqCst)
+        );
     }
 
     #[test]
