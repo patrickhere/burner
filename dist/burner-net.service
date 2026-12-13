@@ -3,8 +3,8 @@ Description=burner VM network (nft table, forwarding)
 After=network-online.target ufw.service nftables.service
 Wants=network-online.target
 # nftables.service reloads with `flush ruleset`, which takes burner's tables
-# with it: a reload or restart of it reloads or restarts this
-PartOf=nftables.service
+# with it, so reload with it. a stop or restart of it must not run net down,
+# which stops every VM that has a network
 ReloadPropagatedFrom=nftables.service
 # a boot without a default route yet fails net up; keep trying instead of giving up
 StartLimitIntervalSec=0

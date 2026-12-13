@@ -2487,16 +2487,17 @@ pub(crate) mod tests {
     #[test]
     fn the_net_unit_follows_nftables() {
         let unit = include_str!("../../dist/burner-net.service");
-        for l in [
-            "PartOf=nftables.service",
-            "ReloadPropagatedFrom=nftables.service",
-        ] {
-            assert!(unit.lines().any(|x| x == l), "{l}");
-        }
+        assert!(
+            unit.lines()
+                .any(|x| x == "ReloadPropagatedFrom=nftables.service")
+        );
+        // a stop or restart of nftables.service would run net down, which
+        // stops every VM that has a network
+        assert!(!unit.contains("PartOf="));
         let after = unit.lines().find(|l| l.starts_with("After=")).unwrap();
         assert!(after.split(' ').any(|w| w == "nftables.service"), "{after}");
         let nix = include_str!("../../dist/nix/module.nix");
-        assert!(nix.contains("partOf = [ \"nftables.service\" ];"));
+        assert!(!nix.contains("partOf"));
         assert!(nix.contains("ReloadPropagatedFrom = \"nftables.service\";"));
         // a bluetooth pan is not a tap for the nixos firewall either
         assert!(!nix.contains("-i bn+ -j nixos-fw-accept"));

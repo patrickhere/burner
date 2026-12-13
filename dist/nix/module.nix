@@ -114,8 +114,8 @@ in
       after = [ "network-online.target" "nftables.service" ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
-      # nftables.service reloads with `flush ruleset`, which takes burner's tables with it
-      partOf = [ "nftables.service" ];
+      # nftables.service reloads with `flush ruleset`, which takes burner's tables with it, so reload
+      # with it. a stop or restart of it must not run net down, which stops every VM that has a network
       unitConfig.ReloadPropagatedFrom = "nftables.service";
       startLimitIntervalSec = 0;
       path = tools;
