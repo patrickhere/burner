@@ -229,6 +229,16 @@ impl Resolver {
                 return (vec![Out::Guest { to: from, bytes }], lines);
             }
         };
+        // what the host's resolver answers from its own tables or the LAN is
+        // nothing the guest should learn from it
+        if local_only(&q.labels) {
+            let bytes = dns::build_answer(&q, rd, 3, &[], 0);
+            let lines = vec![
+                self.line(from, Verdict::Blocked, Some(Reason::Host), info),
+                self.answer_line(from, &bytes),
+            ];
+            return (vec![Out::Guest { to: from, bytes }], lines);
+        }
         // class IN only, the only one anybody's resolver answers usefully
         if q.qclass != 1 || upstreams == 0 {
             let bytes = dns::build_answer(&q, rd, if q.qclass != 1 { 4 } else { 2 }, &[], 0);
@@ -404,6 +414,46 @@ impl Resolver {
     }
 }
 
+/// names the host's own resolver answers from its tables, the LAN or a
+/// vpn: a single label (it may be the host's name, or go out as llmnr), the
+/// reserved local zones, and reverse lookups of private addresses
+fn local_only(labels: &[Vec<u8>]) -> bool {
+    let l: Vec<String> = labels
+        .iter()
+        .map(|x| String::from_utf8_lossy(x).to_ascii_lowercase())
+        .collect();
+    let l: Vec<&str> = l.iter().map(String::as_str).collect();
+    if l.len() == 1 || matches!(l.last(), Some(&("local" | "localhost" | "internal"))) {
+        return true;
+    }
+    if l.ends_with(&["home", "arpa"]) {
+        return true;
+    }
+    if l.ends_with(&["in-addr", "arpa"]) {
+        let o: Vec<Option<u8>> = l[..l.len() - 2]
+            .iter()
+            .rev()
+            .map(|x| x.parse().ok())
+            .collect();
+        return matches!(
+            o[..],
+            [Some(0 | 10 | 127), ..]
+                | [Some(192), Some(168), ..]
+                | [Some(169), Some(254), ..]
+                | [Some(172), Some(16..=31), ..]
+                | [Some(100), Some(64..=127), ..]
+        );
+    }
+    if l.ends_with(&["ip6", "arpa"]) {
+        let n: Vec<&str> = l[..l.len() - 2].iter().rev().copied().collect();
+        return matches!(
+            n[..],
+            ["f", "c" | "d", ..] | ["f", "e", "8" | "9" | "a" | "b", ..]
+        ) || (n.len() == 32 && n[..31].iter().all(|x| *x == "0") && n[31] == "1");
+    }
+    false
+}
+
 /// fake mode's answer to any question: A gets the gateway, PTR NXDOMAIN, ANY
 /// NOTIMP, everything else NOERROR with nothing in it. built from the parsed
 /// question, never from the guest's bytes
@@ -440,6 +490,82 @@ mod tests {
                 u16::from_be_bytes([bytes[0], bytes[1]]),
             ),
             o => panic!("{o:?}"),
+        }
+    }
+
+    /// the name a PTR lookup of this ip6 address asks
+    fn ptr6(a: &str) -> String {
+        let ip: std::net::Ipv6Addr = a.parse().unwrap();
+        let nibbles: Vec<String> = ip
+            .octets()
+            .iter()
+            .flat_map(|b| [b >> 4, b & 15])
+            .map(|n| format!("{n:x}"))
+            .collect();
+        nibbles.iter().rev().cloned().collect::<Vec<_>>().join(".") + ".ip6.arpa"
+    }
+
+    #[test]
+    fn names_of_the_host_and_its_lan_stay_here() {
+        let t0 = Instant::now();
+        let mut local = vec![
+            ("_gateway".to_string(), 1),
+            ("_outbound".into(), 1),
+            ("myhost".into(), 1),
+            ("myhost".into(), 28),
+            ("printer.local".into(), 1),
+            ("x.localhost".into(), 1),
+            ("db.internal".into(), 1),
+            ("nas.home.arpa".into(), 1),
+            ("5.1.168.192.in-addr.arpa".into(), 12),
+            ("9.0.0.10.in-addr.arpa".into(), 12),
+            ("9.0.16.172.in-addr.arpa".into(), 12),
+            ("9.0.31.172.in-addr.arpa".into(), 12),
+            ("9.0.64.100.in-addr.arpa".into(), 12),
+            ("9.0.127.100.in-addr.arpa".into(), 12),
+            ("9.0.254.169.in-addr.arpa".into(), 12),
+            ("1.0.0.127.in-addr.arpa".into(), 12),
+            ("1.0.0.0.in-addr.arpa".into(), 12),
+        ];
+        for a in ["::1", "fd00::5", "fc00::1", "fe80::1", "febf::1"] {
+            local.push((ptr6(a), 12));
+        }
+        for (name, qtype) in local {
+            let mut r = fwd(1);
+            let (out, lines) = r.guest_query(U, &query(7, &name, qtype), t0);
+            assert!(
+                matches!(&out[..], [Out::Guest { bytes, .. }] if bytes[3] & 15 == 3),
+                "{name}: {out:?}"
+            );
+            assert_eq!(r.in_flight(), 0, "{name}");
+            assert!(
+                matches!(
+                    &lines[0],
+                    Line::Dns {
+                        verdict: Verdict::Blocked,
+                        ..
+                    }
+                ),
+                "{name}"
+            );
+        }
+        // what is public still goes out
+        for (name, qtype) in [
+            ("example.com".to_string(), 1),
+            ("8.8.8.8.in-addr.arpa".into(), 12),
+            ("9.0.15.172.in-addr.arpa".into(), 12),
+            ("9.0.32.172.in-addr.arpa".into(), 12),
+            ("9.0.63.100.in-addr.arpa".into(), 12),
+            ("9.0.128.100.in-addr.arpa".into(), 12),
+            ("localhost.example.org".into(), 1),
+            (ptr6("2606:4700::1111"), 12),
+        ] {
+            let mut r = fwd(1);
+            let (out, _) = r.guest_query(U, &query(7, &name, qtype), t0);
+            assert!(
+                matches!(&out[..], [Out::Upstream { .. }]),
+                "{name}: {out:?}"
+            );
         }
     }
 
