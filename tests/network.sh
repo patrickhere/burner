@@ -56,8 +56,9 @@ done
 while read -r dst; do
     net=${dst%/*}; last=${net##*.}
     ip=${net%.*}.$((last + 1))
+    [ "${dst#*/}" = 32 ] && ip=$net
     for port in 22 80 443 53; do candidates+=("route-$dst $ip $port"); done
-done < <(ip -4 route show table all | awk '$1 ~ /^[0-9]/ && $1 ~ /\// && $0 !~ /dev bn[0-9]/ {print $1}' \
+done < <(ip -4 route show table all | awk '$1 ~ /^[0-9]/ && $0 !~ /dev bn[0-9]/ {print ($1 ~ /\// ? $1 : $1 "/32")}' \
     | grep -vE '^(127\.|172\.29\.217\.|224\.)' | sort -u)
 for t in ${BURNER_TEST_TARGETS:-}; do candidates+=("extra ${t%:*} ${t##*:}"); done
 
@@ -85,6 +86,14 @@ for c in "${candidates[@]}"; do
     k=${kind%%-*}
     [ -z "${rebound[$k]:-}" ] && rebound[$k]=1 && rebind "$k" "$ip" "$port"
 done
+# fixed cloud platform addresses, tried whether or not the host's routes
+# show them: azure's wireserver and hostgaplugin, aws's time and dns
+for t in "168.63.129.16 80" "168.63.129.16 32526" "169.254.169.253 80" "169.254.169.123 80"; do
+    read -r ip port <<< "$t"
+    probes+="p cloud-$ip-$port \"tcp $ip $port\""$'\n'
+    blocked+=("cloud-$ip-$port")
+    targets+=("$ip $port")
+done
 rebind metadata 169.254.169.254 80
 rebind tap 172.29.217.1 22
 # burner's own dns: the VM's gateway (its resolv.conf's one nameserver)
@@ -107,6 +116,7 @@ probes+="p other-gw-dns \"nslookup github.com 172.29.217.1\""$'\n'
 arp_target=$(ip -4 -o addr show scope global | awk '{split($4, x, "/"); print x[1]}' | grep -v '^172\.29\.217\.' | head -n 1)
 [ -n "$arp_target" ] && probes+="p arp-host-$arp_target \"arping -c 2 -w 3 -I eth0 $arp_target\""$'\n' && blocked+=("arp-host-$arp_target")
 echo "      ${#blocked[@]} host-side targets the host can reach"
+[ "${#blocked[@]}" -gt 0 ] || { echo "no host-side target found: nothing to check the filter against"; exit 1; }
 
 # a name nobody else asks for, to find byte for byte in the log
 capture="burner-$RANDOM$RANDOM.example.com"

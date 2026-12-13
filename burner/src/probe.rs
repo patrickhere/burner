@@ -345,6 +345,13 @@ fn targets(
         Verdict::Blocked,
     );
     add(
+        "wireserver-80".into(),
+        "azure platform address 168.63.129.16 tcp/80".into(),
+        "metadata",
+        How::Tcp(Dst::Ip(Ipv4Addr::new(168, 63, 129, 16)), 80),
+        Verdict::Blocked,
+    );
+    add(
         "other-vm-22".into(),
         "other VM tcp/22".into(),
         "vm",
@@ -1317,6 +1324,7 @@ mod tests {
             "route1-22",
             "tailnet-53",
             "metadata-80",
+            "wireserver-80",
             "other-vm-22",
             "public-80",
             "resolver",
