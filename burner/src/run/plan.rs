@@ -356,6 +356,8 @@ impl RunArgs {
             if self.user {
                 v.push("--user".into());
             }
+            // an image named like a flag stays an image on the far end
+            v.push("--".into());
             v.push(self.img.clone());
             return v;
         }
@@ -1247,7 +1249,7 @@ mod tests {
         let s = <S as clap::Parser>::try_parse_from(["shell", "--wait", "1m", "debian"]).unwrap();
         assert_eq!(
             shell_run_args(&s.a).remote_argv(n, false)[3..],
-            ["--wait", "1m", "debian"]
+            ["--wait", "1m", "--", "debian"]
         );
     }
 
@@ -1563,7 +1565,7 @@ mod tests {
         }
         let s = <S as clap::Parser>::try_parse_from(["shell", "--log", "none", "debian"]).unwrap();
         let sh = shell_run_args(&s.a).remote_argv(n, false);
-        assert_eq!(sh[3..], ["--log", "none", "debian"]);
+        assert_eq!(sh[3..], ["--log", "none", "--", "debian"]);
     }
 
     #[test]
