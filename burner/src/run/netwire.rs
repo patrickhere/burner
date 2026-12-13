@@ -1178,7 +1178,9 @@ pub(super) fn stop() {
     else {
         return;
     };
-    stopping.store(true, Ordering::SeqCst);
+    if stopping.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let until = Instant::now() + Duration::from_millis(300);
     while Instant::now() < until {
         let quiet = last
@@ -1323,6 +1325,43 @@ pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
     log.dns = l.dns_use.take();
     log.fake = l.fake_use.take();
     Some(log)
+}
+
+/// a run's network log with `child` as its reader, for tests of what ends it
+#[cfg(test)]
+pub(super) fn test_live(child: Child) {
+    let cfg = Config::default();
+    let model = Model::new(&cfg, Mode::Web, Platform::Linux, Vec::new());
+    let guest = std::net::Ipv4Addr::new(172, 29, 217, 2);
+    let coll = Collector::new(model, guest, Instant::now());
+    live(|l| {
+        *l = Some(Live {
+            id: "test".into(),
+            mode: Mode::Web,
+            platform: Platform::Linux,
+            started_unix: 0,
+            coll: Arc::new(Mutex::new(Some(coll))),
+            said: Arc::new(AtomicU64::new(0)),
+            last: Arc::new(Mutex::new(Instant::now())),
+            stopping: Arc::new(AtomicBool::new(false)),
+            died: Arc::new(AtomicBool::new(false)),
+            stalled: Arc::new(Mutex::new(None)),
+            child: Some(child),
+            thread: None,
+            watch: None,
+            gw: None,
+            gw_thread: None,
+            gw_died: Arc::new(AtomicBool::new(false)),
+            dns_use: None,
+            fake_use: None,
+        })
+    });
+}
+
+/// what `test_live` left, its reader taken out
+#[cfg(test)]
+pub(super) fn test_take() -> Option<Child> {
+    live(|l| l.take()).and_then(|mut l| l.child.take())
 }
 
 #[cfg(test)]

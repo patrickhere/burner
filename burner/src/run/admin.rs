@@ -178,6 +178,11 @@ pub fn teardown(cfg: &Config, id: &str, child: Option<&mut Child>) -> bool {
     } else {
         Released::Running
     };
+    // the log's reader and the gateway go before the slot and the uid are
+    // free: a run that takes them next binds the same nflog group
+    if released == Released::Done {
+        super::netwire::stop();
+    }
     let Ok(led) = Ledger::open(&cfg.paths.state) else {
         return false;
     };
@@ -802,6 +807,48 @@ pub fn reap(cfg: &Config) -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch_cfg(name: &str) -> Config {
+        let d = std::env::temp_dir().join(format!("burner-adm-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let mut cfg = Config::default();
+        cfg.paths.state = d.join("state");
+        cfg.paths.root = d.join("root");
+        cfg
+    }
+
+    #[test]
+    fn teardown_stops_the_log_reader_before_the_slot_is_free() {
+        let cfg = scratch_cfg("teardown");
+        let id = "burner-0123456789ab";
+        let vm = ledger::Vm {
+            id: id.into(),
+            status: Status::Running,
+            ..Default::default()
+        };
+        assert!(Ledger::open(&cfg.paths.state).unwrap().create(&vm).unwrap());
+        let reader = sys::spawn(std::process::Command::new("sleep").arg("60")).unwrap();
+        fs::create_dir_all(cfg.paths.root.join(VM_DIRS)).unwrap();
+        let pid = reader.id() as libc::pid_t;
+        super::super::netwire::test_live(reader);
+        let entry = cfg.paths.state.join("vms").join(format!("{id}.json"));
+        // what the reader is when the ledger entry, and with it the slot, goes
+        let seen = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(10);
+            while entry.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            // SAFETY: signal 0 only asks whether the pid is there
+            unsafe { libc::kill(pid, 0) }
+        });
+        assert!(teardown(&cfg, id, None));
+        let reader_there = seen.join().unwrap();
+        if let Some(mut c) = super::super::netwire::test_take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert_eq!(reader_there, -1, "the reader outlived the ledger entry");
+    }
 
     #[test]
     fn ls_json() {
