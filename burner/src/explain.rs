@@ -203,7 +203,7 @@ pub fn allowed(cfg: &Config, mode: Mode, platform: Platform, way: &str) -> Vec<A
     match platform {
         Platform::Linux => out.push(Allowed {
             what: "ping",
-            detail: "ping to the internet, 5 a second".into(),
+            detail: "ping to the internet, 5 new flows a second (a flow that has been answered is held only to the tap's 3000 packets a second)".into(),
         }),
         Platform::Mac => out.push(Allowed {
             what: "ping",
@@ -256,7 +256,7 @@ pub fn dns_words(cfg: &Config, ups: Result<Vec<std::net::IpAddr>, String>) -> St
     let straight = match direct.len() {
         0 => String::new(),
         _ => format!(
-            ", and straight to {} (udp and tcp 53, 20 queries a second)",
+            ", and straight to {} (udp and tcp 53, 20 new flows a second)",
             and_list(&direct)
         ),
     };
@@ -946,7 +946,7 @@ mod tests {
         for want in [
             "a VM with --net web on this host (linux) can reach:",
             "  the internet through eth0 (default route via 192.168.1.1), tcp 80 and 443, 20 new connections a second\n",
-            "  dns to burner at the VM's gateway, which asks net.resolvers (9.9.9.9 and 1.1.1.1), and straight to 9.9.9.9 and 1.1.1.1 (udp and tcp 53, 20 queries a second). an answer pointing at a private address is still refused at connect time\n",
+            "  dns to burner at the VM's gateway, which asks net.resolvers (9.9.9.9 and 1.1.1.1), and straight to 9.9.9.9 and 1.1.1.1 (udp and tcp 53, 20 new flows a second). an answer pointing at a private address is still refused at connect time\n",
             "  this host          192.168.1.20 (eth0), 10.1.0.5 (wg0), 172.17.0.1 (docker0)\n",
             "  lan                192.168.1.0/24 on eth0\n",
             "  tailnet            100.64.0.0/10 (cgnat and tailscale), 100.101.102.103 (tailscale0), 203.0.114.0/24 on tailscale0, table 52\n",
