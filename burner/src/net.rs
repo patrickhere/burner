@@ -1100,7 +1100,9 @@ fn slot_loaded(table: &str, tap: &str) -> bool {
 fn readd_running(cfg: &Config) -> Result<()> {
     let mut readd = String::new();
     let mut loaded: Option<String> = None;
-    for v in Ledger::open(&cfg.paths.state)?.all() {
+    // read the list first: the ledger lock must not be held while nft runs
+    let vms = Ledger::open(&cfg.paths.state)?.all();
+    for v in vms {
         let (Some(i), Some(mode)) = (v.net_slot, Mode::parse(&v.net)) else {
             continue;
         };
