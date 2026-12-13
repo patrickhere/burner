@@ -538,7 +538,7 @@ fn watchdog(tap: &str, id: &str, mut w: Watch, l: &Watched) {
             Health::Blind => COUNTS_UNREAD,
         };
         *l.stalled.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
-        crate::cgroup::kill(id);
+        super::admin::kill_cgroup(id);
         super::admin::log_line(&format!("{id}: {why}"));
         return;
     }
@@ -755,7 +755,7 @@ pub(super) fn start_gateway(
                 || {
                     if !stopping.load(Ordering::SeqCst) {
                         died.store(true, Ordering::SeqCst);
-                        crate::cgroup::kill(&id);
+                        super::admin::kill_cgroup(&id);
                         super::admin::log_line(&format!("{id}: {GATEWAY_DIED}"));
                     }
                 },
@@ -1039,7 +1039,7 @@ pub(super) fn start_linux(
             pump(out, coll, said, last, ready, || {
                 if !stopping.load(Ordering::SeqCst) {
                     died.store(true, Ordering::SeqCst);
-                    crate::cgroup::kill(&id);
+                    super::admin::kill_cgroup(&id);
                     super::admin::log_line(&format!("{id}: {READER_DIED}"));
                 }
             })

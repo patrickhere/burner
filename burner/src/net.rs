@@ -878,16 +878,23 @@ fn fail_closed(cfg: &Config, why: &str) {
     }
     let Ok(led) = Ledger::open(&cfg.paths.state) else {
         sys::syslog("burner net: can't read the ledger either, stopping every VM");
-        cgroup::kill_all();
+        if let Err(e) = cgroup::kill_all() {
+            sys::syslog(&format!("burner net: couldn't stop every VM: {e}"));
+        }
         return;
     };
     for v in led.all().into_iter().filter(|v| v.net_slot.is_some()) {
         let _ = led.update(&v.id, |x| x.cancel = true);
-        cgroup::kill(&v.id);
-        sys::syslog(&format!(
-            "burner net: couldn't empty the filter sets, stopped {}",
-            v.id
-        ));
+        match cgroup::kill(&v.id) {
+            Ok(()) => sys::syslog(&format!(
+                "burner net: couldn't empty the filter sets, stopped {}",
+                v.id
+            )),
+            Err(e) => sys::syslog(&format!(
+                "burner net: couldn't empty the filter sets, and {} may still be running: {e}",
+                v.id
+            )),
+        }
     }
 }
 
@@ -1142,8 +1149,10 @@ pub fn down(cfg: &Config) -> Result<usize> {
         if v.net_slot.is_some() {
             // cancel too: a VM still setting up stops before it launches
             let _ = led.update(&v.id, |x| x.cancel = true);
-            cgroup::kill(&v.id);
-            killed += 1;
+            match cgroup::kill(&v.id) {
+                Ok(()) => killed += 1,
+                Err(e) => sys::syslog(&format!("burner net: {} may still be running: {e}", v.id)),
+            }
         }
     }
     drop(led);

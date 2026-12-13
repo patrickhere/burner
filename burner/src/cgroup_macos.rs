@@ -127,8 +127,8 @@ pub fn populated(id: &str) -> bool {
     }
 }
 
-pub fn kill(id: &str) {
-    let Ok(r) = read(id) else { return };
+pub fn kill(id: &str) -> std::io::Result<()> {
+    let Ok(r) = read(id) else { return Ok(()) };
     // SAFETY: plain kill(2). the start time checks are what keep a reused pid
     // out of it; without pidfds that's as close as macOS gets
     unsafe {
@@ -139,6 +139,7 @@ pub fn kill(id: &str) {
             libc::kill(n.pid as libc::pid_t, libc::SIGKILL);
         }
     }
+    Ok(())
 }
 
 /// tell macnet the VM is gone: it writes its last line and exits
@@ -153,14 +154,15 @@ pub fn stop_net(id: &str) {
 /// every VM down at once. its one caller is net.rs's fail_closed, for the
 /// linux filter, which never runs here: it's for net.rs to build on a mac
 #[allow(dead_code)]
-pub fn kill_all() {
+pub fn kill_all() -> std::io::Result<()> {
     for e in fs::read_dir(dir()).into_iter().flatten().flatten() {
         if let Some(id) = e.file_name().to_str()
             && crate::ledger::valid_id(id)
         {
-            kill(id);
+            kill(id)?;
         }
     }
+    Ok(())
 }
 
 /// true when the record is gone. only dropped once its process is

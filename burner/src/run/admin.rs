@@ -106,7 +106,7 @@ pub(super) enum Released {
 /// cgroup is empty and removed take down its tap and delete its jail. the run
 /// dir is left to the caller, the wrapper still reads the result from it
 pub(super) fn release(cfg: &Config, id: &str, slot: Slot, wait: Duration) -> Released {
-    cgroup::kill(id);
+    kill_cgroup(id);
     let end = Instant::now() + wait;
     while cgroup::populated(id) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(100));
@@ -159,7 +159,7 @@ pub fn teardown(cfg: &Config, id: &str, child: Option<&mut Child>) -> bool {
         #[cfg(target_os = "macos")]
         net_last_line(id, c.id());
     }
-    cgroup::kill(id);
+    kill_cgroup(id);
     let end = Instant::now() + Duration::from_secs(15);
     let exited = |c: &mut Option<&mut Child>| {
         c.as_deref_mut()
@@ -219,6 +219,16 @@ pub(super) fn caller_uid() -> String {
 
 pub fn log_line(msg: &str) {
     sys::syslog(msg);
+}
+
+/// kill what is in the VM's cgroup. a failure is logged: the VM stays marked
+/// and the reaper tries again
+pub(super) fn kill_cgroup(id: &str) {
+    if let Err(e) = cgroup::kill(id) {
+        log_line(&format!(
+            "{id}: couldn't stop everything in its cgroup: {e}"
+        ));
+    }
 }
 
 // ---- ls, kill, reap ----
@@ -590,7 +600,7 @@ fn kill_mine(cfg: &Config, tag: Option<&str>) -> Result<ExitCode> {
 /// only gone once its wrapper (or the reaper) has cleaned it up
 fn stop_and_wait(cfg: &Config, ids: &[String]) -> Vec<bool> {
     for id in ids {
-        cgroup::kill(id);
+        kill_cgroup(id);
         log_line(&format!("kill {id}"));
     }
     let mut gone = vec![false; ids.len()];
@@ -651,7 +661,7 @@ pub fn reap(cfg: &Config) -> Result<ExitCode> {
             continue;
         }
         if v.deadline_boot.is_some_and(|d| now > d + 5.0) {
-            cgroup::kill(&v.id);
+            kill_cgroup(&v.id);
             // still setting up long past its time: something it ran is stuck
             // read again: the snapshot may be stale and the VM running by now
             let now_v = ledger::peek(&cfg.paths.state, &v.id);
