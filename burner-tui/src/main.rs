@@ -348,7 +348,8 @@ fn run(host: Option<String>) -> io::Result<()> {
             Tty::Quiet => continue,
             Tty::Keys(k) => k,
         };
-        for k in keys {
+        let mut keys = keys.into_iter();
+        while let Some(k) = keys.next() {
             match app.key(k) {
                 Action::Nothing => {}
                 Action::Quit => break 'main,
@@ -374,6 +375,12 @@ fn run(host: Option<String>) -> io::Result<()> {
                     });
                 }
                 Action::Launch(argv, mode) => {
+                    // keys behind enter in the same read are a paste: running only
+                    // its first line would quietly lose the rest
+                    if keys.len() > 0 {
+                        app.status = "not launched: more input came in with enter, was it a paste of more than one line?".into();
+                        continue 'main;
+                    }
                     app.status = hand_over(&mut term, &mut input, &argv, mode)?;
                     last_ls = None;
                     continue 'main;
