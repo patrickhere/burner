@@ -1006,7 +1006,7 @@ fn run_vm(
                 }
             }
             if let Some(pr) = &meta.problem {
-                diag.put(format!("burner: {pr}\n").as_bytes(), None);
+                diag.put(problem_line(pr, meta.guest_error).as_bytes(), None);
             }
             // a stand-in that said yes is never silent about it
             if let Some((line, warning)) = guest.as_ref().and_then(super::report::stand_in_line) {
@@ -1183,6 +1183,17 @@ struct FromResult {
     warning: Option<&'static str>,
     guest_error: Option<String>,
     guest_result: Option<String>,
+}
+
+/// the line after the output for what the parser or guest init said: the
+/// guest's words escaped like any other text of its, and named as its
+fn problem_line(pr: &str, guest: bool) -> String {
+    let said = crate::guesttext::escape(pr.as_bytes());
+    if guest {
+        format!("burner: guest init said: {said}\n")
+    } else {
+        format!("burner: {said}\n")
+    }
 }
 
 fn from_result(meta: &result::Meta) -> FromResult {
@@ -2250,6 +2261,18 @@ fn stale_image_warning(img: &str, proto: u32, shell: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_guests_words_are_escaped_and_named() {
+        assert_eq!(
+            problem_line("a\\b \u{202e}c", true),
+            "burner: guest init said: a\\x5cb \\u{202e}c\n"
+        );
+        assert_eq!(
+            problem_line("result has x twice", false),
+            "burner: result has x twice\n"
+        );
+    }
 
     /// a run's console as stream leaves it: (stdout shown, stderr shown,
     /// frames cut, the reach)
