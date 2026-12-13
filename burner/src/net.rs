@@ -569,6 +569,8 @@ table inet {TABLE} {{
     # before defrag and conntrack (-400): spoofed, fragmented or flooding guest
     # packets never reach shared state on the host
     chain ingress {{
+        # the wildcard below also matches bluetooth pan's bnep0: not ours
+        iifname "{t}ep*" return
         iifname "{t}*" meta nfproto ipv6 drop
         iifname "{t}*" iifname . ip saddr != @tap_ip drop
         iifname "{t}*" ip frag-off & 0x3fff != 0 drop
@@ -2478,6 +2480,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bluetooth_pan_is_not_a_tap() {
+        let r = ruleset_for(&Config::default(), "eth0", &[], Load::Fresh);
+        let first = |name: &str| {
+            chain(&r, name)
+                .into_iter()
+                .find(|l| !l.starts_with('#'))
+                .unwrap_or_default()
+                .to_string()
+        };
+        for c in ["ingress", "input", "forward"] {
+            assert_eq!(first(c), "iifname \"bnep*\" return", "{c}");
+        }
+        assert!(
+            chain(&r, "forward").contains(&"iifname != \"bn*\" oifname \"bnep*\" return"),
+            "traffic the host forwards out a bluetooth pan is not a VM's"
+        );
+    }
+
+    #[test]
     fn the_ingress_chain_runs_before_defrag_and_drops_what_it_says() {
         let r = ruleset_for(&Config::default(), "eth0", &[], Load::Fresh);
         let i = chain(&r, "ingress");
@@ -2507,6 +2528,14 @@ pub(crate) mod tests {
             .into_iter()
             .filter(|l| !l.starts_with('#'))
             .collect();
+        assert_eq!(
+            fwd[..2],
+            [
+                "iifname \"bnep*\" return",
+                "iifname != \"bn*\" oifname \"bnep*\" return"
+            ]
+        );
+        let fwd = &fwd[2..];
         assert_eq!(fwd[0], "iifname \"bn*\" ct state new iifname vmap @log_try");
         assert_eq!(
             fwd[1..3],
@@ -2538,6 +2567,8 @@ pub(crate) mod tests {
             .into_iter()
             .filter(|l| !l.starts_with('#'))
             .collect();
+        assert_eq!(input[0], "iifname \"bnep*\" return");
+        let input = &input[1..];
         assert_eq!(
             input,
             [
