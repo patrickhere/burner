@@ -257,6 +257,9 @@ fn parse_inner(
         .stderr(Stdio::null())
         .env_clear()
         .current_dir("/");
+    // a session of its own, so a ctrl-c or ctrl-z meant for burner can't kill
+    // or stop it half way through
+    sys::own_session(&mut cmd);
     // on macOS burner runs as you and has no other user to switch to: the
     // parser is still its own process under the same rlimits
     if let Some((uid, gid)) = ids {
