@@ -463,6 +463,8 @@ exit "$code"
 
 `burner-tui` is a small terminal UI on top of the same commands. pick an image, network, cpus, memory and time limit, see the exact `sudo burner ...` line it'll run, and enter starts the shell or run in your terminal and comes back when it ends. tab shows the running VMs, refreshed every 2s, and `k` kills one after asking.
 
+the command field takes a pasted line, and ignores a paste of more than one: bracketed paste is on, so the terminal says where a paste starts and ends. on a terminal without it enter can't tell a paste from typing, so a launch is refused when more input follows it within 30ms.
+
 `burner-tui -H mini` (or `BURNER_HOST`) drives a remote host the same way, with `burner -H` and never through sudo. `h` goes to the next host: local, then the ones in hosts.toml.
 
 it only ever runs `burner` (or `$BURNER`), on linux through sudo when you're not root, so the sudoers rule above covers it. on a mac it runs burner as you, never through sudo. release tarballs have it next to burner, `cargo build --release` builds it too, and `install.sh` puts it in `/usr/local/bin`.
