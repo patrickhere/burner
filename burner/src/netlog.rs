@@ -22,6 +22,9 @@ pub const LINE_CAP: usize = 8192;
 pub const ROW_CAP: usize = 10_000;
 /// a stored log is cut to this
 pub const FILE_CAP: usize = 1 << 20;
+/// request text kept while a run goes: past this, requests are counted and
+/// not kept, so a guest can't fill the host's memory with them
+const REQUEST_BYTES: usize = 4 * FILE_CAP;
 /// blocked lines in the summary after a run
 const SUMMARY_LINES: usize = 5;
 /// names kept per address, and addresses kept with names
@@ -503,6 +506,8 @@ pub struct Collector {
     pub gateway_end: bool,
     /// --net fake: caught connections, and the row each landed in
     caught: HashMap<(u16, Ipv4Addr, u16), Option<usize>>,
+    /// text of the requests kept in rows
+    request_bytes: usize,
     seq: Option<u32>,
     summary: Summary,
     /// a dns query was refused for the rate limit, and whether that's been
@@ -545,6 +550,7 @@ impl Collector {
             allowed_without_try: 0,
             saw_counts: false,
             caught: HashMap::new(),
+            request_bytes: 0,
             gateway_lost: 0,
             gateway_end: false,
             seq: None,
@@ -729,7 +735,16 @@ impl Collector {
             } => {
                 if let Some(i) = self.faked_row((sport, dst, port), Kind::Http, host, now) {
                     let e = &mut self.rows[i];
-                    if e.requests.len() < REQUESTS {
+                    let size = req.method.len()
+                        + req.path.len()
+                        + req.body_start.len()
+                        + req
+                            .headers
+                            .iter()
+                            .map(|(k, v)| k.len() + v.len())
+                            .sum::<usize>();
+                    if e.requests.len() < REQUESTS && self.request_bytes + size <= REQUEST_BYTES {
+                        self.request_bytes += size;
                         e.requests.push(req);
                     } else {
                         self.allowed_not_itemized += 1;
@@ -2119,6 +2134,35 @@ mod tests {
         let log = finish(c, t0);
         assert_eq!(log.events[0].requests.len(), REQUESTS);
         assert!(!log.complete);
+    }
+
+    #[test]
+    fn request_text_kept_is_bounded() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        let mut c = Collector::new(model(Mode::Fake).with_gateway(gw), GUEST, t0);
+        let path = "p".repeat(4000);
+        for h in 0..200u16 {
+            for k in 0..16u16 {
+                let sport = h * 16 + k + 1;
+                c.take_gateway(
+                    &format!(r#"{{"k":"caught","sport":{sport},"dst":"172.29.217.1","port":80}}"#),
+                    t0,
+                );
+                c.take_gateway(
+                    &format!(r#"{{"k":"http","sport":{sport},"dst":"172.29.217.1","port":80,"host":"h{h}","req":{{"method":"GET","path":"/{path}","headers":[],"body_bytes":0,"body_start":"","cut":false}}}}"#),
+                    t0,
+                );
+            }
+        }
+        let kept: usize = c
+            .rows
+            .iter()
+            .flat_map(|e| &e.requests)
+            .map(|r| r.path.len())
+            .sum();
+        assert!(kept < 6 << 20, "{kept}");
+        assert!(c.allowed_not_itemized > 0);
     }
 
     #[test]
