@@ -619,6 +619,19 @@ fn wrapper_stuck(v: &ledger::Vm, now: f64) -> bool {
     ) && v.deadline_boot.is_some_and(|d| now > d + 60.0)
 }
 
+/// the run's dir, unless the wrapper that made it still lives: it reads its
+/// result from there
+fn clear_run_dir(cfg: &Config, id: &str) -> bool {
+    let dir = cfg.paths.root.join("run").join(id);
+    let owner: Option<Ident> = fs::read(dir.join("owner"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    if owner.as_ref().is_some_and(Ident::alive) {
+        return false;
+    }
+    remove_tree(&dir)
+}
+
 /// run every 30s from a timer: stop VMs past their deadline, clean up after
 /// wrappers that died, keep the network filter current. the ledger lock is only
 /// held for reads and the final deletes, never across subprocesses or file removal
@@ -672,7 +685,7 @@ pub fn reap(cfg: &Config) -> Result<ExitCode> {
         if released == Released::Running {
             continue;
         }
-        let run_gone = remove_tree(&cfg.paths.root.join("run").join(&v.id));
+        let run_gone = clear_run_dir(cfg, &v.id);
         done.push((v.id.clone(), released == Released::Done && run_gone));
     }
     {
@@ -848,6 +861,22 @@ mod tests {
             let _ = c.wait();
         }
         assert_eq!(reader_there, -1, "the reader outlived the ledger entry");
+    }
+
+    #[test]
+    fn a_live_wrappers_run_dir_stays() {
+        let cfg = scratch_cfg("rundir");
+        let id = "burner-0123456789ab";
+        let dir = cfg.paths.root.join("run").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("result.tar"), b"x").unwrap();
+        fs::write(dir.join("owner"), serde_json::to_vec(&Ident::me()).unwrap()).unwrap();
+        assert!(!clear_run_dir(&cfg, id));
+        assert!(dir.join("result.tar").exists());
+        // no owner left to wait for
+        fs::remove_file(dir.join("owner")).unwrap();
+        assert!(clear_run_dir(&cfg, id));
+        assert!(!dir.exists());
     }
 
     #[test]
