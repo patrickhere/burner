@@ -2478,6 +2478,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_ingress_chain_runs_before_defrag_and_drops_what_it_says() {
+        let r = ruleset_for(&Config::default(), "eth0", &[], Load::Fresh);
+        let i = chain(&r, "ingress");
+        assert!(i.contains(&"iifname \"bn*\" ip frag-off & 0x3fff != 0 drop"));
+        assert!(i.contains(&"iifname \"bn*\" update @burner_pps { iifname limit rate over 3000/second burst 6000 packets } drop"));
+        // priority -450: ahead of defrag (-400) and conntrack (-200)
+        assert!(r.contains(
+            "chain ingress {\n        type filter hook prerouting priority -450; policy accept;"
+        ));
+    }
+
+    #[test]
     fn open_mode_drops_the_mail_ports_the_model_names() {
         let r = ruleset_for(&Config::default(), "eth0", &[], Load::Fresh);
         let ports = crate::netmodel::MAIL.map(|p| p.to_string()).join(", ");
