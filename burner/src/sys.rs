@@ -1029,6 +1029,26 @@ pub fn private_dir(path: &std::path::Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
+/// a new private directory for a test. never an existing one, so nothing a test
+/// hands to code that runs as root was there before the test made it
+#[cfg(test)]
+pub fn test_dir(name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    for n in 0..100 {
+        let d =
+            std::env::temp_dir().join(format!("burner-{name}-{}-{nanos}-{n}", std::process::id()));
+        match fs::DirBuilder::new().mode(0o700).create(&d) {
+            Ok(()) => return d,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("{}: {e}", d.display()),
+        }
+    }
+    panic!("no free test dir name");
+}
+
 #[cfg(target_os = "macos")]
 mod iokit {
     use std::ffi::{c_char, c_void};

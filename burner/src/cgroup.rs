@@ -164,10 +164,7 @@ mod tests {
     use std::process::{Child, Command};
 
     fn scratch(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("burner-cg-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+        crate::sys::test_dir(&format!("cg-{name}"))
     }
 
     fn sleeper() -> Child {
@@ -204,6 +201,8 @@ mod tests {
 
     #[test]
     fn a_missing_cgroup_is_not_an_error() {
-        kill_tree(&std::env::temp_dir().join("burner-cg-none"));
+        let d = scratch("none");
+        kill_tree(&d.join("gone"));
+        let _ = fs::remove_dir_all(&d);
     }
 }

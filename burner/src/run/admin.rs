@@ -822,18 +822,29 @@ mod tests {
     use super::*;
 
     fn scratch_cfg(name: &str) -> Config {
-        let d = std::env::temp_dir().join(format!("burner-adm-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
+        let d = crate::sys::test_dir(&format!("adm-{name}"));
         let mut cfg = Config::default();
         cfg.paths.state = d.join("state");
         cfg.paths.root = d.join("root");
         cfg
     }
 
+    /// an id no real VM has, for tests whose teardown reaches the host's cgroups
+    #[cfg(target_os = "linux")]
+    fn own_id() -> String {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let n = u64::from(std::process::id()) << 24 | t & 0xff_ffff;
+        format!("burner-{:012x}", n & 0xffff_ffff_ffff)
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn teardown_stops_the_log_reader_before_the_slot_is_free() {
         let cfg = scratch_cfg("teardown");
-        let id = "burner-0123456789ab";
+        let id = own_id();
+        let id = id.as_str();
         let vm = ledger::Vm {
             id: id.into(),
             status: Status::Running,
