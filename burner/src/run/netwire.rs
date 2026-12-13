@@ -37,6 +37,10 @@ pub const GATEWAY_DIED: &str = "burner's dns stopped, VM stopped so nothing goes
 const READER_STALLED: &str =
     "the network log reader stalled, VM stopped so nothing goes unrecorded";
 
+/// and when another tool wiped the filter and it couldn't be put back
+#[cfg(target_os = "linux")]
+const FILTER_GONE: &str = "the network filter was wiped and couldn't be put back, VM stopped";
+
 /// and when the watchdog couldn't tell, with the counters unreadable
 #[cfg(target_os = "linux")]
 const COUNTS_UNREAD: &str =
@@ -45,6 +49,11 @@ const COUNTS_UNREAD: &str =
 /// how often the watchdog reads the slot's counters
 #[cfg(target_os = "linux")]
 const WATCH_EVERY: Duration = Duration::from_secs(3);
+
+/// how long the filter may stay gone while the watchdog puts it back: the
+/// VM's packets are unfiltered until then, so past it the VM is stopped
+#[cfg(target_os = "linux")]
+const REPAIR_BY: Duration = Duration::from_secs(10);
 
 /// one counter read, at most
 #[cfg(target_os = "linux")]
@@ -502,6 +511,21 @@ fn slot_counts(json: &[u8], tap: &str) -> Option<Counts> {
     })
 }
 
+/// ok() within `by`, tried every `step`
+#[cfg(any(target_os = "linux", test))]
+fn wait_until(by: Duration, step: Duration, mut ok: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + by;
+    loop {
+        if ok() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(step);
+    }
+}
+
 /// linux: every few seconds, the messages the slot's counters say the
 /// kernel sent the reader. if more came and the reader passes nothing on
 /// for STALL_AFTER, it's stopped (SIGSTOP) or stuck; if the counters can't
@@ -530,7 +554,21 @@ fn watchdog(cfg: &Config, tap: &str, id: &str, mut w: Watch, l: &Watched) {
         // the table is gone, wiped by another tool's `nft flush ruleset`: put
         // it back now, not at the reaper's next pass
         if c.is_none() && !crate::net::table_exists() {
-            crate::net::check(cfg);
+            // off this thread: the reload waits on net.lock, and the VM runs
+            // unfiltered for as long as that takes
+            let cfg = cfg.clone();
+            std::thread::spawn(move || crate::net::check(&cfg));
+            let back = wait_until(
+                REPAIR_BY,
+                Duration::from_millis(200),
+                crate::net::table_exists,
+            );
+            if !back {
+                *l.stalled.lock().unwrap_or_else(|e| e.into_inner()) = Some(FILTER_GONE);
+                crate::cgroup::kill(id);
+                super::admin::log_line(&format!("{id}: {FILTER_GONE}"));
+                return;
+            }
             c = live_counts(tap);
         }
         let Some(after) = passed() else { return };
@@ -1333,6 +1371,18 @@ pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn wait_until_gives_up_at_the_deadline() {
+        let step = Duration::from_millis(1);
+        assert!(!wait_until(Duration::from_millis(20), step, || false));
+        let mut n = 0;
+        assert!(wait_until(Duration::from_secs(5), step, || {
+            n += 1;
+            n == 3
+        }));
+        assert_eq!(n, 3);
+    }
 
     /// a run with --net fake gets the CA on any image, a shell only where
     /// init installs it, fake=sni and the rest never
