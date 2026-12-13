@@ -111,6 +111,35 @@ const STREAM_IDLE: Duration = Duration::from_secs(10);
 /// what a tcp stream may hold unread or unsent
 const STREAM_BUF: usize = 2 + 65535;
 
+/// the messages the guest's streams get taken apart per second, all of
+/// them together: the filter holds datagrams to the same rate, but once a
+/// stream is open it sees none of what goes over it
+struct Budget {
+    tokens: f64,
+    at: Instant,
+}
+
+impl Budget {
+    fn new(now: Instant) -> Budget {
+        Budget {
+            tokens: f64::from(crate::net::GW_DNS_BURST),
+            at: now,
+        }
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        let dt = now.saturating_duration_since(self.at).as_secs_f64();
+        self.at = now;
+        let top = f64::from(crate::net::GW_DNS_BURST);
+        self.tokens = (self.tokens + dt * f64::from(crate::net::GW_DNS_PPS)).min(top);
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
+}
+
 /// the gateway's syscalls, all of them. sendto to the guest's udp socket
 /// may carry the guest's address; every other socket is connected, so
 /// sendto there carries none. nothing opens, binds, connects, execs, forks
@@ -593,6 +622,7 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
     let mut r = Resolver::new(policy, gateway, u16::from_ne_bytes(seed), now);
     let mut buf = vec![0u8; 65536];
     let mut streams: Vec<Stream> = Vec::with_capacity(STREAMS);
+    let mut budget = Budget::new(Instant::now());
     let mut caught: Vec<Caught> = Vec::with_capacity(CAUGHT);
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(8 + STREAMS);
     // SAFETY: a handler that only stores to an atomic, set before the filter
@@ -762,18 +792,25 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
                     }
                 }
             }
-            while s.inb.len() >= 2 {
-                let want = usize::from(u16::from_be_bytes([s.inb[0], s.inb[1]]));
-                if s.inb.len() < 2 + want {
+            let mut at = 0;
+            while s.inb.len() - at >= 2 {
+                let want = usize::from(u16::from_be_bytes([s.inb[at], s.inb[at + 1]]));
+                if s.inb.len() - at < 2 + want {
                     break;
                 }
-                let msg: Vec<u8> = s.inb.drain(..2 + want).skip(2).collect();
-                let (o, lines) = r.guest_query(s.from, &msg, now);
+                let msg = &s.inb[at + 2..at + 2 + want];
+                at += 2 + want;
+                // past the budget a message is dropped unread
+                if !budget.take(now) {
+                    continue;
+                }
+                let (o, lines) = r.guest_query(s.from, msg, now);
                 if !log(&lines) {
                     return ExitCode::SUCCESS;
                 }
                 outs.extend(o);
             }
+            s.inb.drain(..at);
             if now.saturating_duration_since(s.last) >= STREAM_IDLE {
                 gone.push(j);
             }
@@ -916,6 +953,18 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
 mod tests {
     use super::*;
     use crate::seccomp::tests::{attempt, refuses_the_basics};
+
+    #[test]
+    fn stream_messages_have_a_budget() {
+        use crate::net::{GW_DNS_BURST, GW_DNS_PPS};
+        let t0 = Instant::now();
+        let mut b = Budget::new(t0);
+        let burst = (0..GW_DNS_BURST * 2).filter(|_| b.take(t0)).count();
+        assert_eq!(burst, GW_DNS_BURST as usize);
+        let later = t0 + Duration::from_secs(1);
+        let n = (0..GW_DNS_PPS * 3).filter(|_| b.take(later)).count();
+        assert_eq!(n, GW_DNS_PPS as usize);
+    }
 
     /// a socket that's going (an error, a reset, a failed send) still has
     /// what's queued on it read: a caught request's end, a dns question
