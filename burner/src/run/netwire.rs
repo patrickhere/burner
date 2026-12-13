@@ -508,7 +508,7 @@ fn slot_counts(json: &[u8], tap: &str) -> Option<Counts> {
 /// be read for BLIND_AFTER, nobody can tell. either way the VM is stopped,
 /// as for a dead reader
 #[cfg(target_os = "linux")]
-fn watchdog(tap: &str, id: &str, mut w: Watch, l: &Watched) {
+fn watchdog(cfg: &Config, tap: &str, id: &str, mut w: Watch, l: &Watched) {
     let passed = || {
         l.coll
             .lock()
@@ -526,7 +526,13 @@ fn watchdog(tap: &str, id: &str, mut w: Watch, l: &Watched) {
         }
         let now = Instant::now();
         let Some(before) = passed() else { return };
-        let c = live_counts(tap);
+        let mut c = live_counts(tap);
+        // the table is gone, wiped by another tool's `nft flush ruleset`: put
+        // it back now, not at the reaper's next pass
+        if c.is_none() && !crate::net::table_exists() {
+            crate::net::check(cfg);
+            c = live_counts(tap);
+        }
         let Some(after) = passed() else { return };
         if l.stopping.load(Ordering::SeqCst) {
             return;
@@ -559,7 +565,7 @@ struct Watched {
 /// counters for a starting point and start the watchdog. counters that
 /// can't be read end the run here, no network without the watch
 #[cfg(target_os = "linux")]
-pub(super) fn watch_linux(tap: &str) -> anyhow::Result<()> {
+pub(super) fn watch_linux(cfg: &Config, tap: &str) -> anyhow::Result<()> {
     let Some((id, l)) = live(|l| {
         let l = l.as_ref()?;
         Some((
@@ -591,7 +597,8 @@ pub(super) fn watch_linux(tap: &str) -> anyhow::Result<()> {
     };
     let w = Watch::new(now, start, got);
     let tap = tap.to_string();
-    let t = std::thread::spawn(move || watchdog(&tap, &id, w, &l));
+    let cfg = cfg.clone();
+    let t = std::thread::spawn(move || watchdog(&cfg, &tap, &id, w, &l));
     live(|l| {
         if let Some(l) = l.as_mut() {
             l.watch = Some(t);

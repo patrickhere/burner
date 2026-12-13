@@ -104,9 +104,12 @@ in
 
     systemd.services.burner-net = {
       description = "burner VM network (nft table, forwarding)";
-      after = [ "network-online.target" ];
+      after = [ "network-online.target" "nftables.service" ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
+      # nftables.service reloads with `flush ruleset`, which takes burner's tables with it
+      partOf = [ "nftables.service" ];
+      unitConfig.ReloadPropagatedFrom = "nftables.service";
       startLimitIntervalSec = 0;
       path = tools;
       serviceConfig = {

@@ -578,6 +578,7 @@ table inet {TABLE} {{
     }}
 
     chain input {{
+        iifname "{t}ep*" return
         # burner's own dns, at a VM's own gateway address from its own tap
         # only, before the log's jump: the gateway process logs what it
         # serves, and what the filter decides keeps its message. every
@@ -612,6 +613,8 @@ table inet {TABLE} {{
     }}
 
     chain forward {{
+        iifname "{t}ep*" return
+        iifname != "{t}*" oifname "{t}ep*" return
         iifname "{t}*" ct state new iifname vmap @log_try
         # nothing from or to a fake tap is ever forwarded
         iifname @mode_fake drop
@@ -2477,6 +2480,22 @@ pub(crate) mod tests {
         for l in direct {
             assert_eq!(meter(l), (RATE, BURST), "{l}");
         }
+    }
+
+    #[test]
+    fn the_net_unit_follows_nftables() {
+        let unit = include_str!("../../dist/burner-net.service");
+        for l in [
+            "PartOf=nftables.service",
+            "ReloadPropagatedFrom=nftables.service",
+        ] {
+            assert!(unit.lines().any(|x| x == l), "{l}");
+        }
+        let after = unit.lines().find(|l| l.starts_with("After=")).unwrap();
+        assert!(after.split(' ').any(|w| w == "nftables.service"), "{after}");
+        let nix = include_str!("../../dist/nix/module.nix");
+        assert!(nix.contains("partOf = [ \"nftables.service\" ];"));
+        assert!(nix.contains("ReloadPropagatedFrom = \"nftables.service\";"));
     }
 
     #[test]
