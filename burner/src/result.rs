@@ -3,7 +3,7 @@
 //! with hard rlimits, one at a time, and only regular files and directories
 //! come back. any cap hit or missing exit code makes the whole result invalid.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -695,7 +695,7 @@ fn walk_guest<W: Write>(
     } = logs;
     let mut ar = tar::Archive::new(BufReader::with_capacity(1 << 16, src));
     let (mut count, mut total, mut logged, mut erred) = (0u32, 0u64, 0u64, 0u64);
-    let (mut seen, mut files, mut dirs) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let (mut seen, mut files) = (BTreeSet::new(), HashSet::new());
     for e in ar
         .entries()
         .map_err(|e| fatal(&format!("result unreadable ({e})")))?
@@ -725,20 +725,27 @@ fn walk_guest<W: Write>(
         if !seen.insert(name.clone()) {
             return Err(fatal(&format!("result has {name} twice")));
         }
-        let parents: Vec<String> = name
+        // every name is in `seen`, so what sits under a file is found there
+        // too: no set of every prefix of every name
+        let under = format!("{name}/");
+        let has_child = seen
+            .range::<str, _>((
+                std::ops::Bound::Included(under.as_str()),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+            .is_some_and(|n| n.starts_with(&under));
+        if name
             .match_indices('/')
-            .map(|(i, _)| name[..i].to_string())
-            .collect();
-        if parents.iter().any(|p| files.contains(p)) || (kind.is_file() && dirs.contains(&name)) {
+            .any(|(i, _)| files.contains(&name[..i]))
+            || (kind.is_file() && has_child)
+        {
             return Err(fatal(&format!(
                 "result has {name} both as a file and a directory"
             )));
         }
-        dirs.extend(parents);
         if kind.is_file() {
             files.insert(name.clone());
-        } else {
-            dirs.insert(name.clone());
         }
         let mtime = e.header().mtime().unwrap_or(0).min(1 << 33);
         if kind.is_dir() {
@@ -1008,6 +1015,26 @@ mod tests {
             &mut meta,
         )?;
         Ok(meta)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn peak_kib() -> u64 {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap();
+        let l = s.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+        l.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deep_names_cost_no_memory_per_level() {
+        let deep = "a/".repeat(500);
+        let names: Vec<String> = (0..2000).map(|i| format!("out/u{i}/{deep}f")).collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
+        let tar = tar_of(&entries);
+        let before = peak_kib();
+        walk_bytes(&tar).unwrap();
+        let grew = peak_kib().saturating_sub(before);
+        assert!(grew < 100 << 10, "{grew} KiB");
     }
 
     #[test]
