@@ -698,6 +698,7 @@ fn run_vm(
                 String::from_utf8_lossy(&escape_controls(&tail)).trim()
             ));
         }
+        drop(forward);
         timed_teardown(cfg, id, Some(&mut child));
         *held = None;
         if let Some(e) = sh.end {
