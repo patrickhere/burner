@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::dns;
-use crate::netmodel::{Model, Proto, Reason, Verdict};
+use crate::net::Mode;
+use crate::netmodel::{Model, Platform, Proto, Reason, Verdict};
 
 /// a producer line longer than this is dropped and counted. room for one
 /// http request whose fields the gateway process cut to fit
@@ -30,6 +31,8 @@ const NAMED_IPS: usize = 4096;
 /// attempts kept waiting for their verdict. past this the oldest become
 /// unknown, and the log isn't complete
 const PENDING_CAP: usize = 20_000;
+/// the one icmp type web mode lets out
+const ICMP_ECHO_REQUEST: u8 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -439,6 +442,8 @@ struct Try {
     at: Instant,
     flow: Flow,
     hook: u8,
+    /// tcp flags, or the icmp type
+    flags: u8,
     dns: Option<DnsInfo>,
 }
 
@@ -873,6 +878,7 @@ impl Collector {
                     at: now,
                     flow: (proto, sport, dst, dport),
                     hook,
+                    flags,
                     dns,
                 });
                 while self.pending.len() > PENDING_CAP {
@@ -1168,6 +1174,19 @@ impl Collector {
             (Some(r), _) => (r, e.detail),
             // into the host itself (input), whatever the address says
             (None, 1) => (Reason::Host, Some("this host".into())),
+            // web mode lets one icmp type through, echo-request, and
+            // meters that. nothing else is let through to meter
+            (None, _)
+                if proto == Proto::Icmp
+                    && self.model.mode == Mode::Web
+                    && self.model.platform == Platform::Linux
+                    && t.flags != ICMP_ECHO_REQUEST =>
+            {
+                (
+                    Reason::Proto,
+                    Some(format!("icmp type {} is closed in web mode", t.flags)),
+                )
+            }
             (None, _) => {
                 let r = self.model.over_meter(proto, dport);
                 let d = match r {
@@ -2146,6 +2165,24 @@ mod tests {
         let log = run(false);
         assert!(!log.complete);
         assert_eq!(log.events[0].requests.len(), 1);
+    }
+
+    #[test]
+    fn icmp_the_filter_never_opens_is_not_a_rate_limit() {
+        let g = "172.29.217.2";
+        let run = |mode: Mode, icmp_type: u8| {
+            let t0 = Instant::now();
+            let mut c = Collector::new(model(mode), GUEST, t0);
+            c.line(pkt("t", 1, g, "1.1.1.1", 0, 0, icmp_type), t0);
+            finish(c, t0).events.remove(0)
+        };
+        // a timestamp request in web mode: only echo-request is accepted
+        let e = run(Mode::Web, 13);
+        assert_eq!(e.reason, Some(Reason::Proto), "{e:?}");
+        // an echo-request that was dropped did go over the meter
+        assert_eq!(run(Mode::Web, 8).reason, Some(Reason::Rate));
+        // open mode has no such rule: past the new-connection meter
+        assert_eq!(run(Mode::Open, 13).reason, Some(Reason::Rate));
     }
 
     #[test]
