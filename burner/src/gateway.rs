@@ -127,6 +127,26 @@ impl Budget {
         }
     }
 
+    /// the whole messages out of a stream's input, taken off its front: the
+    /// ones the budget allows, and how many it didn't
+    fn messages(&mut self, inb: &mut Vec<u8>, now: Instant) -> (Vec<Vec<u8>>, u64) {
+        let (mut msgs, mut dropped, mut at) = (Vec::new(), 0, 0);
+        while inb.len() - at >= 2 {
+            let want = usize::from(u16::from_be_bytes([inb[at], inb[at + 1]]));
+            if inb.len() - at < 2 + want {
+                break;
+            }
+            if self.take(now) {
+                msgs.push(inb[at + 2..at + 2 + want].to_vec());
+            } else {
+                dropped += 1;
+            }
+            at += 2 + want;
+        }
+        inb.drain(..at);
+        (msgs, dropped)
+    }
+
     fn take(&mut self, now: Instant) -> bool {
         let dt = now.saturating_duration_since(self.at).as_secs_f64();
         self.at = now;
@@ -237,19 +257,19 @@ fn drain_caught(c: &mut Caught, buf: &mut [u8], now: Instant) -> Vec<crate::netl
 fn drain_stream(
     s: &mut Stream,
     r: &mut Resolver,
+    budget: &mut Budget,
     buf: &mut [u8],
     now: Instant,
 ) -> Vec<crate::netlog::Line> {
     let mut lines = Vec::new();
     let mut reads = 0;
     loop {
-        while s.inb.len() >= 2 {
-            let want = usize::from(u16::from_be_bytes([s.inb[0], s.inb[1]]));
-            if s.inb.len() < 2 + want {
-                break;
-            }
-            let msg: Vec<u8> = s.inb.drain(..2 + want).skip(2).collect();
+        let (msgs, dropped) = budget.messages(&mut s.inb, now);
+        for msg in msgs {
             lines.extend(r.guest_query(s.from, &msg, now).1);
+        }
+        if dropped > 0 {
+            lines.push(crate::netlog::Line::Lost { n: dropped });
         }
         if s.eof {
             return lines;
@@ -277,10 +297,12 @@ const LAST_READS: usize = 4096;
 /// as if it had come in time, then every caught connection's last words and
 /// its bytes. nothing more can come, so this ends; past LAST_READS what's
 /// left is a record lost
+#[allow(clippy::too_many_arguments)]
 fn last_words(
     guest: Ipv4Addr,
     fake: Option<&Option<std::sync::Arc<crate::fakenet::ca::Ca>>>,
     r: &mut Resolver,
+    budget: &mut Budget,
     caught: &mut Vec<Caught>,
     streams: &mut Vec<Stream>,
     buf: &mut [u8],
@@ -368,13 +390,12 @@ fn last_words(
             };
             reads += 1;
             s.inb.extend_from_slice(&buf[..len]);
-            while s.inb.len() >= 2 {
-                let want = usize::from(u16::from_be_bytes([s.inb[0], s.inb[1]]));
-                if s.inb.len() < 2 + want {
-                    break;
-                }
-                let msg: Vec<u8> = s.inb.drain(..2 + want).skip(2).collect();
+            let (msgs, dropped) = budget.messages(&mut s.inb, now);
+            for msg in msgs {
                 lines.extend(r.guest_query(s.from, &msg, now).1);
+            }
+            if dropped > 0 {
+                lines.push(Line::Lost { n: dropped });
             }
         }
     }
@@ -677,6 +698,7 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
                 guest,
                 fake.then_some(&ca),
                 &mut r,
+                &mut budget,
                 &mut caught,
                 &mut streams,
                 &mut buf,
@@ -792,25 +814,18 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
                     }
                 }
             }
-            let mut at = 0;
-            while s.inb.len() - at >= 2 {
-                let want = usize::from(u16::from_be_bytes([s.inb[at], s.inb[at + 1]]));
-                if s.inb.len() - at < 2 + want {
-                    break;
-                }
-                let msg = &s.inb[at + 2..at + 2 + want];
-                at += 2 + want;
-                // past the budget a message is dropped unread
-                if !budget.take(now) {
-                    continue;
-                }
-                let (o, lines) = r.guest_query(s.from, msg, now);
+            // past the budget a message is dropped unread, and counted lost
+            let (msgs, dropped) = budget.messages(&mut s.inb, now);
+            if dropped > 0 && !log(&[crate::netlog::Line::Lost { n: dropped }]) {
+                return ExitCode::SUCCESS;
+            }
+            for msg in msgs {
+                let (o, lines) = r.guest_query(s.from, &msg, now);
                 if !log(&lines) {
                     return ExitCode::SUCCESS;
                 }
                 outs.extend(o);
             }
-            s.inb.drain(..at);
             if now.saturating_duration_since(s.last) >= STREAM_IDLE {
                 gone.push(j);
             }
@@ -938,7 +953,7 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
             let mut s = streams.remove(j);
             // its questions still queued are read and logged first, however
             // it ended
-            let lines = drain_stream(&mut s, &mut r, &mut buf, now);
+            let lines = drain_stream(&mut s, &mut r, &mut budget, &mut buf, now);
             if !log(&lines) {
                 return ExitCode::SUCCESS;
             }
@@ -1019,12 +1034,56 @@ mod tests {
             1,
             t0,
         );
-        let lines = drain_stream(&mut st, &mut r, &mut buf, t0);
+        let lines = drain_stream(&mut st, &mut r, &mut Budget::new(t0), &mut buf, t0);
         assert!(lines.iter().any(|l| matches!(l, Line::Dns { dns, .. } if dns.name.as_deref() == Some("late.example"))), "{lines:?}");
         // SAFETY: closing what the test opened
         unsafe {
             libc::close(c.fd);
             libc::close(st.fd);
+        }
+    }
+
+    #[test]
+    fn a_closing_stream_is_asked_within_the_budget() {
+        use crate::netlog::Line;
+        use std::os::fd::IntoRawFd;
+        let (a, b) = crate::sys::socketpair(libc::SOCK_STREAM | libc::SOCK_NONBLOCK).unwrap();
+        let (fd, other) = (a.into_raw_fd(), b.into_raw_fd());
+        let t0 = Instant::now();
+        let q = crate::dns::build_query(9, &[b"a".to_vec(), b"example".to_vec()], 1);
+        let mut inb = Vec::new();
+        for _ in 0..2000 {
+            inb.extend((q.len() as u16).to_be_bytes());
+            inb.extend(&q);
+        }
+        let mut st = Stream {
+            fd,
+            from: From { port: 5, tcp: true },
+            inb,
+            out: Vec::new(),
+            last: t0,
+            eof: true,
+        };
+        let mut r = Resolver::new(
+            Policy::Fake {
+                gateway: Ipv4Addr::LOCALHOST,
+            },
+            Ipv4Addr::LOCALHOST,
+            1,
+            t0,
+        );
+        let mut buf = vec![0u8; 65536];
+        let lines = drain_stream(&mut st, &mut r, &mut Budget::new(t0), &mut buf, t0);
+        let asked = lines
+            .iter()
+            .filter(|l| matches!(l, Line::Dns { .. }))
+            .count();
+        assert!(asked <= crate::net::GW_DNS_BURST as usize, "{asked}");
+        assert!(lines.iter().any(|l| matches!(l, Line::Lost { .. })));
+        // SAFETY: closing what the test opened
+        unsafe {
+            libc::close(fd);
+            libc::close(other);
         }
     }
 
@@ -1129,6 +1188,7 @@ mod tests {
                         Ipv4Addr::LOCALHOST,
                         Some(&None),
                         &mut r,
+                        &mut Budget::new(t0),
                         &mut caught,
                         &mut Vec::new(),
                         &mut buf,
