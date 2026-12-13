@@ -240,15 +240,11 @@ fn cgroups(r: &mut Report) {
         .collect();
     if missing.is_empty() {
         r.line(Level::Ok, "cgroups", "v2 with cpu, memory and pids");
-        let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-        if !has_cgroup_kill(release.trim()) {
+        if cgroup_kill_there(Path::new("/sys/fs/cgroup")) == Some(false) {
             r.line(
                 Level::Warn,
                 "cgroup.kill",
-                format!(
-                    "kernel {} has none (it came with 5.14): VMs are stopped pid by pid, which a forking guest can race",
-                    printable(release.trim())
-                ),
+                "this kernel has none (it came with 5.14): VMs are stopped pid by pid, so a host process that forks inside a VM's cgroup during the sweep can outlast it",
             );
         }
     } else {
@@ -260,16 +256,20 @@ fn cgroups(r: &mut Report) {
     }
 }
 
-/// cgroup.kill, the one-write way to stop everything in a cgroup, is Linux 5.14 and later.
-/// a release that doesn't parse counts as new enough
-fn has_cgroup_kill(release: &str) -> bool {
-    let mut parts = release
-        .split(|c: char| !c.is_ascii_digit())
-        .map(|p| p.parse::<u32>());
-    match (parts.next(), parts.next()) {
-        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= (5, 14),
-        _ => true,
+/// whether the kernel gives cgroups a cgroup.kill file, the one-write way to
+/// stop everything in one. the root cgroup never has it, so look in a child of
+/// it. None when there is no child to look in
+fn cgroup_kill_there(root: &Path) -> Option<bool> {
+    let mut seen = false;
+    for e in fs::read_dir(root).ok()?.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            seen = true;
+            if e.path().join("cgroup.kill").exists() {
+                return Some(true);
+            }
+        }
     }
+    seen.then_some(false)
 }
 
 fn tools(r: &mut Report) {
@@ -854,15 +854,20 @@ mod tests {
     }
 
     #[test]
-    fn kernels_with_cgroup_kill() {
-        assert!(!has_cgroup_kill("5.10.0-28-amd64"));
-        assert!(!has_cgroup_kill("5.13.19"));
-        assert!(!has_cgroup_kill("4.19.0"));
-        assert!(has_cgroup_kill("5.14.0-1"));
-        assert!(has_cgroup_kill("5.15.153+"));
-        assert!(has_cgroup_kill("6.1.188+"));
-        assert!(has_cgroup_kill("7.0"));
-        assert!(has_cgroup_kill(""));
+    fn cgroup_kill_is_looked_for_in_a_child_cgroup() {
+        let root = crate::sys::test_dir("doctor-cg");
+        assert_eq!(cgroup_kill_there(&root), None);
+        let old = root.join("system.slice");
+        fs::create_dir(&old).unwrap();
+        // the root's own files and a plain file are no cgroup
+        fs::write(root.join("cgroup.kill"), "").unwrap();
+        fs::write(root.join("notes"), "").unwrap();
+        assert_eq!(cgroup_kill_there(&root), Some(false));
+        let new = root.join("init.scope");
+        fs::create_dir(&new).unwrap();
+        fs::write(new.join("cgroup.kill"), "").unwrap();
+        assert_eq!(cgroup_kill_there(&root), Some(true));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
