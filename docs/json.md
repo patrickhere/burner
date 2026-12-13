@@ -175,7 +175,7 @@ an event:
 | `outcome` | allowed connections: `answered`, `refused`, `no_answer`, and on macOS `timeout` |
 | `names` | names that resolved to `dst` earlier in the run, at most 3 |
 | `bytes_up`, `bytes_down` | macOS fills them, null on linux |
-| `name`, `qtype`, `rcode`, `answers` | dns: the question and what came back, at most 16 answers |
+| `name`, `qtype`, `rcode`, `answers` | dns: the question and what came back, at most 16 answers. a blocked dns row with reason `special` to the gateway is an answer that held an address a VM can't reach: burner took it out, and the answer beside it shows what the guest got |
 | `malformed` | dns: the message didn't parse, so there's no name |
 | `tls` | `--net fake`, else null: `sni` and `alpn` from the client's hello, `decrypted` whether burner read what came inside |
 | `requests` | `--net fake`: the http requests on the row, at most 16, each `method`, `path`, `headers` (pairs, names lowercase, at most 32), `body_bytes`, `body_start` (its first 512 bytes) and `cut` (something didn't fit, or the guest stopped before the request ended: it closed or went quiet for 10s, and it got no answer). the guest's words, escaped like file names in the report |
