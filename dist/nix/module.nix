@@ -91,11 +91,15 @@ in
     # the nixos firewall drops what burner's own input chain accepts, since each base chain gets its
     # own verdict. VMs reach the host only for dns, and burner's chain drops everything else from bn*
     # first, so letting bn* through here adds nothing.
-    networking.firewall.extraCommands = ''
+    networking.firewall.extraCommands = lib.mkIf (!config.networking.nftables.enable) ''
       iptables -w -I nixos-fw -i bn+ -j nixos-fw-accept
     '';
-    networking.firewall.extraStopCommands = ''
+    networking.firewall.extraStopCommands = lib.mkIf (!config.networking.nftables.enable) ''
       iptables -w -D nixos-fw -i bn+ -j nixos-fw-accept 2>/dev/null || true
+    '';
+    # the nftables firewall refuses extraCommands, so the same rule goes in its own input chain
+    networking.firewall.extraInputRules = lib.mkIf config.networking.nftables.enable ''
+      iifname "bn*" iifname != "bnep*" accept
     '';
 
     systemd.services.burner-net = {
