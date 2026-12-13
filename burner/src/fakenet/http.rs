@@ -524,6 +524,7 @@ mod tests {
             sent += line.len();
         }
         assert!(r.close, "{sent} bytes of trailers went on");
+        assert!(sent > HEAD_MAX && sent <= HEAD_MAX + 16, "{sent}");
     }
 
     #[test]

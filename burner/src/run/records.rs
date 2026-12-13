@@ -2387,6 +2387,36 @@ mod tests {
     }
 
     #[test]
+    fn u_lines_overlap_the_way_they_always_did() {
+        let seen = |raw: String| {
+            let p = processes(raw.as_bytes(), None, None, &no_services(), 0);
+            let mut v: Vec<(String, u64)> = p
+                .execs
+                .unwrap()
+                .iter()
+                .map(|e| (e.exe.clone(), e.count))
+                .collect();
+            v.sort();
+            v
+        };
+        let a = |exe: &str| x("0.1", 7, "0", exe, &[]);
+        let raw = [
+            a("/a"),
+            a("/b"),
+            a("/c"),
+            "U 7 2\n".into(),
+            a("/d"),
+            "U 7 3\n".into(),
+        ]
+        .concat();
+        assert_eq!(seen(raw), [("/a".into(), 1), ("?".into(), 3)]);
+        let raw = [a("/a"), a("/b"), "U 7 1000000000\n".into(), a("/c")].concat();
+        assert_eq!(seen(raw), [("/c".into(), 1), ("?".into(), 2)]);
+        let raw = [a("/a"), "Q 7 0\n".into(), a("/b"), "U 7 5\n".into()].concat();
+        assert_eq!(seen(raw), [("/a".into(), 1), ("?".into(), 1)]);
+    }
+
+    #[test]
     fn u_lines_over_many_x_lines_stay_linear() {
         let mut raw = String::new();
         for i in 0..X_LINES {
