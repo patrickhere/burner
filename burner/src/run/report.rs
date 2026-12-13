@@ -659,6 +659,9 @@ fn processes_lines(p: &serde_json::Value, out: &mut Vec<String>, limits: &mut Ve
                 argv.join(" ")
             ));
         }
+        if left.len() > SERVICE_LINES {
+            out.push(format!("      +{} more", left.len() - SERVICE_LINES));
+        }
         if !whole {
             out.push("      (the list may be missing some)".into());
         }
@@ -1030,6 +1033,21 @@ mod tests {
         ] {
             assert!(t.contains(want), "{want}\n{t}");
         }
+    }
+
+    #[test]
+    fn left_running_says_what_it_cut() {
+        let left: Vec<_> = (0..13)
+            .map(|i| serde_json::json!({"exe": format!("/bin/p{i}"), "argv": []}))
+            .collect();
+        let r = serde_json::json!({
+            "files": {"seen": false, "why": "no_vm"},
+            "processes": {"seen": true, "by": "guest", "why": null, "complete": true, "started": 1, "programs": 1, "lost": 0,
+              "not_listed": 0, "rows_cut": 0, "execs": [], "left_running": left, "services": []}
+        });
+        let t = lines(&head("exited"), &r, None).join("\n");
+        assert!(t.contains("/bin/p9") && !t.contains("/bin/p10"), "{t}");
+        assert!(t.contains("      +3 more"), "{t}");
     }
 
     #[test]
