@@ -443,7 +443,7 @@ main() {
         v[0-9]*) ;;
         *) die "couldn't tell which release is the latest (got \"$version\")" ;;
     esac
-    old=$(burner --version 2>/dev/null | awk '{print $2}') || old=""
+    old=$(/usr/local/bin/burner --version 2>/dev/null | awk '{print $2}') || old=""
 
     name="burner-$version-$arch-linux"
     run "downloading $version" download
