@@ -297,7 +297,7 @@ echo "$name" | sudo tee "$r/usr/lib/burner/image" >/dev/null
 guest=${BURNER_GUEST:-}
 [ -n "$guest" ] || [ ! -f "$src/burner-guest" ] || guest=$src/burner-guest
 if [ -f "$src/guest/image-setup" ]; then
-    sudo env IMG="$name" PID1="$(cat "$img/pid1" 2>/dev/null || :)" BURNER_GUEST="$guest" \
+    sudo env IMG="$name" PID1="$pid1" BURNER_GUEST="$guest" \
         sh "$src/guest/image-setup" "$r" || { echo "$name: guest/image-setup failed" >&2; exit 1; }
 fi
 # images/NAME/scratch-dirs: dirs guest init binds from the scratch disk
