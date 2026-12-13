@@ -1883,11 +1883,14 @@ fn first_free(taken: &[u32], n: u32) -> Option<u32> {
 /// hold none
 fn free_uid(cfg: &Config, vms: &[Vm]) -> Option<u32> {
     let base = cfg.jail.uid_base;
-    let taken: Vec<u32> = vms
-        .iter()
-        .filter_map(|v| v.uid?.checked_sub(base))
-        .collect();
-    first_free(&taken, config::VM_UIDS).map(|i| base + i)
+    // an entry from another uid_base still has helpers running as its uid
+    // plus a multiple of VM_UIDS: none of those may be this VM's uid
+    let clash = |c: u32, u: u32| {
+        let d = c.abs_diff(u);
+        d < config::ALL_UIDS && d.is_multiple_of(config::VM_UIDS)
+    };
+    (base..base + config::VM_UIDS)
+        .find(|&c| !vms.iter().any(|v| v.uid.is_some_and(|u| clash(c, u))))
 }
 
 /// wait for room, then write the VM's ledger entry with its network slot (if
@@ -2740,6 +2743,27 @@ mod tests {
         );
         let full: Vec<Vm> = cfg.vm_uids().map(|u| vm(Some(u))).collect();
         assert_eq!(free_uid(&cfg, &full), None);
+    }
+
+    #[test]
+    fn vm_uids_after_a_uid_base_change() {
+        let cfg = Config::default();
+        let base = cfg.jail.uid_base;
+        let vm = |uid: u32| Vm {
+            uid: Some(uid),
+            ..Vm::default()
+        };
+        let step = config::VM_UIDS;
+        // a VM from the base below, its reader running as base + 5
+        let mut vms: Vec<Vm> = (0..5).map(|i| vm(base + i)).collect();
+        vms.push(vm(base - step + 5));
+        assert_eq!(free_uid(&cfg, &vms), Some(base + 6));
+        // its own uid as this VM's first one
+        assert_eq!(free_uid(&cfg, &[vm(base - step)]), Some(base + 1));
+        // from the base above: this VM's reader would run as its uid
+        assert_eq!(free_uid(&cfg, &[vm(base + step)]), Some(base + 1));
+        assert_eq!(free_uid(&cfg, &[vm(base + 3 * step)]), Some(base + 1));
+        assert_eq!(free_uid(&cfg, &[vm(base + 4 * step)]), Some(base));
     }
 }
 
