@@ -1597,8 +1597,10 @@ impl Gw<'_> {
         for k in 0..self.ups.len() {
             while let Some((u, _)) = &self.ups[k] {
                 let Ok(n) = u.recv(buf) else { break };
-                if let Some((o, line)) = self.res.upstream_answer(k, &buf[..n], now) {
-                    self.events.send(&line);
+                if let Some((o, lines)) = self.res.upstream_answer(k, &buf[..n], now) {
+                    for l in &lines {
+                        self.events.send(l);
+                    }
                     outs.push(o);
                 }
             }

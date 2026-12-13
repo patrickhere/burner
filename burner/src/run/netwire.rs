@@ -662,6 +662,19 @@ pub(super) fn start_gateway(
     };
     let ca = ca.as_ref();
     let mut socks = gateway_sockets(s, &ups, mode.fake()).map_err(|e| no_dns(e.to_string()))?;
+    // what an answer may not hold an address in: the firewall's own list,
+    // as it is now
+    if !mode.fake() {
+        let nets = crate::net::blocked(cfg).map_err(|e| no_dns(format!("{e:#}")))?;
+        let text = nets.join("\n");
+        if text.len() > crate::gateway::BLOCKED_MAX {
+            return Err(no_dns("more blocked ranges than it can be told".into()));
+        }
+        socks.push((
+            key_pipe(text.as_bytes()).map_err(|e| no_dns(e.to_string()))?,
+            crate::gateway::BLOCKED,
+        ));
+    }
     if let Some(ca) = ca {
         socks.push((
             key_pipe(&ca.secret).map_err(|e| no_dns(e.to_string()))?,
@@ -699,7 +712,8 @@ pub(super) fn start_gateway(
     unsafe {
         cmd.pre_exec(move || {
             // udp 53 at 3, its tcp listener 4, fake mode's at 5, upstreams
-            // from 6, the CA's key at 7
+            // from 6, the CA's key at 7, the blocked
+            // ranges at 9
             for &(fd, to) in &raw {
                 crate::sys::dup_to(fd, to)?;
             }

@@ -843,6 +843,14 @@ impl Collector {
         r: Option<Reason>,
     ) -> Option<String> {
         let r = r?;
+        // the gateway is itself inside a blocked range
+        if r == Reason::Special
+            && proto == Proto::Udp
+            && port == 53
+            && Some(dst) == self.model.gateway
+        {
+            return Some("an answer held an address a VM can't reach, taken out".into());
+        }
         if let Some(b) = self.model.range_for(dst, r) {
             return Some(crate::netmodel::describe(b).1);
         }
@@ -1972,6 +1980,36 @@ mod tests {
             .unwrap();
         assert_eq!(host.reason, Some(Reason::Host));
         assert!(log.complete);
+    }
+
+    #[test]
+    fn a_stripped_answer_is_a_blocked_row_that_says_why() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        let mut c = Collector::new(model(Mode::Web).with_gateway(gw), GUEST, t0);
+        let q = dns::tests::query(1, "db.corp.example", 1);
+        c.line(
+            Line::Dns {
+                dst: gw,
+                sport: 4000,
+                verdict: Verdict::Blocked,
+                reason: Some(Reason::Special),
+                dns: DnsInfo::query(&q, 0),
+            },
+            t0,
+        );
+        let e = c
+            .rows
+            .iter()
+            .find(|e| e.verdict == Verdict::Blocked)
+            .unwrap();
+        assert_eq!(e.reason, Some(Reason::Special));
+        assert!(
+            e.detail
+                .as_deref()
+                .unwrap()
+                .contains("an answer held an address")
+        );
     }
 
     #[test]

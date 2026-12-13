@@ -858,7 +858,7 @@ pub fn resolver(data: &[u8]) {
             ),
             1 => r
                 .upstream_answer(usize::from(op >> 2) % 3, body, now)
-                .map_or((Vec::new(), Vec::new()), |(o, l)| (vec![o], vec![l])),
+                .map_or((Vec::new(), Vec::new()), |(o, l)| (vec![o], l)),
             2 => {
                 let Some((up, q)) = &last else { continue };
                 let mut a = q.clone();
@@ -866,7 +866,7 @@ pub fn resolver(data: &[u8]) {
                 a[3] = (a[3] & 0xf0) | (op >> 4);
                 a.extend_from_slice(body);
                 r.upstream_answer(*up, &a, now)
-                    .map_or((Vec::new(), Vec::new()), |(o, l)| (vec![o], vec![l]))
+                    .map_or((Vec::new(), Vec::new()), |(o, l)| (vec![o], l))
             }
             _ => {
                 now += Duration::from_millis(u64::from(op) * 40);

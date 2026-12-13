@@ -10,7 +10,7 @@
 //! upstream, every answer as it goes back
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use crate::dns::{self, Question, Refusal};
@@ -107,6 +107,59 @@ pub struct Resolver {
     /// the next
     ids: std::collections::hash_map::RandomState,
     next_id: u64,
+    /// what the host and the firewall keep a VM from, besides net::SPECIAL:
+    /// an answer holding one of these addresses never reaches the guest
+    blocked: Vec<(u32, u8)>,
+}
+
+/// whether a VM can't reach `ip`: the same blocked ranges as the firewall
+/// (net::SPECIAL, and `blocked` from the host's addresses and routes), and
+/// for ipv6 the local and special ranges, with an address that carries an
+/// ipv4 one (v4-mapped, nat64) judged by that
+pub fn unreachable(ip: IpAddr, blocked: &[(u32, u8)]) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            crate::net::special(a).is_some()
+                || blocked
+                    .iter()
+                    .any(|&(n, p)| u32::from(a) & crate::config::mask(p) == n)
+        }
+        IpAddr::V6(a) => v6_unreachable(a, blocked),
+    }
+}
+
+fn v6_unreachable(a: Ipv6Addr, blocked: &[(u32, u8)]) -> bool {
+    let s = a.segments();
+    let v4 = |hi: u16, lo: u16| {
+        unreachable(
+            IpAddr::V4(Ipv4Addr::new(
+                (hi >> 8) as u8,
+                hi as u8,
+                (lo >> 8) as u8,
+                lo as u8,
+            )),
+            blocked,
+        )
+    };
+    // ::a.b.c.d (and so :: and ::1, which read as 0.0.0.x)
+    if s[..6] == [0; 6] {
+        return v4(s[6], s[7]);
+    }
+    // ::ffff:a.b.c.d
+    if s[..5] == [0; 5] && s[5] == 0xffff {
+        return v4(s[6], s[7]);
+    }
+    // 64:ff9b::/96 is nat64's, judged by the address inside it; 64:ff9b:1::/48
+    // is local-use
+    if s[0] == 0x64 && s[1] == 0xff9b {
+        return if s[2] == 0 && s[3..6] == [0; 3] {
+            v4(s[6], s[7])
+        } else {
+            s[2] == 1
+        };
+    }
+    // fe80::/10 link-local, fc00::/7 unique local, ff00::/8 multicast
+    s[0] & 0xffc0 == 0xfe80 || s[0] & 0xfe00 == 0xfc00 || s[0] & 0xff00 == 0xff00
 }
 
 impl Resolver {
@@ -122,7 +175,16 @@ impl Resolver {
             filled: now,
             ids: std::collections::hash_map::RandomState::new(),
             next_id: u64::from(seed),
+            blocked: Vec::new(),
         }
+    }
+
+    /// the ranges besides net::SPECIAL that no answer may hold an address in
+    pub fn set_blocked(&mut self, nets: &[(Ipv4Addr, u8)]) {
+        self.blocked = nets
+            .iter()
+            .map(|&(n, p)| (u32::from(n) & crate::config::mask(p), p))
+            .collect();
     }
 
     pub fn in_flight(&self) -> usize {
@@ -299,17 +361,40 @@ impl Resolver {
         upstream: usize,
         b: &[u8],
         now: Instant,
-    ) -> Option<(Out, Line)> {
+    ) -> Option<(Out, Vec<Line>)> {
         let ticket = u16::from_be_bytes([*b.first()?, *b.get(1)?]);
         let p = self.pending.get(&ticket)?;
         if p.upstream != upstream {
             return None;
         }
-        let bytes = dns::answer_for_guest(b, ticket, &p.q, p.max)?;
+        let whole = dns::answer_for_guest(b, ticket, &p.q, p.max)?;
+        // an address the VM can't reach is nothing it should be told: what
+        // holds one is taken out, and the guest gets what's left. what was
+        // taken out is never kept
+        let blocked = &self.blocked;
+        let scrubbed = dns::scrub(b, &|ip| unreachable(ip, blocked)).ok()?;
+        let (bytes, kept) = match &scrubbed {
+            dns::Scrub::Clean => (whole, Some(b)),
+            dns::Scrub::Stripped(v) => {
+                (dns::answer_for_guest(v, ticket, &p.q, p.max)?, Some(&v[..]))
+            }
+            dns::Scrub::Empty => (dns::build_answer(&p.q, p.rd, 3, &[], 0), None),
+        };
         let p = self.pending.remove(&ticket)?;
-        self.keep(&p.q, b, ticket, now);
-        let line = self.answer_line(p.from, &bytes);
-        Some((Out::Guest { to: p.from, bytes }, line))
+        if let Some(k) = kept {
+            self.keep(&p.q, k, ticket, now);
+        }
+        let mut lines = vec![self.answer_line(p.from, &bytes)];
+        if scrubbed != dns::Scrub::Clean {
+            let d = DnsInfo {
+                id: p.q.id,
+                name: Some(p.q.name.clone()),
+                qtype: Some(p.q.qtype),
+                ..DnsInfo::default()
+            };
+            lines.push(self.line(p.from, Verdict::Blocked, Some(Reason::Special), d));
+        }
+        Some((Out::Guest { to: p.from, bytes }, lines))
     }
 
     /// queries whose upstream took too long: the next one is asked, and
@@ -613,7 +698,8 @@ mod tests {
             r.upstream_answer(0, &response(ticket, "gitlab.com", &[]), t0)
                 .is_none()
         );
-        let (o, line) = r.upstream_answer(0, &ans, t0).unwrap();
+        let (o, lines) = r.upstream_answer(0, &ans, t0).unwrap();
+        let [line] = &lines[..] else { panic!() };
         let Out::Guest { to, bytes } = o else {
             panic!()
         };
@@ -1032,7 +1118,7 @@ mod tests {
         let t0 = Instant::now();
         let (out, _) = r.guest_query(U, &query(1, "big.example", 1), t0);
         let (_, _, t) = asked(&out);
-        let ips: Vec<[u8; 4]> = (0..60).map(|i| [10, 0, 0, i]).collect();
+        let ips: Vec<[u8; 4]> = (0..60).map(|i| [93, 184, 216, i]).collect();
         let (o, _) = r
             .upstream_answer(0, &response(t, "big.example", &ips), t0)
             .unwrap();
@@ -1098,5 +1184,189 @@ mod tests {
                 ..
             }] if dns.malformed
         ));
+    }
+
+    #[test]
+    fn what_a_vm_cant_reach_is_not_told_to_it() {
+        let blocked = [(u32::from(Ipv4Addr::new(203, 0, 114, 0)), 24)];
+        for (ip, no) in [
+            ("10.1.2.3", true),
+            ("172.16.0.1", true),
+            ("172.31.255.255", true),
+            ("172.32.0.1", false),
+            ("192.168.0.9", true),
+            ("127.0.0.1", true),
+            ("169.254.169.254", true),
+            ("100.64.0.1", true),
+            ("100.128.0.1", false),
+            ("0.1.2.3", true),
+            ("224.0.0.251", true),
+            ("203.0.114.9", true),
+            ("8.8.8.8", false),
+            ("1.1.1.1", false),
+            ("fe80::1", true),
+            ("fc00::1", true),
+            ("fd12:3456::1", true),
+            ("ff02::fb", true),
+            ("::1", true),
+            ("::", true),
+            ("::ffff:10.0.0.1", true),
+            ("::ffff:8.8.8.8", false),
+            ("::ffff:203.0.114.9", true),
+            ("64:ff9b::a00:1", true),
+            ("64:ff9b::808:808", false),
+            ("64:ff9b:1::1", true),
+            ("2606:4700:4700::1111", false),
+            ("2001:4860:4860::8888", false),
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert_eq!(unreachable(ip, &blocked), no, "{ip}");
+        }
+    }
+
+    use crate::dns::tests::{Rr, reply};
+
+    /// a name asked and answered by `ans`, built from its ticket: what the
+    /// guest got and the lines
+    fn through(
+        r: &mut Resolver,
+        name: &str,
+        at: Instant,
+        ans: impl Fn(u16) -> Vec<u8>,
+    ) -> (Vec<u8>, Vec<Line>) {
+        let (out, _) = r.guest_query(U, &query(0x4242, name, 1), at);
+        let (_, _, t) = asked(&out);
+        let (o, lines) = r.upstream_answer(0, &ans(t), at).unwrap();
+        let Out::Guest { bytes, .. } = o else {
+            panic!()
+        };
+        (bytes, lines)
+    }
+
+    fn blocked_rows(lines: &[Line]) -> usize {
+        lines
+            .iter()
+            .filter(|l| {
+                matches!(
+                    l,
+                    Line::Dns { verdict: Verdict::Blocked, reason: Some(Reason::Special), dns, .. }
+                        if dns.name.as_deref() == Some("db.corp.example")
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn an_answer_of_private_addresses_is_nxdomain_and_logged() {
+        let mut r = fwd(1);
+        let t0 = Instant::now();
+        let n = "db.corp.example";
+        let (bytes, lines) = through(&mut r, n, t0, |t| {
+            reply(
+                t,
+                n,
+                &[Rr::A([10, 0, 0, 5]), Rr::A([192, 168, 1, 5])],
+                &[],
+                &[],
+            )
+        });
+        let a = crate::dns::parse_response(&bytes).unwrap();
+        assert_eq!((a.id, a.rcode, a.records.len()), (0x4242, 3, 0));
+        assert_eq!(blocked_rows(&lines), 1);
+        match &lines[0] {
+            Line::Answer { dns, .. } => assert_eq!((dns.rcode, dns.answers.len()), (Some(3), 0)),
+            l => panic!("{l:?}"),
+        }
+        // nothing of it kept: asked again, it goes upstream again
+        let (out, _) = r.guest_query(U, &query(9, n, 1), t0);
+        asked(&out);
+    }
+
+    #[test]
+    fn a_cname_chain_into_a_private_address_is_nxdomain() {
+        let mut r = fwd(1);
+        let n = "db.corp.example";
+        let (bytes, lines) = through(&mut r, n, Instant::now(), |t| {
+            reply(
+                t,
+                n,
+                &[Rr::Cname("x"), Rr::Cname("y"), Rr::A([172, 20, 0, 9])],
+                &[],
+                &[],
+            )
+        });
+        assert_eq!(crate::dns::parse_response(&bytes).unwrap().rcode, 3);
+        assert_eq!(blocked_rows(&lines), 1);
+        let (bytes, _) = through(&mut r, "v6.corp.example", Instant::now(), |t| {
+            reply(t, "v6.corp.example", &[Rr::Aaaa("fd00::7")], &[], &[])
+        });
+        assert_eq!(crate::dns::parse_response(&bytes).unwrap().rcode, 3);
+    }
+
+    #[test]
+    fn a_mixed_answer_keeps_what_is_public_and_only_that_is_cached() {
+        let mut r = fwd(1);
+        let t0 = Instant::now();
+        let n = "db.corp.example";
+        let (bytes, lines) = through(&mut r, n, t0, |t| {
+            reply(
+                t,
+                n,
+                &[
+                    Rr::A([10, 0, 0, 5]),
+                    Rr::A([93, 184, 216, 34]),
+                    Rr::Aaaa("fe80::1"),
+                    Rr::Aaaa("2606:2800::1"),
+                ],
+                &[],
+                &[Rr::A([10, 9, 9, 9])],
+            )
+        });
+        let a = crate::dns::parse_response(&bytes).unwrap();
+        assert_eq!(a.rcode, 0);
+        assert_eq!(
+            a.records,
+            [
+                crate::dns::Data::A(Ipv4Addr::new(93, 184, 216, 34)),
+                crate::dns::Data::Aaaa("2606:2800::1".parse().unwrap()),
+            ]
+        );
+        assert_eq!(bytes[10..12], [0, 0]);
+        assert_eq!(blocked_rows(&lines), 1);
+        match &lines[0] {
+            Line::Answer { dns, .. } => assert_eq!(dns.answers.len(), 2),
+            l => panic!("{l:?}"),
+        }
+        // the cache serves the stripped one, with no second row
+        let (out, lines) = r.guest_query(U, &query(2, n, 1), t0 + Duration::from_secs(1));
+        let [Out::Guest { bytes, .. }] = &out[..] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(crate::dns::parse_response(bytes).unwrap().records.len(), 2);
+        assert_eq!(blocked_rows(&lines), 0);
+    }
+
+    #[test]
+    fn a_public_answer_goes_through_as_it_came() {
+        let mut r = fwd(1);
+        let n = "github.com";
+        let (bytes, lines) = through(&mut r, n, Instant::now(), |t| {
+            reply(t, n, &[Rr::Cname("x"), Rr::A([140, 82, 112, 3])], &[], &[])
+        });
+        let a = crate::dns::parse_response(&bytes).unwrap();
+        assert_eq!((a.rcode, a.records.len()), (0, 2));
+        assert!(matches!(&lines[..], [Line::Answer { .. }]));
+    }
+
+    #[test]
+    fn the_hosts_own_ranges_count_too() {
+        let mut r = fwd(1);
+        r.set_blocked(&[(Ipv4Addr::new(93, 184, 216, 0), 24)]);
+        let n = "db.corp.example";
+        let (bytes, lines) = through(&mut r, n, Instant::now(), |t| {
+            reply(t, n, &[Rr::A([93, 184, 216, 34])], &[], &[])
+        });
+        assert_eq!(crate::dns::parse_response(&bytes).unwrap().rcode, 3);
+        assert_eq!(blocked_rows(&lines), 1);
     }
 }

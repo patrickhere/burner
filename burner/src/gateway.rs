@@ -105,6 +105,11 @@ fn refuse(fd: i32, from_guest: bool) -> Option<crate::netlog::Line> {
 const UP0: i32 = 6;
 /// fake mode with the run's CA: the pipe its key comes down
 pub const KEY: i32 = 7;
+/// web and open: the pipe the ranges its answers may not hold come down,
+/// closed at its end
+pub const BLOCKED: i32 = 9;
+/// the most the blocked ranges may take: far under what a pipe holds
+pub const BLOCKED_MAX: usize = 32 << 10;
 /// tcp streams from the guest at once, and how long one may idle
 const STREAMS: usize = 8;
 const STREAM_IDLE: Duration = Duration::from_secs(10);
@@ -421,6 +426,42 @@ fn last_words(
     lines
 }
 
+/// the ranges on BLOCKED, one a.b.c.d/p to a line, read to the end and
+/// closed. None for one that doesn't read or parse whole
+fn read_blocked() -> Option<Vec<(Ipv4Addr, u8)>> {
+    let mut v = vec![0u8; BLOCKED_MAX + 1];
+    let mut n = 0;
+    loop {
+        // SAFETY: read into the rest of a live buffer
+        let r = unsafe { libc::read(BLOCKED, v[n..].as_mut_ptr().cast(), v.len() - n) };
+        match r {
+            0 => break,
+            r if r > 0 => {
+                n += r as usize;
+                if n > BLOCKED_MAX {
+                    return None;
+                }
+            }
+            _ if errno() == libc::EINTR => {}
+            _ => return None,
+        }
+    }
+    // SAFETY: closing the pipe, which is ours
+    unsafe { libc::close(BLOCKED) };
+    parse_blocked(std::str::from_utf8(&v[..n]).ok()?)
+}
+
+/// a.b.c.d/p to a line
+fn parse_blocked(text: &str) -> Option<Vec<(Ipv4Addr, u8)>> {
+    text.lines()
+        .map(|l| {
+            let (ip, p) = l.split_once('/')?;
+            let p: u8 = p.parse().ok()?;
+            (p <= 32).then_some((ip.parse().ok()?, p))
+        })
+        .collect()
+}
+
 /// everything on KEY to its end, no more than the CA's pipe ever carries
 fn read_key() -> Option<zeroize::Zeroizing<Vec<u8>>> {
     use crate::fakenet::ca::SECRET_MAX;
@@ -608,6 +649,9 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
         want.push(KEY);
     }
     want.extend(&ups);
+    if !fake {
+        want.push(BLOCKED);
+    }
     if !only_these_fds(&want) {
         eprintln!("burner: {GATEWAY_ARG} has an fd it wasn't given, refusing to run");
         return ExitCode::from(2);
@@ -641,6 +685,13 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
     }
     let now = Instant::now();
     let mut r = Resolver::new(policy, gateway, u16::from_ne_bytes(seed), now);
+    if !fake {
+        let Some(nets) = read_blocked() else {
+            eprintln!("burner: {GATEWAY_ARG} didn't get the blocked ranges");
+            return ExitCode::from(2);
+        };
+        r.set_blocked(&nets);
+    }
     let mut buf = vec![0u8; 65536];
     let mut streams: Vec<Stream> = Vec::with_capacity(STREAMS);
     let mut budget = Budget::new(Instant::now());
@@ -767,8 +818,8 @@ pub fn child_main(guest: Ipv4Addr, gateway: Ipv4Addr, upstreams: usize, mode: &s
             for _ in 0..64 {
                 match recv(u, &mut buf, None) {
                     Got::Bytes(len) => {
-                        if let Some((o, line)) = r.upstream_answer(k, &buf[..len], now) {
-                            if !log(std::slice::from_ref(&line)) {
+                        if let Some((o, lines)) = r.upstream_answer(k, &buf[..len], now) {
+                            if !log(&lines) {
                                 return ExitCode::SUCCESS;
                             }
                             outs.push(o);
@@ -1311,6 +1362,21 @@ mod tests {
                 sys,
                 "{what}"
             );
+        }
+    }
+
+    #[test]
+    fn the_blocked_ranges_come_down_whole_or_not_at_all() {
+        assert_eq!(
+            parse_blocked("10.0.0.0/8\n192.168.1.5/32\n"),
+            Some(vec![
+                (Ipv4Addr::new(10, 0, 0, 0), 8),
+                (Ipv4Addr::new(192, 168, 1, 5), 32)
+            ])
+        );
+        assert_eq!(parse_blocked(""), Some(Vec::new()));
+        for bad in ["10.0.0.0", "10.0.0.0/33", "x/8", "10.0.0.0/8\nnope"] {
+            assert_eq!(parse_blocked(bad), None, "{bad}");
         }
     }
 }
