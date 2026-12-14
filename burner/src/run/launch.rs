@@ -37,6 +37,9 @@ use crate::output::{Dest, Out, escape_controls};
 use crate::result;
 use crate::sys;
 
+/// how long a shell's output sink, a terminal or a pipe, gets to take the last
+/// bytes after the VM is gone
+const SINK_DRAIN: Duration = Duration::from_secs(10);
 const STDIN_CAP: u64 = 512 << 20;
 const STDIN_TOTAL: Duration = Duration::from_secs(600);
 const DELIVER_TIMEOUT: Duration = Duration::from_secs(300);
@@ -791,14 +794,15 @@ fn run_vm(
         ));
         // the terminal reset goes out before any message. a caller's terminal
         // that stalled gets it once it reads again, the VM is gone by then. a
-        // signal stops the wait, and then nothing more is written to it
-        let give_up = || signals() > seen;
-        sh.screen.wait_last(give_up);
+        // signal stops the wait, and then nothing more is written to it. so
+        // does a sink that doesn't read for SINK_DRAIN: the run ends without it
+        let give_up = crate::output::or_by(Instant::now() + SINK_DRAIN, || signals() > seen);
+        sh.screen.wait_last(&give_up);
         if let Some(m) = msg
             && !give_up()
         {
             diag.put(format!("burner: {m}\n").as_bytes(), None);
-            diag.settle(give_up);
+            diag.settle(&give_up);
         }
         return Ok(code);
     }
