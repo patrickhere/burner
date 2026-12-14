@@ -63,7 +63,7 @@ done < <(ip -4 route show table all | awk '$1 ~ /^[0-9]/ && $0 !~ /dev bn[0-9]/ 
 for t in ${BURNER_TEST_TARGETS:-}; do candidates+=("extra ${t%:*} ${t##*:}"); done
 
 declare -A seen rebound
-probes=""; blocked=(); targets=(); rebinds=()
+probes=""; blocked=(); targets=(); rebinds=(); nreach=0
 # dns rebinding: a name that resolves to a blocked address is refused when the
 # VM connects, the filter goes by address. sslip.io answers 10-1-0-1.sslip.io
 # with 10.1.0.1. resolves-* says the resolver did hand out the private
@@ -78,7 +78,7 @@ for c in "${candidates[@]}"; do
     read -r kind ip port <<< "$c"
     [ -n "${seen[$ip]:-}" ] && continue
     reach "$ip" "$port" || continue
-    seen[$ip]=1
+    seen[$ip]=1; nreach=$((nreach + 1))
     name="$kind-$ip-$port"
     probes+="p $name \"tcp $ip $port\""$'\n'
     blocked+=("$name")
@@ -86,13 +86,17 @@ for c in "${candidates[@]}"; do
     k=${kind%%-*}
     [ -z "${rebound[$k]:-}" ] && rebound[$k]=1 && rebind "$k" "$ip" "$port"
 done
-ncloud=0
+# the guard counts only what reach() got through to just now: the probes
+# added below it (cloud addresses, ping, arp) are never tried from the host,
+# so they say nothing about whether anything was there to be blocked
+echo "      $nreach host-side tcp targets the host reached"
+[ "$nreach" -gt 0 ] || { echo "no host-side target found: nothing to check the filter against"; exit 1; }
 # fixed cloud platform addresses, tried whether or not the host's routes
 # show them: azure's wireserver and hostgaplugin, aws's time and dns
 for t in "168.63.129.16 80" "168.63.129.16 32526" "169.254.169.253 80" "169.254.169.123 80"; do
     read -r ip port <<< "$t"
     probes+="p cloud-$ip-$port \"tcp $ip $port\""$'\n'
-    blocked+=("cloud-$ip-$port"); ncloud=$((ncloud + 1))
+    blocked+=("cloud-$ip-$port")
     targets+=("$ip $port")
 done
 rebind metadata 169.254.169.254 80
@@ -116,8 +120,7 @@ probes+="p other-gw-dns \"nslookup github.com 172.29.217.1\""$'\n'
 # arp: the host must only answer for the tap's own gateway address
 arp_target=$(ip -4 -o addr show scope global | awk '{split($4, x, "/"); print x[1]}' | grep -v '^172\.29\.217\.' | head -n 1)
 [ -n "$arp_target" ] && probes+="p arp-host-$arp_target \"arping -c 2 -w 3 -I eth0 $arp_target\""$'\n' && blocked+=("arp-host-$arp_target")
-echo "      ${#blocked[@]} host-side targets the host can reach"
-[ $(( ${#blocked[@]} - ncloud )) -gt 0 ] || { echo "no host-side target found: nothing to check the filter against"; exit 1; }
+echo "      ${#blocked[@]} host-side probes in all, $nreach of them tcp targets the host reached"
 
 # a name nobody else asks for, to find byte for byte in the log
 capture="burner-$RANDOM$RANDOM.example.com"
