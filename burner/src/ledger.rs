@@ -30,6 +30,29 @@ impl Ident {
     pub fn alive(&self) -> bool {
         self.boot == sys::boot_id() && sys::proc_start(self.pid) == Some(self.start)
     }
+
+    /// confirmed not running: another boot, or the pid gone, or taken by a
+    /// later process. false when that could not be established (the process
+    /// couldn't be looked at), where `!alive()` would say it was gone. for
+    /// whoever deletes things on the word of a dead owner
+    pub fn gone(&self) -> bool {
+        is_gone(self, &sys::boot_id(), sys::proc_start_checked(self.pid))
+    }
+}
+
+/// Ident::gone, with what the system said passed in
+fn is_gone(who: &Ident, boot: &str, start: std::io::Result<Option<u64>>) -> bool {
+    if boot.is_empty() {
+        return false;
+    }
+    if who.boot != boot {
+        return true;
+    }
+    match start {
+        Ok(Some(s)) => s != who.start,
+        Ok(None) => true,
+        Err(_) => false,
+    }
 }
 
 /// where a VM is in its life. stored as the same strings older versions wrote
@@ -212,6 +235,24 @@ pub fn valid_id(id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_owner_is_gone_only_when_that_is_known() {
+        let who = Ident {
+            pid: 7,
+            start: 100,
+            boot: "b".into(),
+        };
+        let err = || Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+        assert!(!is_gone(&who, "b", Ok(Some(100))));
+        assert!(is_gone(&who, "b", Ok(Some(101))), "the pid was reused");
+        assert!(is_gone(&who, "b", Ok(None)));
+        assert!(is_gone(&who, "c", Ok(Some(100))), "another boot");
+        assert!(!is_gone(&who, "b", err()), "could not look: not known gone");
+        assert!(!is_gone(&who, "", Ok(None)), "no boot id to compare");
+        // the same process, for real
+        assert!(!Ident::me().gone());
+    }
+
     use super::*;
 
     #[test]

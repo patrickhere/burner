@@ -1335,7 +1335,7 @@ pub(super) fn supervise(child: &mut Child, deadline: Deadline, cfg: &Config, id:
         std::thread::sleep(Duration::from_millis(100));
     }
     if cgroup::populated(id) {
-        cgroup::kill(id);
+        super::admin::kill_cgroup(id);
         return Outcome::Timeout;
     }
     if status.success() {

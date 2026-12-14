@@ -37,6 +37,9 @@ use crate::output::{Dest, Out, escape_controls};
 use crate::result;
 use crate::sys;
 
+/// how long a shell's output sink, a terminal or a pipe, gets to take the last
+/// bytes after the VM is gone
+const SINK_DRAIN: Duration = Duration::from_secs(10);
 const STDIN_CAP: u64 = 512 << 20;
 const STDIN_TOTAL: Duration = Duration::from_secs(600);
 const DELIVER_TIMEOUT: Duration = Duration::from_secs(300);
@@ -698,6 +701,7 @@ fn run_vm(
                 String::from_utf8_lossy(&escape_controls(&tail)).trim()
             ));
         }
+        drop(forward);
         timed_teardown(cfg, id, Some(&mut child));
         *held = None;
         if let Some(e) = sh.end {
@@ -790,14 +794,15 @@ fn run_vm(
         ));
         // the terminal reset goes out before any message. a caller's terminal
         // that stalled gets it once it reads again, the VM is gone by then. a
-        // signal stops the wait, and then nothing more is written to it
-        let give_up = || signals() > seen;
-        sh.screen.wait_last(give_up);
+        // signal stops the wait, and then nothing more is written to it. so
+        // does a sink that doesn't read for SINK_DRAIN: the run ends without it
+        let give_up = crate::output::or_by(Instant::now() + SINK_DRAIN, || signals() > seen);
+        sh.screen.wait_last(&give_up);
         if let Some(m) = msg
             && !give_up()
         {
             diag.put(format!("burner: {m}\n").as_bytes(), None);
-            diag.settle(give_up);
+            diag.settle(&give_up);
         }
         return Ok(code);
     }
@@ -843,8 +848,9 @@ fn run_vm(
         record::set_outcome(o, None, Some((kind, msg)));
     };
     let code = match outcome {
-        // the VM may still be sending: the log's reader stays until it's
-        // gone, and finish() stops it after teardown, as for a shell
+        // the VM may still be sending: teardown stops the log's reader and the
+        // gateway once the VM is confirmed gone and before its slot is freed,
+        // and finish() then only collects the log, as for a shell
         Outcome::Timeout | Outcome::Cancelled | Outcome::Interrupted | Outcome::Detached => {
             timed_teardown(cfg, id, Some(&mut child));
             *held = None;
@@ -1406,9 +1412,9 @@ fn launch(
         .mode(0o600)
         .open(jail.join("firecracker.log"))?;
     let mut jailer = Command::new(bin.join("jailer"));
-    // own process group so a ctrl-c meant for burner doesn't hit the VM first.
+    // own session so a ctrl-c meant for burner doesn't hit the VM first.
     // firecracker never sees the caller's terminal, even for a shell: burner relays it
-    jailer.process_group(0);
+    sys::own_session(&mut jailer);
     let me = std::process::id() as libc::pid_t;
     // SAFETY: join_from_child only makes plain syscalls (prctl, getppid, open, write, close)
     unsafe {
@@ -1893,11 +1899,14 @@ fn first_free(taken: &[u32], n: u32) -> Option<u32> {
 /// hold none
 fn free_uid(cfg: &Config, vms: &[Vm]) -> Option<u32> {
     let base = cfg.jail.uid_base;
-    let taken: Vec<u32> = vms
-        .iter()
-        .filter_map(|v| v.uid?.checked_sub(base))
-        .collect();
-    first_free(&taken, config::VM_UIDS).map(|i| base + i)
+    // an entry from another uid_base still has helpers running as its uid
+    // plus a multiple of VM_UIDS: none of those may be this VM's uid
+    let clash = |c: u32, u: u32| {
+        let d = c.abs_diff(u);
+        d < config::ALL_UIDS && d.is_multiple_of(config::VM_UIDS)
+    };
+    (base..base + config::VM_UIDS)
+        .find(|&c| !vms.iter().any(|v| v.uid.is_some_and(|u| clash(c, u))))
 }
 
 /// wait for room, then write the VM's ledger entry with its network slot (if
@@ -2746,8 +2755,10 @@ mod tests {
             ..Vm::default()
         };
         assert_eq!(free_uid(&cfg, &[]), Some(base));
-        // a VM without a network still takes a uid, and an old entry with none
-        // or one from another uid_base doesn't block one
+        // a VM without a network still takes a uid, and an old entry with none,
+        // or one from another uid_base whose uids and helper uids are all
+        // elsewhere, doesn't block one (vm_uids_after_a_uid_base_change has
+        // the ones that do)
         assert_eq!(
             free_uid(&cfg, &[vm(Some(base)), vm(None), vm(Some(5000))]),
             Some(base + 1)
@@ -2762,6 +2773,27 @@ mod tests {
         );
         let full: Vec<Vm> = cfg.vm_uids().map(|u| vm(Some(u))).collect();
         assert_eq!(free_uid(&cfg, &full), None);
+    }
+
+    #[test]
+    fn vm_uids_after_a_uid_base_change() {
+        let cfg = Config::default();
+        let base = cfg.jail.uid_base;
+        let vm = |uid: u32| Vm {
+            uid: Some(uid),
+            ..Vm::default()
+        };
+        let step = config::VM_UIDS;
+        // a VM from the base below, its reader running as base + 5
+        let mut vms: Vec<Vm> = (0..5).map(|i| vm(base + i)).collect();
+        vms.push(vm(base - step + 5));
+        assert_eq!(free_uid(&cfg, &vms), Some(base + 6));
+        // its own uid as this VM's first one
+        assert_eq!(free_uid(&cfg, &[vm(base - step)]), Some(base + 1));
+        // from the base above: this VM's reader would run as its uid
+        assert_eq!(free_uid(&cfg, &[vm(base + step)]), Some(base + 1));
+        assert_eq!(free_uid(&cfg, &[vm(base + 3 * step)]), Some(base + 1));
+        assert_eq!(free_uid(&cfg, &[vm(base + 4 * step)]), Some(base));
     }
 }
 

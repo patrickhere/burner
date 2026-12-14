@@ -240,6 +240,21 @@ fn cgroups(r: &mut Report) {
         .collect();
     if missing.is_empty() {
         r.line(Level::Ok, "cgroups", "v2 with cpu, memory and pids");
+        if cgroup_kill_there(Path::new("/sys/fs/cgroup")) == Some(false) {
+            if pidfd_there() {
+                r.line(
+                    Level::Warn,
+                    "cgroup.kill",
+                    "this kernel has none (it came with 5.14): VMs are stopped pid by pid, through pidfds, so a host process that forks inside a VM's cgroup during the sweep can outlast it",
+                );
+            } else {
+                r.line(
+                    Level::Fail,
+                    "cgroup.kill",
+                    "this kernel has neither cgroup.kill (5.14) nor pidfd_open (5.3), and burner will not signal a bare pid number as root: it can't stop a VM here, use Linux 5.3 or newer (5.14 or newer for cgroup.kill)",
+                );
+            }
+        }
     } else {
         r.line(
             Level::Fail,
@@ -247,6 +262,35 @@ fn cgroups(r: &mut Report) {
             format!("v2 is missing controllers: {}", missing.join(", ")),
         );
     }
+}
+
+/// whether the kernel has pidfd_open (Linux 5.3), which the pid by pid stop needs
+fn pidfd_there() -> bool {
+    // SAFETY: a plain syscall on our own pid; the fd, if any, is closed
+    unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0);
+        if fd >= 0 {
+            libc::close(fd as libc::c_int);
+            return true;
+        }
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
+}
+
+/// whether the kernel gives cgroups a cgroup.kill file, the one-write way to
+/// stop everything in one. the root cgroup never has it, so look in a child of
+/// it. None when there is no child to look in
+fn cgroup_kill_there(root: &Path) -> Option<bool> {
+    let mut seen = false;
+    for e in fs::read_dir(root).ok()?.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            seen = true;
+            if e.path().join("cgroup.kill").exists() {
+                return Some(true);
+            }
+        }
+    }
+    seen.then_some(false)
 }
 
 fn tools(r: &mut Report) {
@@ -828,6 +872,23 @@ mod tests {
         assert!(no_kvm("", false).contains("firmware"));
         assert!(no_kvm("", true).contains("(unknown)"));
         assert!(cpu_flag(HOST_TYPE, "hypervisor") && !cpu_flag(BIOS_OFF, "hypervisor"));
+    }
+
+    #[test]
+    fn cgroup_kill_is_looked_for_in_a_child_cgroup() {
+        let root = crate::sys::test_dir("doctor-cg");
+        assert_eq!(cgroup_kill_there(&root), None);
+        let old = root.join("system.slice");
+        fs::create_dir(&old).unwrap();
+        // the root's own files and a plain file are no cgroup
+        fs::write(root.join("cgroup.kill"), "").unwrap();
+        fs::write(root.join("notes"), "").unwrap();
+        assert_eq!(cgroup_kill_there(&root), Some(false));
+        let new = root.join("init.scope");
+        fs::create_dir(&new).unwrap();
+        fs::write(new.join("cgroup.kill"), "").unwrap();
+        assert_eq!(cgroup_kill_there(&root), Some(true));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
