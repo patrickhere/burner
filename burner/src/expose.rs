@@ -139,6 +139,8 @@ pub struct Forward {
     /// a handle on every connection through it, to close them with it
     open: Open,
     accept: Option<JoinHandle<()>>,
+    /// connections being served, each on a thread of its own
+    workers: Arc<AtomicUsize>,
 }
 
 type Open = Arc<Mutex<HashMap<u64, TcpStream>>>;
@@ -169,6 +171,10 @@ fn host_name(token: &str, port: u16) -> String {
     format!("{token}.localhost:{port}")
 }
 
+/// how long closing a forward waits for the connections still being served to
+/// let go of their upstream connection
+const WORKERS_WAIT: Duration = Duration::from_secs(5);
+
 impl Drop for Forward {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -177,6 +183,13 @@ impl Drop for Forward {
         }
         if let Some(t) = self.accept.take() {
             let _ = t.join();
+        }
+        // a connection that was checked and is in the middle of reaching the
+        // VM gets to see the stop and drop it, so nothing is still being
+        // opened to the VM's address once the forward, and then its slot, are gone
+        let until = Instant::now() + WORKERS_WAIT;
+        while self.workers.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -340,6 +353,7 @@ pub fn start(vm: u16, connect: Connect) -> io::Result<Forward> {
     let open: Open = Arc::new(Mutex::new(HashMap::new()));
     let busy = Arc::new(AtomicUsize::new(0));
     let (st, op) = (stop.clone(), open.clone());
+    let workers = busy.clone();
     let accept = std::thread::spawn(move || {
         let mut next = 0u64;
         while !st.load(Ordering::SeqCst) {
@@ -386,6 +400,7 @@ pub fn start(vm: u16, connect: Connect) -> io::Result<Forward> {
         stop,
         open,
         accept: Some(accept),
+        workers,
     })
 }
 
@@ -428,6 +443,11 @@ fn serve(c: TcpStream, want: &str, connect: &Connect, stop: &AtomicBool) -> io::
             return Ok(());
         }
     };
+    // the forward closed while this connected: nothing goes through, and the
+    // connection to the VM is dropped here, before the forward's drop returns
+    if stop.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     vm.write_all(&head)?;
     let back = vm.split()?;
     let cr = c.try_clone()?;
@@ -449,6 +469,50 @@ fn serve(c: TcpStream, want: &str, connect: &Connect, stop: &AtomicBool) -> io::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn closing_waits_for_a_connection_that_is_reaching_the_vm_and_drops_it() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+        let (up_here, up_there) = UnixStream::pair().unwrap();
+        let up_here = Mutex::new(Some(up_here));
+        let (entered_tx, entered) = mpsc::channel::<()>();
+        let (go_tx, go) = mpsc::channel::<()>();
+        let (entered_tx, go) = (Mutex::new(entered_tx), Mutex::new(go));
+        let connect: Connect = Arc::new(move || {
+            // the connection is authorized and stuck on its way to the VM
+            entered_tx.lock().unwrap().send(()).unwrap();
+            go.lock().unwrap().recv().unwrap();
+            let s = up_here.lock().unwrap().take().unwrap();
+            Ok(Box::new(s) as Box<dyn Duplex>)
+        });
+        let f = start(80, connect).unwrap();
+        let mut c = TcpStream::connect(("127.0.0.1", f.local)).unwrap();
+        c.write_all(format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", f.host()).as_bytes())
+            .unwrap();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let t = Instant::now();
+        let closer = std::thread::spawn(move || {
+            drop(f);
+            Instant::now()
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !closer.is_finished(),
+            "closed with a connection still opening"
+        );
+        go_tx.send(()).unwrap();
+        let closed = closer.join().unwrap();
+        assert!(closed.duration_since(t) >= Duration::from_millis(200));
+        // the upstream connection was dropped, and the request never went on
+        up_there
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut got = Vec::new();
+        let _ = (&up_there).read_to_end(&mut got);
+        assert!(got.is_empty(), "the request reached the VM after the close");
+        let _ = c.shutdown(Shutdown::Both);
+    }
+
     use super::*;
     use std::net::TcpListener;
 
