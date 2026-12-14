@@ -27,6 +27,9 @@ pub struct Keys {
     since: Option<Instant>,
     /// the raw bytes of a paste in progress
     paste: Option<Vec<u8>>,
+    /// a paste that timed out: its tail is still coming, and is thrown away
+    /// through the end marker instead of being typed as keys
+    skip: bool,
     refused: bool,
 }
 
@@ -41,6 +44,21 @@ impl Keys {
         buf.extend_from_slice(b);
         let mut at = 0;
         while at < buf.len() {
+            if self.skip {
+                let rest = &buf[at..];
+                if let Some(i) = rest.windows(PASTE_END.len()).position(|w| w == PASTE_END) {
+                    self.skip = false;
+                    at += i + PASTE_END.len();
+                    continue;
+                }
+                let keep = (1..PASTE_END.len())
+                    .rev()
+                    .find(|&n| rest.ends_with(&PASTE_END[..n]))
+                    .unwrap_or(0);
+                self.held = rest[rest.len() - keep..].to_vec();
+                at = buf.len();
+                break;
+            }
             if self.paste.is_some() {
                 let rest = &buf[at..];
                 if let Some(i) = rest.windows(PASTE_END.len()).position(|w| w == PASTE_END) {
@@ -91,6 +109,9 @@ impl Keys {
 
     /// when what's held stops waiting, if anything is
     pub fn deadline(&self) -> Option<Instant> {
+        if self.skip {
+            return None;
+        }
         let wait = if self.paste.is_some() {
             PASTE_WAIT
         } else {
@@ -144,6 +165,7 @@ impl Keys {
         }
         if self.paste.is_some() {
             self.clear();
+            self.skip = true;
             self.refused = true;
             return Vec::new();
         }
@@ -159,6 +181,7 @@ impl Keys {
     pub fn clear(&mut self) {
         self.held.clear();
         self.paste = None;
+        self.skip = false;
         self.since = None;
     }
 }
@@ -471,6 +494,26 @@ mod tests {
         assert!(k.expire(t + PASTE_WAIT).is_empty());
         assert!(k.take_refused());
         assert_eq!(k.deadline(), None);
+    }
+
+    #[test]
+    fn the_tail_of_a_paste_that_timed_out_is_not_typed() {
+        let mut k = Keys::default();
+        let t = Instant::now();
+        assert!(k.feed(b"\x1b[200~echo a\r", t).is_empty());
+        let late = t + PASTE_WAIT;
+        assert!(k.expire(late).is_empty());
+        assert!(k.take_refused());
+        // the rest arrives late, with an enter in it, the marker split
+        assert!(k.feed(b"echo tail\r\x1b[20", late).is_empty());
+        assert!(k.feed(b"1~", late).is_empty());
+        assert_eq!(k.deadline(), None);
+        assert!(!k.take_refused());
+        let n = KeyModifiers::NONE;
+        let got = k.feed(b"q\r", late);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].code, got[0].modifiers), (KeyCode::Char('q'), n));
+        assert_eq!(got[1].code, KeyCode::Enter);
     }
 
     #[test]
