@@ -118,7 +118,10 @@ fn service_line(l: &[u8], t0: Option<f64>) -> Option<Service> {
                 .parse()
                 .ok()
                 .filter(|u: &f64| u.is_finite() && *u >= 0.0)?;
-            t0.map(|t0| ((u - t0).max(0.0) * 1000.0).round() / 1000.0)
+            // an uptime past 1e9 s is the guest's invention: no time, not a
+            // number json can't give back
+            t0.filter(|_| u < 1e9)
+                .map(|t0| ((u - t0).max(0.0) * 1000.0).round() / 1000.0)
         }
     };
     let uid = match f.next()? {
