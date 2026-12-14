@@ -2205,8 +2205,9 @@ fn tail_of(path: &Path, n: u64) -> Vec<u8> {
     v
 }
 
-/// where the command shared guest init's processes (debian-systemd's unit
-/// mode, or no namespace of its own), a root one can read the frames' key
+/// where the command could reach guest init's control state (it shared init's
+/// processes: debian-systemd's unit mode, or no namespace of its own; or
+/// its /result mount stayed attached), a root one can read the frames' key
 /// and rewrite what init reads and keeps, so what burner can't check from
 /// here is said to be the guest's word: the split of the live view and where
 /// each stream goes on after it, once there was a live view, and a poweroff
@@ -2225,14 +2226,14 @@ fn guest_word(shown: &Live, differs: bool, ended: Option<&str>) -> Vec<(Kind, St
     if shown.stdout_shown > 0 || shown.stderr_shown > 0 || cut {
         said.push((
             Kind::Output,
-            "the command shared guest init's processes in this VM, so which live bytes were stderr (stderr_live_bytes) and where stdout and stderr go on after the live view are the guest's word".to_string(),
+            "the command could reach guest init's control state in this VM (shared processes, or a result mount that stayed attached), so which live bytes were stderr (stderr_live_bytes) and where stdout and stderr go on after the live view are the guest's word".to_string(),
             differs || cut,
         ));
     }
     if let Some(e @ ("poweroff" | "reboot")) = ended {
         said.push((
             Kind::Result,
-            format!("the command shared guest init's processes and files in this VM, so this {e} is guest init's reading and the guest's word: a root command can change what it reads"),
+            format!("the command could reach guest init's control state in this VM (shared processes, or a result mount that stayed attached), so this {e} is guest init's reading and the guest's word: a root command can change what it reads"),
             true,
         ));
     }
@@ -2303,6 +2304,16 @@ mod tests {
         let r = reach_at_end(own, 3, Some("shared"));
         assert!(guest_word(&live(own), false, None).is_empty());
         assert!(!guest_word(&live(r), false, None).is_empty());
+    }
+
+    #[test]
+    fn the_guest_word_warning_doesnt_claim_shared_processes() {
+        // a failed detach can leave the job in a pid namespace of its own
+        let l = shown(Outcome::Done, 4, 0, 0, Some(Reach::Shared));
+        for (_, m, _) in guest_word(&l, true, Some("poweroff")) {
+            assert!(!m.contains("shared guest init"), "{m}");
+            assert!(m.contains("control state"), "{m}");
+        }
     }
 
     #[test]
