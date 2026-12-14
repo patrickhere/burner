@@ -844,8 +844,9 @@ fn run_vm(
         record::set_outcome(o, None, Some((kind, msg)));
     };
     let code = match outcome {
-        // the VM may still be sending: the log's reader stays until it's
-        // gone, and finish() stops it after teardown, as for a shell
+        // the VM may still be sending: teardown stops the log's reader and the
+        // gateway once the VM is confirmed gone and before its slot is freed,
+        // and finish() then only collects the log, as for a shell
         Outcome::Timeout | Outcome::Cancelled | Outcome::Interrupted | Outcome::Detached => {
             timed_teardown(cfg, id, Some(&mut child));
             *held = None;
@@ -2727,8 +2728,10 @@ mod tests {
             ..Vm::default()
         };
         assert_eq!(free_uid(&cfg, &[]), Some(base));
-        // a VM without a network still takes a uid, and an old entry with none
-        // or one from another uid_base doesn't block one
+        // a VM without a network still takes a uid, and an old entry with none,
+        // or one from another uid_base whose uids and helper uids are all
+        // elsewhere, doesn't block one (vm_uids_after_a_uid_base_change has
+        // the ones that do)
         assert_eq!(
             free_uid(&cfg, &[vm(Some(base)), vm(None), vm(Some(5000))]),
             Some(base + 1)
