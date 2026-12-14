@@ -1,5 +1,24 @@
 # changelog
 
+## 0.4.3
+
+- dns never hands a guest an address it can't reach: burner takes those records out of an answer and the log has a blocked dns row with reason `special` for it. the scrub keeps record types it doesn't look into, fails on old ones it can't rewrite, and clears the AD bit
+- the host's own names and its lan's are answered by burner's resolver and not asked upstream, the gateway has a message budget for a guest's dns streams, and an answer past 4096 bytes stays cut over tcp too
+- guest text (names, link targets, argv, paths, headers) escapes more: the soft hyphen, the arabic letter mark, word joiners and the other zero-width and invisible format characters, the line and paragraph separators and the unicode tags. the line after the output escapes the guest's words and says whose they are, and a far end's older unescaped text is written the way this burner does
+- every write to stderr goes through one gate, so a status record can't land inside guest output. a cut frame marker takes none of the job's bytes with it, and bytes and stderr frames after END are dropped however the console read was cut
+- the filter is put back when another tool flushes the ruleset, within one deadline, and a VM is stopped when it can't be. a failed log reader, gateway or watchdog stops the VM and drops its network
+- the wireserver address of azure is blocked and doctor probes its second port. bluetooth pan interfaces stay out of the tap rules, burner's taps are matched by name and not by every interface that starts with bn, the nix module lets the taps through the nftables firewall with `extraInputRules`, and an nftables restart no longer stops burner-net
+- netlog keeps request text to a byte budget while a run goes and counts what each kept request and header costs besides its text. an allowed icmp packet is matched to the attempt of its own type, what the gateway says it lost is added as it says it, and the lost count saturates instead of overflowing
+- a VM's pids are signalled by pidfd only, and only while they are still in its cgroup. without `cgroup.kill` the pids in `cgroup.procs` get SIGKILL, the whole sweep has one deadline and burner says when it didn't finish, and doctor looks for `cgroup.kill` instead of guessing from the kernel version
+- the log reader, the gateway, the jailer and the result parser each run in a session of their own and are stopped before teardown frees the slot. a shell drops its forward before teardown and gives up on an output sink that stops reading after ten seconds. a run dir is taken for abandoned only when its owner is known gone, and the reaper leaves it alone while its wrapper is alive
+- a new VM's uid stays off the helper uids of entries from another `uid_base`, a launch is refused when the old burner-parse account overlaps the vm uids, and a run no longer needs that account to exist. doctor warns, instead of calling a range free, when getent didn't answer or an account file can't be read
+- `--expose` listens on ::1 as well as 127.0.0.1 (127.0.0.1 only, on a host with no ::1). a caller that hasn't named the secret gives up its slot, and closing a forward waits for connections still reaching the VM
+- the tui turns on bracketed paste, refuses a multi-line paste or a launch with more input behind enter, and throws away the tail of a paste that timed out instead of typing it
+- ctrl-\ and ctrl-z count like ctrl-c, `limits.ttl_shell_secs` has the same 10s floor as the others, and `-H` keeps a dash-leading option value with its option and closes the options before a shell's image, so a name like a flag stays an image
+- fake mode caps the trailers of a chunked request, the explain meters for ping and direct dns count new flows, and the report says how many rows it left out, also of a list that was already cut
+- the readme, `docs/json.md` and a few comments said things the code doesn't do. they say what it does now: fake mode's limits, the tui's path lookup, a vpn rule with an earlier priority, byte counts on a mac, the early end marker
+- the nightly fuzz found three crashes, all fixed and saved under `fuzz/regressions`: the lost count overflowing, a read that held END and a stderr frame together, and a guest uptime too big to come back from json. `tests/network.sh` follows the dns and `--expose` changes
+
 ## 0.4.2
 
 - as root, burner reads its config through the path it checked instead of opening `--config` again, so a symlink changed in between can no longer hand it a config that was never checked
