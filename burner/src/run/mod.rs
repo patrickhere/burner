@@ -170,14 +170,15 @@ mod tests {
         const CHILD: &str = "BURNER_SIGNAL_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let me = std::env::current_exe().unwrap();
-            let out = std::process::Command::new(me)
-                .args([
-                    "--exact",
-                    "run::tests::quit_and_stop_end_the_run_like_ctrl_c",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
+            let out = crate::sys::output(
+                std::process::Command::new(me)
+                    .args([
+                        "--exact",
+                        "run::tests::quit_and_stop_end_the_run_like_ctrl_c",
+                    ])
+                    .env(CHILD, "1"),
+            )
+            .unwrap();
             assert!(
                 out.status.success(),
                 "{:?}: {}{}",
