@@ -223,6 +223,8 @@ pub(crate) struct Splitter {
     key_line: Vec<u8>,
     /// what the key line said of the job's reach
     reach: Option<Reach>,
+    /// stderr bytes that came after END and were dropped
+    late_stderr: u64,
 }
 
 /// what guest init's key line says of the job: in a pid and mount
@@ -276,6 +278,7 @@ impl Splitter {
             framed: false,
             key_line: format!("BURNER-{token}-KEY ").into_bytes(),
             reach: None,
+            late_stderr: 0,
         }
     }
 
@@ -302,7 +305,7 @@ impl Splitter {
 
     /// stderr bytes let out so far
     pub(crate) fn stderr_shown(&self) -> u64 {
-        self.fd2.as_ref().map_or(0, Fd2::shown)
+        self.fd2.as_ref().map_or(0, Fd2::shown) - self.late_stderr
     }
 
     /// stderr frames dropped because the console cut them
@@ -394,6 +397,10 @@ impl Splitter {
             return;
         };
         let mut pending = std::mem::take(&mut self.pending);
+        // END can come in the middle of this read: what follows it, frames
+        // included, is not the job's, however the console was cut
+        let ended = std::cell::Cell::new(false);
+        let late = std::cell::Cell::new(0u64);
         f.demux(
             data,
             &mut pending,
@@ -401,6 +408,8 @@ impl Splitter {
                 self.pending = std::mem::take(p);
                 if self.st == St::Body {
                     self.lines(emit);
+                }
+                if self.st == St::Body {
                     let_out(&mut self.held_nl, emit);
                     // a partial line before the frame isn't END's start
                     if !self.pending.is_empty() {
@@ -408,11 +417,20 @@ impl Splitter {
                         self.at_line_start = false;
                         self.pending.clear();
                     }
+                } else {
+                    ended.set(true);
                 }
                 *p = std::mem::take(&mut self.pending);
             },
-            err,
+            &mut |b: &[u8]| {
+                if ended.get() {
+                    late.set(late.get() + b.len() as u64);
+                } else {
+                    err(b);
+                }
+            },
         );
+        self.late_stderr += late.get();
         self.pending = pending;
         self.fd2 = Some(f);
     }
