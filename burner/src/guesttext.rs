@@ -2,9 +2,12 @@
 //! argv, http paths and headers. it stays the guest's words, but escaped so
 //! it can't break a line, move the cursor or read as something else: bytes
 //! that aren't utf-8, the C0 controls, DEL and `\` become `\xHH`, one per
-//! byte. the C1 controls, the bidi, zero-width and invisible format
-//! characters and the line and paragraph separators become
-//! `\u{HHHH}`. everything else stays, so a utf-8 name reads normally. the
+//! byte. the C1 controls, the bidi controls, the zero-width characters and
+//! word joiners, the invisible math operators, the deprecated format
+//! controls, the line and paragraph
+//! separators, the interlinear annotation characters and the byte order mark
+//! become `\u{HHHH}`. the soft hyphen, the fillers and the tags are not
+//! among them. everything else stays, so a utf-8 name reads normally. the
 //! parser escapes once and the parent checks with is_escaped
 
 /// a char that can't be shown as it is
