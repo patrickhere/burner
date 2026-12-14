@@ -1369,7 +1369,7 @@ fn launch(
         super::netwire::start_linux(cfg, id, i, p.net, uid)?;
         let s = net::tap_up(cfg, i, p.net, uid)?;
         // and its watch, from a starting point before the VM can send
-        super::netwire::watch_linux(&s.tap)?;
+        super::netwire::watch_linux(cfg, &s.tap)?;
         // burner's dns at the VM's gateway, also before the VM can ask
         super::netwire::start_gateway(cfg, id, &s, p.net, uid)?;
         let rate = json!({"bandwidth": {"size": cfg.net.rate, "refill_time": 1000}});

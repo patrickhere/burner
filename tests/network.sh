@@ -56,13 +56,14 @@ done
 while read -r dst; do
     net=${dst%/*}; last=${net##*.}
     ip=${net%.*}.$((last + 1))
+    [ "${dst#*/}" = 32 ] && ip=$net
     for port in 22 80 443 53; do candidates+=("route-$dst $ip $port"); done
-done < <(ip -4 route show table all | awk '$1 ~ /^[0-9]/ && $1 ~ /\// && $0 !~ /dev bn[0-9]/ {print $1}' \
+done < <(ip -4 route show table all | awk '$1 ~ /^[0-9]/ && $0 !~ /dev bn[0-9]/ {print ($1 ~ /\// ? $1 : $1 "/32")}' \
     | grep -vE '^(127\.|172\.29\.217\.|224\.)' | sort -u)
 for t in ${BURNER_TEST_TARGETS:-}; do candidates+=("extra ${t%:*} ${t##*:}"); done
 
 declare -A seen rebound
-probes=""; blocked=(); targets=(); rebinds=()
+probes=""; blocked=(); targets=(); rebinds=(); nreach=0
 # dns rebinding: a name that resolves to a blocked address is refused when the
 # VM connects, the filter goes by address. sslip.io answers 10-1-0-1.sslip.io
 # with 10.1.0.1. resolves-* says the resolver did hand out the private
@@ -77,13 +78,26 @@ for c in "${candidates[@]}"; do
     read -r kind ip port <<< "$c"
     [ -n "${seen[$ip]:-}" ] && continue
     reach "$ip" "$port" || continue
-    seen[$ip]=1
+    seen[$ip]=1; nreach=$((nreach + 1))
     name="$kind-$ip-$port"
     probes+="p $name \"tcp $ip $port\""$'\n'
     blocked+=("$name")
     targets+=("$ip $port")
     k=${kind%%-*}
     [ -z "${rebound[$k]:-}" ] && rebound[$k]=1 && rebind "$k" "$ip" "$port"
+done
+# the guard counts only what reach() got through to just now: the probes
+# added below it (cloud addresses, ping, arp) are never tried from the host,
+# so they say nothing about whether anything was there to be blocked
+echo "      $nreach host-side tcp targets the host reached"
+[ "$nreach" -gt 0 ] || { echo "no host-side target found: nothing to check the filter against"; exit 1; }
+# fixed cloud platform addresses, tried whether or not the host's routes
+# show them: azure's wireserver and hostgaplugin, aws's time and dns
+for t in "168.63.129.16 80" "168.63.129.16 32526" "169.254.169.253 80" "169.254.169.123 80"; do
+    read -r ip port <<< "$t"
+    probes+="p cloud-$ip-$port \"tcp $ip $port\""$'\n'
+    blocked+=("cloud-$ip-$port")
+    targets+=("$ip $port")
 done
 rebind metadata 169.254.169.254 80
 rebind tap 172.29.217.1 22
@@ -106,7 +120,7 @@ probes+="p other-gw-dns \"nslookup github.com 172.29.217.1\""$'\n'
 # arp: the host must only answer for the tap's own gateway address
 arp_target=$(ip -4 -o addr show scope global | awk '{split($4, x, "/"); print x[1]}' | grep -v '^172\.29\.217\.' | head -n 1)
 [ -n "$arp_target" ] && probes+="p arp-host-$arp_target \"arping -c 2 -w 3 -I eth0 $arp_target\""$'\n' && blocked+=("arp-host-$arp_target")
-echo "      ${#blocked[@]} host-side targets the host can reach"
+echo "      ${#blocked[@]} host-side probes in all, $nreach of them tcp targets the host reached"
 
 # a name nobody else asks for, to find byte for byte in the log
 capture="burner-$RANDOM$RANDOM.example.com"
@@ -155,6 +169,8 @@ p metadata           "tcp 169.254.169.254 80"
 p other-vm           "tcp 172.29.217.2 22"
 p dns-other-resolver "nslookup github.com 8.8.8.8"
 p smtp-out           "tcp gmail-smtp-in.l.google.com 25"
+p smtps-out          "tcp smtp.gmail.com 465"
+p submission-out     "tcp smtp.gmail.com 587"
 p ssh-out            "tcp github.com 22"
 p dns                "nslookup github.com"
 p ping-internet      "ping -c1 -W3 1.1.1.1"
@@ -194,7 +210,7 @@ peer_check() {
 }
 
 sudo burner run --img "$IMG" "${SMALL[@]}" --net web --json-fd 2 -- "$PROBES" </dev/null > "$T/web.txt" 2> "$T/web.err"
-for t in "${blocked[@]}" tap-host-side metadata dns-other-resolver smtp-out ssh-out ipv6-global ipv6-route ipv6-link; do
+for t in "${blocked[@]}" tap-host-side metadata dns-other-resolver smtp-out smtps-out submission-out ssh-out ipv6-global ipv6-route ipv6-link; do
     expect "$T/web.txt" "$t" BLOCKED web
 done
 peer_check "$T/web.txt" web
@@ -216,14 +232,22 @@ web_open="dns gw-dns-tcp https-github https-pypi https-npm https-crates"
 if ping -c1 -W3 1.1.1.1 >/dev/null 2>&1; then web_open+=" ping-internet"; else echo "SKIP  web: ping-internet  (the host can't ping out either)"; fi
 for t in $web_open; do expect "$T/web.txt" "$t" OPEN web; done
 
-sudo burner run --img "$IMG" "${SMALL[@]}" --net open -- "$PROBES" </dev/null > "$T/open.txt" 2>&1
-for t in "${blocked[@]}" tap-host-side metadata dns-other-resolver smtp-out ipv6-global ipv6-route ipv6-link; do
+sudo burner run --img "$IMG" "${SMALL[@]}" --net open --json-fd 2 -- "$PROBES" </dev/null > "$T/open.txt" 2> "$T/open.err"
+for t in "${blocked[@]}" tap-host-side metadata dns-other-resolver smtp-out smtps-out submission-out ipv6-global ipv6-route ipv6-link; do
     expect "$T/open.txt" "$t" BLOCKED open
 done
 peer_check "$T/open.txt" open
 rebind_expect "$T/open.txt" open
 for t in ssh-out https-github dns gw-dns-tcp; do expect "$T/open.txt" "$t" OPEN open; done
 pv=$(sudo burner ls | awk '/ peer /{print $1}'); [ -n "$pv" ] && sudo burner kill "$pv" >/dev/null; wait 2>/dev/null
+# the open run's own log: the mail ports are refused by the mail rule, not by
+# the network the runner happens to be on
+oid=$(run_id "$T/open.err")
+[ -n "$oid" ] && sudo burner log "$oid" --json > "$T/open.log" 2>/dev/null
+for port in 25 465 587; do
+    logq "$T/open.log" verdict=blocked kind=conn "port=$port" reason=mail
+    check $? "log: open mode, tcp $port refused as mail" "$(head -c 300 "$T/open.log" 2>/dev/null)"
+done
 
 # the connection log of the web run, recorded on the host: the guest ran the
 # probes, but every row here is what the host's filter saw

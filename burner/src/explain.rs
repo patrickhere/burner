@@ -198,13 +198,24 @@ pub fn allowed(cfg: &Config, mode: Mode, platform: Platform, way: &str) -> Vec<A
     });
     out.push(Allowed {
         what: "dns",
-        detail: dns_words(cfg, net::dns_upstreams(cfg).map_err(|e| format!("{e:#}"))),
+        detail: dns_words(
+            cfg,
+            platform,
+            net::dns_upstreams(cfg).map_err(|e| format!("{e:#}")),
+        ),
     });
     match platform {
-        Platform::Linux => out.push(Allowed {
-            what: "ping",
-            detail: "ping to the internet, 5 a second".into(),
-        }),
+        Platform::Linux => {
+            let over = if mode == Mode::Open {
+                "; the ones over it count as new connections, 50 a second"
+            } else {
+                ""
+            };
+            out.push(Allowed {
+                what: "ping",
+                detail: format!("ping to the internet, 5 echo requests a second, burst 10, until one is answered{over}. after that the flow isn't metered here: only the tap's 3000 packets a second applies, and net.rate's bandwidth cap when one is set"),
+            })
+        }
         Platform::Mac => out.push(Allowed {
             what: "ping",
             detail: "no ping, and no udp but dns (macnet carries tcp and dns only)".into(),
@@ -237,7 +248,11 @@ pub fn tunnel_notes(tunnels: &[net::Tunnel], uplink: Option<&str>) -> Vec<String
 
 /// where a VM's dns goes, in words: burner at its gateway, asking these
 /// upstreams, and straight to net.resolvers too
-pub fn dns_words(cfg: &Config, ups: Result<Vec<std::net::IpAddr>, String>) -> String {
+pub fn dns_words(
+    cfg: &Config,
+    platform: Platform,
+    ups: Result<Vec<std::net::IpAddr>, String>,
+) -> String {
     let direct: Vec<String> = cfg.net.resolvers.iter().map(|r| r.to_string()).collect();
     let asks = match (cfg.net.dns, ups) {
         (_, Err(e)) => format!("which can't ask anyone here ({e})"),
@@ -256,8 +271,14 @@ pub fn dns_words(cfg: &Config, ups: Result<Vec<std::net::IpAddr>, String>) -> St
     let straight = match direct.len() {
         0 => String::new(),
         _ => format!(
-            ", and straight to {} (udp and tcp 53, 20 queries a second)",
-            and_list(&direct)
+            ", and straight to {} ({})",
+            and_list(&direct),
+            match platform {
+                Platform::Linux =>
+                    "udp and tcp 53, 20 packets a second, burst 50, charged for every packet until the flow is established, so unanswered queries and retransmissions count",
+                Platform::Mac =>
+                    "udp 53, 20 queries a second, burst 50; tcp 53 is an ordinary tcp connection under the new connection limit",
+            }
         ),
     };
     format!(
@@ -824,7 +845,7 @@ mod mac {
              \x20  what's left is connected bound to the default route's interface\n\
              5. port 53 (udp and tcp): to the gateway, where burner's own dns answers, or straight to {}\n\
              6. {ports}\n\
-             7. meters: new connections {meter}, dns 20 a second burst 50, at most 256 connections\n\
+             7. meters: new connections {meter} (tcp 53 included), dns queries over udp 20 a second burst 50, at most 256 connections\n\
              \x20  and 64 dns flows open, bandwidth {rate} (net.rate)\n",
             and_list(&resolvers)
         )
@@ -941,12 +962,47 @@ mod tests {
     }
 
     #[test]
+    fn meter_words_say_what_is_enforced() {
+        let cfg = crate::config::Config::default();
+        let say = |mode, platform, what: &str| {
+            allowed(&cfg, mode, platform, "out")
+                .into_iter()
+                .find(|a| a.what == what)
+                .unwrap()
+                .detail
+        };
+        let web = say(Mode::Web, Platform::Linux, "ping");
+        assert!(
+            web.contains("5 echo requests a second, burst 10, until one is answered"),
+            "{web}"
+        );
+        assert!(!web.contains("new connections"), "{web}");
+        assert!(web.contains("3000 packets a second"), "{web}");
+        assert!(web.contains("net.rate"), "{web}");
+        let open = say(Mode::Open, Platform::Linux, "ping");
+        assert!(
+            open.contains("count as new connections, 50 a second"),
+            "{open}"
+        );
+        let lin = say(Mode::Web, Platform::Linux, "dns");
+        assert!(lin.contains("20 packets a second, burst 50"), "{lin}");
+        assert!(lin.contains("until the flow is established"), "{lin}");
+        assert!(!lin.contains("new flows"), "{lin}");
+        let mac = say(Mode::Web, Platform::Mac, "dns");
+        assert!(mac.contains("udp 53, 20 queries a second"), "{mac}");
+        assert!(
+            mac.contains("tcp 53 is an ordinary tcp connection"),
+            "{mac}"
+        );
+    }
+
+    #[test]
     fn words() {
         let t = render(&homelab());
         for want in [
             "a VM with --net web on this host (linux) can reach:",
             "  the internet through eth0 (default route via 192.168.1.1), tcp 80 and 443, 20 new connections a second\n",
-            "  dns to burner at the VM's gateway, which asks net.resolvers (9.9.9.9 and 1.1.1.1), and straight to 9.9.9.9 and 1.1.1.1 (udp and tcp 53, 20 queries a second). an answer pointing at a private address is still refused at connect time\n",
+            "  dns to burner at the VM's gateway, which asks net.resolvers (9.9.9.9 and 1.1.1.1), and straight to 9.9.9.9 and 1.1.1.1 (udp and tcp 53, 20 packets a second, burst 50, charged for every packet until the flow is established, so unanswered queries and retransmissions count). an answer pointing at a private address is still refused at connect time\n",
             "  this host          192.168.1.20 (eth0), 10.1.0.5 (wg0), 172.17.0.1 (docker0)\n",
             "  lan                192.168.1.0/24 on eth0\n",
             "  tailnet            100.64.0.0/10 (cgnat and tailscale), 100.101.102.103 (tailscale0), 203.0.114.0/24 on tailscale0, table 52\n",

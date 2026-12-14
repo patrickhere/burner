@@ -127,6 +127,11 @@ pub const SPECIAL: &[Special] = &[
     sp(10, 0, 8, "private range"),
     sp(100, 64, 10, "cgnat and tailscale"),
     sp(127, 0, 8, "loopback"),
+    Special {
+        net: Ipv4Addr::new(168, 63, 129, 16),
+        prefix: 32,
+        label: "azure platform (wireserver)",
+    },
     sp(169, 254, 16, "cloud metadata and link-local"),
     sp(172, 16, 12, "private range"),
     Special {
@@ -488,6 +493,11 @@ fn ruleset_for(cfg: &Config, uplink: &str, blocked: &[String], load: Load) -> St
         .join(", ");
     let subnet = &cfg.net.subnet;
     let t = TAP_PREFIX;
+    // burner's taps by name. the rules below say bn* for a tap, which is
+    // only right of an interface that is one: anything else named bn..., a
+    // bluetooth pan's bnep0 or a bridge someone called bnx, is the host's
+    // own and not burner's to filter
+    let taps = tap_set(cfg.net_slots().unwrap_or(1));
     let mark = EXPOSE_MARK;
     // each per-tap rate limit's state: declared sets the rules update, not
     // meters, which nft 1.0 won't add again over the set one left behind
@@ -564,6 +574,9 @@ table inet {TABLE} {{
     # before defrag and conntrack (-400): spoofed, fragmented or flooding guest
     # packets never reach shared state on the host
     chain ingress {{
+        # the wildcard below also matches an interface that is no tap of
+        # ours, a bluetooth pan's bnep0 among them
+        iifname "{t}*" iifname != {taps} return
         iifname "{t}*" meta nfproto ipv6 drop
         iifname "{t}*" iifname . ip saddr != @tap_ip drop
         iifname "{t}*" ip frag-off & 0x3fff != 0 drop
@@ -571,6 +584,8 @@ table inet {TABLE} {{
     }}
 
     chain input {{
+        iifname "{t}*" iifname != {taps} ip daddr {subnet} drop
+        iifname "{t}*" iifname != {taps} return
         # burner's own dns, at a VM's own gateway address from its own tap
         # only, before the log's jump: the gateway process logs what it
         # serves, and what the filter decides keeps its message. every
@@ -605,6 +620,9 @@ table inet {TABLE} {{
     }}
 
     chain forward {{
+        iifname "{t}*" iifname != {taps} oifname "{t}*" oifname != {taps} return
+        iifname "{t}*" iifname != {taps} oifname != "{t}*" return
+        iifname != "{t}*" oifname "{t}*" oifname != {taps} return
         iifname "{t}*" ct state new iifname vmap @log_try
         # nothing from or to a fake tap is ever forwarded
         iifname @mode_fake drop
@@ -1759,6 +1777,15 @@ fn owned_by_vm(cfg: &Config, owner: u32, old: Option<u32>) -> bool {
     cfg.vm_uids().contains(&owner) || old == Some(owner)
 }
 
+/// `{ "bn0", "bn1", ... }`, the name of every tap a subnet of `slots`
+/// slots can have: burner's taps, not whatever else starts with bn
+pub fn tap_set(slots: u32) -> String {
+    let names: Vec<String> = (0..slots.max(1))
+        .map(|i| format!("\"{TAP_PREFIX}{i}\""))
+        .collect();
+    format!("{{ {} }}", names.join(", "))
+}
+
 pub fn is_tap(dev: &str) -> bool {
     dev.strip_prefix(TAP_PREFIX)
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -2487,6 +2514,104 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_net_unit_follows_nftables() {
+        let unit = include_str!("../../dist/burner-net.service");
+        assert!(
+            unit.lines()
+                .any(|x| x == "ReloadPropagatedFrom=nftables.service")
+        );
+        // a stop or restart of nftables.service would run net down, which
+        // stops every VM that has a network
+        assert!(!unit.contains("PartOf="));
+        let after = unit.lines().find(|l| l.starts_with("After=")).unwrap();
+        assert!(after.split(' ').any(|w| w == "nftables.service"), "{after}");
+        let nix = include_str!("../../dist/nix/module.nix");
+        assert!(!nix.contains("partOf"));
+        assert!(nix.contains("ReloadPropagatedFrom = \"nftables.service\";"));
+        // the nixos firewall accepts burner's taps by name, never by prefix:
+        // a bluetooth pan (bnep0) or any other bn... link stays under it
+        assert!(!nix.contains("-i bn+ -j nixos-fw-accept"));
+        assert!(!nix.contains("bnep"));
+        assert!(!nix.contains("iifname \"bn*\" accept"));
+        assert!(nix.contains("\"iptables -w -A burner-fw -i ${n} -j nixos-fw-accept\""));
+        assert!(nix.contains("tapNames = map (i: \"bn${toString i}\")"));
+    }
+
+    #[test]
+    fn only_burners_taps_are_filtered_by_name() {
+        let cfg = Config::default();
+        let r = ruleset_for(&cfg, "eth0", &[], Load::Fresh);
+        let taps = tap_set(cfg.net_slots().unwrap());
+        assert!(taps.starts_with("{ \"bn0\", \"bn1\", ") && taps.ends_with(", \"bn63\" }"));
+        assert!(!taps.contains("bn64") && !taps.contains("bnep"));
+        let first = |name: &str| {
+            chain(&r, name)
+                .into_iter()
+                .find(|l| !l.starts_with('#'))
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert_eq!(
+            first("ingress"),
+            format!("iifname \"bn*\" iifname != {taps} return")
+        );
+        let fwd = chain(&r, "forward");
+        // a link that starts with bn and is no tap: to itself, out, in
+        assert!(
+            fwd.contains(
+                &format!(
+                    "iifname \"bn*\" iifname != {taps} oifname \"bn*\" oifname != {taps} return"
+                )
+                .as_str()
+            )
+        );
+        assert!(fwd.contains(
+            &format!("iifname \"bn*\" iifname != {taps} oifname != \"bn*\" return").as_str()
+        ));
+        assert!(fwd.contains(
+            &format!("iifname != \"bn*\" oifname \"bn*\" oifname != {taps} return").as_str()
+        ));
+        // every early return names what makes a side not a tap, so a real
+        // tap on either side still meets every check
+        for l in fwd.iter().filter(|l| l.ends_with("return")) {
+            assert!(
+                l.matches("!= { \"bn0\"").count() >= 1 && !l.contains("bnep"),
+                "{l} exempts by prefix"
+            );
+        }
+        let input = chain(&r, "input");
+        let ret = input
+            .iter()
+            .position(|l| *l == format!("iifname \"bn*\" iifname != {taps} return"))
+            .unwrap();
+        assert_eq!(
+            input[ret - 1],
+            format!("iifname \"bn*\" iifname != {taps} ip daddr 172.29.217.0/24 drop"),
+            "a pan has no business at a VM's gateway address"
+        );
+    }
+
+    #[test]
+    fn the_ingress_chain_runs_before_defrag_and_drops_what_it_says() {
+        let r = ruleset_for(&Config::default(), "eth0", &[], Load::Fresh);
+        let i = chain(&r, "ingress");
+        assert!(i.contains(&"iifname \"bn*\" ip frag-off & 0x3fff != 0 drop"));
+        assert!(i.contains(&"iifname \"bn*\" update @burner_pps { iifname limit rate over 3000/second burst 6000 packets } drop"));
+        // priority -450: ahead of defrag (-400) and conntrack (-200)
+        assert!(r.contains(
+            "chain ingress {\n        type filter hook prerouting priority -450; policy accept;"
+        ));
+    }
+
+    #[test]
+    fn open_mode_drops_the_mail_ports_the_model_names() {
+        let r = ruleset_for(&Config::default(), "eth0", &[], Load::Fresh);
+        let ports = crate::netmodel::MAIL.map(|p| p.to_string()).join(", ");
+        let want = format!("iifname @mode_open tcp dport {{ {ports} }} drop");
+        assert!(chain(&r, "forward").contains(&want.as_str()), "{want}");
+    }
+
+    #[test]
     fn the_filter_itself_is_unchanged() {
         let cfg = Config::default();
         let r = ruleset_for(&cfg, "eth0", &["10.0.0.0/8".into()], Load::Fresh);
@@ -2496,6 +2621,18 @@ pub(crate) mod tests {
             .into_iter()
             .filter(|l| !l.starts_with('#'))
             .collect();
+        let taps = tap_set(cfg.net_slots().unwrap());
+        assert_eq!(
+            fwd[..3],
+            [
+                format!(
+                    "iifname \"bn*\" iifname != {taps} oifname \"bn*\" oifname != {taps} return"
+                ),
+                format!("iifname \"bn*\" iifname != {taps} oifname != \"bn*\" return"),
+                format!("iifname != \"bn*\" oifname \"bn*\" oifname != {taps} return")
+            ]
+        );
+        let fwd = &fwd[3..];
         assert_eq!(fwd[0], "iifname \"bn*\" ct state new iifname vmap @log_try");
         assert_eq!(
             fwd[1..3],
@@ -2527,6 +2664,14 @@ pub(crate) mod tests {
             .into_iter()
             .filter(|l| !l.starts_with('#'))
             .collect();
+        assert_eq!(
+            input[..2],
+            [
+                format!("iifname \"bn*\" iifname != {taps} ip daddr 172.29.217.0/24 drop"),
+                format!("iifname \"bn*\" iifname != {taps} return")
+            ]
+        );
+        let input = &input[2..];
         assert_eq!(
             input,
             [
@@ -2693,6 +2838,7 @@ pub(crate) mod tests {
             "10.0.0.0/8",
             "100.64.0.0/10",
             "127.0.0.0/8",
+            "168.63.129.16/32",
             "169.254.0.0/16",
             "172.16.0.0/12",
             "192.0.0.0/24",
@@ -2833,6 +2979,11 @@ pub(crate) mod tests {
         assert_eq!(label([100, 100, 100, 100]), Some("cgnat and tailscale"));
         assert_eq!(label([255, 255, 255, 255]), Some("reserved and broadcast"));
         assert_eq!(label([140, 82, 112, 3]), None);
+        assert_eq!(
+            label([168, 63, 129, 16]),
+            Some("azure platform (wireserver)")
+        );
+        assert_eq!(label([168, 63, 129, 17]), None);
     }
 
     #[test]
