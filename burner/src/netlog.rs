@@ -637,7 +637,7 @@ impl Collector {
                         && s > prev.wrapping_add(1)
                         && s > prev
                     {
-                        self.lost += u64::from(s - prev - 1);
+                        self.lost = self.lost.saturating_add(u64::from(s - prev - 1));
                     }
                     self.seq = Some(s);
                 }
