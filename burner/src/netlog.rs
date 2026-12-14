@@ -22,6 +22,12 @@ pub const LINE_CAP: usize = 8192;
 pub const ROW_CAP: usize = 10_000;
 /// a stored log is cut to this
 pub const FILE_CAP: usize = 1 << 20;
+/// request text kept while a run goes: past this, requests are counted and
+/// not kept, so a guest can't fill the host's memory with them
+const REQUEST_BYTES: usize = 4 * FILE_CAP;
+/// what a kept request and each of its headers cost besides their text
+const REQUEST_FIXED: usize = 256;
+const HEADER_FIXED: usize = 64;
 /// blocked lines in the summary after a run
 const SUMMARY_LINES: usize = 5;
 /// names kept per address, and addresses kept with names
@@ -503,6 +509,8 @@ pub struct Collector {
     pub gateway_end: bool,
     /// --net fake: caught connections, and the row each landed in
     caught: HashMap<(u16, Ipv4Addr, u16), Option<usize>>,
+    /// text of the requests kept in rows
+    request_bytes: usize,
     seq: Option<u32>,
     summary: Summary,
     /// a dns query was refused for the rate limit, and whether that's been
@@ -545,6 +553,7 @@ impl Collector {
             allowed_without_try: 0,
             saw_counts: false,
             caught: HashMap::new(),
+            request_bytes: 0,
             gateway_lost: 0,
             gateway_end: false,
             seq: None,
@@ -573,9 +582,10 @@ impl Collector {
 
     /// a raw line from linux's gateway process, which only ever speaks for
     /// what it served: dns at the VM's gateway, and in fake mode the
-    /// connections it caught. a line of any other kind (the reader's
-    /// packets, losses, counts) would be a gateway faking the reader's
-    /// witness, so it's dropped as invalid and never counted
+    /// connections it caught. its own losses are added up as it says them.
+    /// a line of any other kind (the reader's packets, counts) would be a
+    /// gateway faking the reader's witness, so it's dropped as invalid and
+    /// never counted
     pub fn take_gateway(&mut self, raw: &str, now: Instant) {
         let ok = |c: &Collector, l: &Line| match l {
             Line::Dns { dst, .. } | Line::Answer { dst, .. } => Some(*dst) == c.model.gateway,
@@ -589,6 +599,9 @@ impl Collector {
         };
         match accept_line(raw) {
             Some(Line::End) => self.gateway_end = true,
+            // what it dropped or closed: counted as it says, apart from the
+            // reader's witness
+            Some(Line::Lost { n }) => self.gateway_lost = self.gateway_lost.saturating_add(n),
             Some(l) if ok(self, &l) => self.line(l, now),
             // nothing else counts what the gateway served: a line of it
             // that can't be taken is a record lost
@@ -729,7 +742,19 @@ impl Collector {
             } => {
                 if let Some(i) = self.faked_row((sport, dst, port), Kind::Http, host, now) {
                     let e = &mut self.rows[i];
-                    if e.requests.len() < REQUESTS {
+                    // each header is two Strings and a tuple: counted as that
+                    // when it's short, not only as its text
+                    let size = REQUEST_FIXED
+                        + req.method.len()
+                        + req.path.len()
+                        + req.body_start.len()
+                        + req
+                            .headers
+                            .iter()
+                            .map(|(k, v)| HEADER_FIXED + k.len() + v.len())
+                            .sum::<usize>();
+                    if e.requests.len() < REQUESTS && self.request_bytes + size <= REQUEST_BYTES {
+                        self.request_bytes += size;
                         e.requests.push(req);
                     } else {
                         self.allowed_not_itemized += 1;
@@ -822,6 +847,14 @@ impl Collector {
         r: Option<Reason>,
     ) -> Option<String> {
         let r = r?;
+        // the gateway is itself inside a blocked range
+        if r == Reason::Special
+            && proto == Proto::Udp
+            && port == 53
+            && Some(dst) == self.model.gateway
+        {
+            return Some("an answer held an address a VM can't reach, taken out".into());
+        }
         if let Some(b) = self.model.range_for(dst, r) {
             return Some(crate::netmodel::describe(b).1);
         }
@@ -1954,6 +1987,36 @@ mod tests {
     }
 
     #[test]
+    fn a_stripped_answer_is_a_blocked_row_that_says_why() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        let mut c = Collector::new(model(Mode::Web).with_gateway(gw), GUEST, t0);
+        let q = dns::tests::query(1, "db.corp.example", 1);
+        c.line(
+            Line::Dns {
+                dst: gw,
+                sport: 4000,
+                verdict: Verdict::Blocked,
+                reason: Some(Reason::Special),
+                dns: DnsInfo::query(&q, 0),
+            },
+            t0,
+        );
+        let e = c
+            .rows
+            .iter()
+            .find(|e| e.verdict == Verdict::Blocked)
+            .unwrap();
+        assert_eq!(e.reason, Some(Reason::Special));
+        assert!(
+            e.detail
+                .as_deref()
+                .unwrap()
+                .contains("an answer held an address")
+        );
+    }
+
+    #[test]
     fn the_rate_notice_comes_once() {
         let t0 = Instant::now();
         let gw = Ipv4Addr::new(172, 29, 217, 1);
@@ -2035,11 +2098,10 @@ mod tests {
         let t0 = Instant::now();
         let gw = Ipv4Addr::new(172, 29, 217, 1);
         let mut c = Collector::new(model(Mode::Web).with_gateway(gw), GUEST, t0);
-        // what only the reader may say: packets, losses, counts, and dns
-        // rows for anywhere but the gateway
+        // what only the reader may say: packets, counts, and dns rows for
+        // anywhere but the gateway
         for l in [
             r#"{"k":"pkt","p":"t","hook":2,"proto":6,"src":"172.29.217.2","dst":"1.1.1.1","sport":1,"dport":443,"flags":2,"dns":null,"seq":9}"#,
-            r#"{"k":"lost","n":5}"#,
             r#"{"k":"counts","blocked":0,"not_itemized":0}"#,
             r#"{"k":"dns","dst":"8.8.8.8","sport":1,"verdict":"allowed","reason":null,"dns":{"id":1,"name":"a","qtype":1,"rcode":null}}"#,
             r#"{"k":"caught","sport":1,"dst":"1.2.3.4","port":80}"#,
@@ -2057,15 +2119,18 @@ mod tests {
             ),
             // each is a record lost, so the log can't say it's whole, but
             // none of them moves what the reader's watchdog reads
-            (6, 0, 0, 0, 0)
+            (5, 0, 0, 0, 0)
         );
-        assert_eq!(c.gateway_lost, 6);
+        assert_eq!(c.gateway_lost, 5);
+        // what the gateway says it lost is counted as said, not as one line
+        c.take_gateway(r#"{"k":"lost","n":4000}"#, t0);
+        assert_eq!((c.invalid, c.lost, c.gateway_lost), (5, 0, 4005));
         // its own: dns at the gateway
         c.take_gateway(
             r#"{"k":"dns","dst":"172.29.217.1","sport":1,"verdict":"allowed","reason":null,"dns":{"id":1,"name":"a","qtype":1,"rcode":null}}"#,
             t0,
         );
-        assert_eq!((c.invalid, c.summary.dns), (6, 1));
+        assert_eq!((c.invalid, c.summary.dns), (5, 1));
         // and in fake mode what it caught
         let mut f = Collector::new(model(Mode::Fake).with_gateway(gw), GUEST, t0);
         f.take_gateway(r#"{"k":"caught","sport":1,"dst":"1.2.3.4","port":80}"#, t0);
@@ -2119,6 +2184,63 @@ mod tests {
         let log = finish(c, t0);
         assert_eq!(log.events[0].requests.len(), REQUESTS);
         assert!(!log.complete);
+    }
+
+    #[test]
+    fn request_text_kept_is_bounded() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        let mut c = Collector::new(model(Mode::Fake).with_gateway(gw), GUEST, t0);
+        let path = "p".repeat(4000);
+        for h in 0..200u16 {
+            for k in 0..16u16 {
+                let sport = h * 16 + k + 1;
+                c.take_gateway(
+                    &format!(r#"{{"k":"caught","sport":{sport},"dst":"172.29.217.1","port":80}}"#),
+                    t0,
+                );
+                c.take_gateway(
+                    &format!(r#"{{"k":"http","sport":{sport},"dst":"172.29.217.1","port":80,"host":"h{h}","req":{{"method":"GET","path":"/{path}","headers":[],"body_bytes":0,"body_start":"","cut":false}}}}"#),
+                    t0,
+                );
+            }
+        }
+        let kept: usize = c
+            .rows
+            .iter()
+            .flat_map(|e| &e.requests)
+            .map(|r| r.path.len())
+            .sum();
+        assert!(kept < 6 << 20, "{kept}");
+        assert!(c.allowed_not_itemized > 0);
+    }
+
+    #[test]
+    fn request_headers_kept_are_bounded() {
+        let t0 = Instant::now();
+        let gw = Ipv4Addr::new(172, 29, 217, 1);
+        let mut c = Collector::new(model(Mode::Fake).with_gateway(gw), GUEST, t0);
+        let headers = vec![r#"["a",""]"#; 32].join(",");
+        for h in 0..1500u16 {
+            for k in 0..16u16 {
+                let sport = h * 16 + k + 1;
+                c.take_gateway(
+                    &format!(r#"{{"k":"caught","sport":{sport},"dst":"172.29.217.1","port":80}}"#),
+                    t0,
+                );
+                c.take_gateway(
+                    &format!(r#"{{"k":"http","sport":{sport},"dst":"172.29.217.1","port":80,"host":"h{h}","req":{{"method":"GET","path":"/","headers":[{headers}],"body_bytes":0,"body_start":"","cut":false}}}}"#),
+                    t0,
+                );
+            }
+        }
+        let kept: usize = c
+            .rows
+            .iter()
+            .flat_map(|e| &e.requests)
+            .map(|r| r.headers.len())
+            .sum();
+        assert!(kept * 48 < 8 << 20, "{kept}");
     }
 
     #[test]

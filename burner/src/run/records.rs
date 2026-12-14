@@ -998,6 +998,10 @@ impl XLine {
     }
 }
 
+/// a pid's X lines since its last Q: how many, and the ones a U line has
+/// yet to reach
+type Open = (usize, Vec<(usize, bool, Option<usize>)>);
+
 /// an X or Q line, parsed
 enum ProcLine {
     X(XLine),
@@ -1203,9 +1207,9 @@ pub fn processes(
     let mut unread = 0u64;
     // the lines in order, folded once the U lines have had their say
     let mut read: Vec<ProcLine> = Vec::new();
-    // by pid, the X lines since its last Q: whether each was unread, and
-    // where it is in `read` (None past X_LINES)
-    let mut open: HashMap<u32, Vec<(bool, Option<usize>)>> = HashMap::new();
+    // by pid: of the live ones, their number, whether each was unread, and
+    // where it is in `read` (None past X_LINES), oldest first
+    let mut open: HashMap<u32, Open> = HashMap::new();
     for l in lines {
         if l.first() == Some(&b'X') {
             came_x += 1;
@@ -1232,21 +1236,27 @@ pub fn processes(
                 }
             };
             if let Some(pid) = pid {
-                open.entry(pid).or_default().push((gone, at));
+                let (n, live) = open.entry(pid).or_default();
+                if !gone || at.is_some() {
+                    live.push((*n, gone, at));
+                }
+                *n += 1;
             }
         } else if l.first() == Some(&b'U') {
             let Some((pid, n)) = u_line(l) else {
                 dropped += 1;
                 continue;
             };
-            let Some(xs) = open.get_mut(&pid) else {
+            let Some((total, live)) = open.get_mut(&pid) else {
                 continue;
             };
-            for (gone, at) in xs.iter_mut().rev().take(n) {
-                if !*gone {
-                    *gone = true;
-                    unread += 1;
+            let first = total.saturating_sub(n);
+            while let Some(&(i, gone, at)) = live.last() {
+                if i < first {
+                    break;
                 }
+                live.pop();
+                unread += u64::from(!gone);
                 if let Some(ProcLine::X(x)) = at.and_then(|i| read.get_mut(i)) {
                     x.unread();
                 }
@@ -2374,6 +2384,50 @@ mod tests {
             assert_eq!(p.not_listed, Some(1), "{l}");
             assert_eq!(p.execs.as_ref().unwrap()[0].exe, "/bin/x", "{l}");
         }
+    }
+
+    #[test]
+    fn u_lines_overlap_the_way_they_always_did() {
+        let seen = |raw: String| {
+            let p = processes(raw.as_bytes(), None, None, &no_services(), 0);
+            let mut v: Vec<(String, u64)> = p
+                .execs
+                .unwrap()
+                .iter()
+                .map(|e| (e.exe.clone(), e.count))
+                .collect();
+            v.sort();
+            v
+        };
+        let a = |exe: &str| x("0.1", 7, "0", exe, &[]);
+        let raw = [
+            a("/a"),
+            a("/b"),
+            a("/c"),
+            "U 7 2\n".into(),
+            a("/d"),
+            "U 7 3\n".into(),
+        ]
+        .concat();
+        assert_eq!(seen(raw), [("/a".into(), 1), ("?".into(), 3)]);
+        let raw = [a("/a"), a("/b"), "U 7 1000000000\n".into(), a("/c")].concat();
+        assert_eq!(seen(raw), [("/c".into(), 1), ("?".into(), 2)]);
+        let raw = [a("/a"), "Q 7 0\n".into(), a("/b"), "U 7 5\n".into()].concat();
+        assert_eq!(seen(raw), [("/a".into(), 1), ("?".into(), 1)]);
+    }
+
+    #[test]
+    fn u_lines_over_many_x_lines_stay_linear() {
+        let mut raw = String::new();
+        for i in 0..X_LINES {
+            raw += &format!("X a {i}\n");
+        }
+        raw += &"X a 1\n".repeat(40_000);
+        raw += &"U 1 1000000000\n".repeat(20_000);
+        let t = std::time::Instant::now();
+        let p = processes(raw.as_bytes(), None, None, &no_services(), 0);
+        assert!(t.elapsed().as_secs() < 2, "{:?}", t.elapsed());
+        assert!(p.execs.is_some());
     }
 
     #[test]

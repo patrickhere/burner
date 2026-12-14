@@ -273,13 +273,17 @@ impl Config {
         // as root, a config decides what burner runs as root (paths.root holds
         // the jailer). only one that nobody but root could have written counts
         let via_sudo = std::env::var_os("SUDO_UID").is_some();
+        // read the file that was checked: going through `path` again would
+        // follow whatever its symlinks point at by then
         #[cfg(target_os = "linux")]
-        if crate::sys::is_root() {
-            trusted(path, via_sudo)?;
-        }
+        let real = if crate::sys::is_root() {
+            trusted(path, via_sudo)?
+        } else {
+            path.to_path_buf()
+        };
         #[cfg(target_os = "macos")]
-        trusted_mac(path)?;
-        let cfg = match fs::read_to_string(path) {
+        let real = trusted_mac(path)?;
+        let cfg = match fs::read_to_string(&real) {
             Ok(text) => toml::from_str(&text).map_err(|e| {
                 // someone running burner through sudo doesn't get to read root's
                 // files through parse errors: position only, never the text
@@ -431,12 +435,12 @@ fn default_route_iface() -> Option<String> {
 /// has to be in /etc/burner, so a sudo rule for burner can't be used to load
 /// some other root-owned file as a config
 #[cfg(target_os = "linux")]
-fn trusted(path: &Path, via_sudo: bool) -> Result<()> {
+fn trusted(path: &Path, via_sudo: bool) -> Result<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let real = match fs::canonicalize(path) {
         Ok(p) => p,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && path == Path::new(DEFAULT_PATH) => {
-            return Ok(());
+            return Ok(path.to_path_buf());
         }
         Err(e) => return Err(e).with_context(|| format!("config {}", path.display())),
     };
@@ -452,7 +456,7 @@ fn trusted(path: &Path, via_sudo: bool) -> Result<()> {
             );
         }
     }
-    Ok(())
+    Ok(real)
 }
 
 /// on macOS burner runs as you and only spends your own resources, so a config
@@ -460,10 +464,12 @@ fn trusted(path: &Path, via_sudo: bool) -> Result<()> {
 /// or swapped isn't: it picks the kernel and image your VMs boot, and with them
 /// what happens to anything you pipe in
 #[cfg(target_os = "macos")]
-fn trusted_mac(path: &Path) -> Result<()> {
+fn trusted_mac(path: &Path) -> Result<PathBuf> {
     match fs::canonicalize(path) {
-        Ok(real) => trusted_file(&real),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && path == default_path() => Ok(()),
+        Ok(real) => trusted_file(&real).map(|()| real),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && path == default_path() => {
+            Ok(path.to_path_buf())
+        }
         Err(e) => Err(e).with_context(|| format!("config {}", path.display())),
     }
 }
@@ -706,6 +712,59 @@ mod linux_tests {
         std::fs::remove_dir_all(&d).unwrap();
         assert_eq!(seen, [true, true, false, false]);
         assert!(super::trusted_file(&d.join("gone")).is_err());
+    }
+
+    #[test]
+    fn config_read_is_the_one_checked() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::path::Path;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        if !crate::sys::is_root() || std::env::var_os("SUDO_UID").is_some() {
+            eprintln!("skipped: needs root, not through sudo");
+            return;
+        }
+        let hex = crate::sys::random_hex(6).unwrap();
+        let root_dir = std::path::PathBuf::from(format!("/run/burner-cfg-{hex}"));
+        let open_dir = std::env::temp_dir().join(format!("burner-cfg-{hex}"));
+        std::fs::create_dir(&root_dir).unwrap();
+        std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir(&open_dir).unwrap();
+        let good = root_dir.join("config.toml");
+        let evil = open_dir.join("evil.toml");
+        std::fs::write(&good, "[limits]\nmax_vms = 1\n").unwrap();
+        std::fs::write(&evil, "[paths]\nroot = \"/evil\"\n").unwrap();
+        let link = open_dir.join("l");
+        symlink(&good, &link).unwrap();
+        let stop = AtomicBool::new(false);
+        let (mut loaded, mut refused, mut swapped) = (0, 0, 0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let tmp = open_dir.join("l.new");
+                for i in 0u64.. {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let _ = std::fs::remove_file(&tmp);
+                    symlink(if i % 2 == 0 { &evil } else { &good }, &tmp).unwrap();
+                    std::fs::rename(&tmp, &link).unwrap();
+                }
+            });
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(5) && swapped == 0 {
+                match super::Config::load(&link) {
+                    Ok(c) if c.paths.root == Path::new("/evil") => swapped += 1,
+                    Ok(_) => loaded += 1,
+                    Err(_) => refused += 1,
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        std::fs::remove_dir_all(&root_dir).unwrap();
+        std::fs::remove_dir_all(&open_dir).unwrap();
+        eprintln!("loaded {loaded}, refused {refused}, swapped {swapped}");
+        assert_eq!(swapped, 0, "a config nobody checked was loaded");
+        assert!(loaded > 0 && refused > 0, "the link never flipped");
     }
 
     #[test]

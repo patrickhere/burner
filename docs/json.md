@@ -175,7 +175,7 @@ an event:
 | `outcome` | allowed connections: `answered`, `refused`, `no_answer`, and on macOS `timeout` |
 | `names` | names that resolved to `dst` earlier in the run, at most 3 |
 | `bytes_up`, `bytes_down` | macOS fills them, null on linux |
-| `name`, `qtype`, `rcode`, `answers` | dns: the question and what came back, at most 16 answers |
+| `name`, `qtype`, `rcode`, `answers` | dns: the question and what came back, at most 16 answers. a blocked dns row with reason `special` to the gateway is an answer that held an address a VM can't reach: burner took it out, and the answer beside it shows what the guest got |
 | `malformed` | dns: the message didn't parse, so there's no name |
 | `tls` | `--net fake`, else null: `sni` and `alpn` from the client's hello, `decrypted` whether burner read what came inside |
 | `requests` | `--net fake`: the http requests on the row, at most 16, each `method`, `path`, `headers` (pairs, names lowercase, at most 32), `body_bytes`, `body_start` (its first 512 bytes) and `cut` (something didn't fit, or the guest stopped before the request ended: it closed or went quiet for 10s, and it got no answer). the guest's words, escaped like file names in the report |
@@ -280,7 +280,7 @@ each of `runs` is a `run` above without `result`. `this_machine` is false when t
  "images":["/var/lib/burner/images/alpine/rootfs.ext4"]}
 
 // version: needs no config. guest_protos is every guest protocol it boots
-{"version":"0.4.1","schema":1,"guest_proto":3,"guest_protos":[1,3],"backend":"firecracker","os":"linux","arch":"x86_64"}
+{"version":"0.4.2","schema":1,"guest_proto":3,"guest_protos":[1,3],"backend":"firecracker","os":"linux","arch":"x86_64"}
 
 // hosts: what ~/.config/burner/hosts.toml has. checks is null without --check
 {"path":"/home/pat/.config/burner/hosts.toml","hosts":[{"name":"mini","addrs":["10.1.0.81","mini.tail1234.ts.net"],

@@ -194,6 +194,7 @@ fn take() -> (Vec<Problem>, Vec<Problem>) {
 
 /// a whole line to an fd, with write(2) so it works on any fd number
 pub fn write_fd(fd: i32, line: &str) {
+    let _whole = (fd == 2).then(crate::output::stderr_exclusive);
     let mut b = line.as_bytes();
     while !b.is_empty() {
         // SAFETY: write(2) of a live buffer; a bad fd only gets EBADF

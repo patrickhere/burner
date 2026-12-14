@@ -19,6 +19,8 @@ pub struct Out {
     /// set by finish: what's still queued is dropped, only the last chunk goes out
     skip: Arc<AtomicBool>,
     last_done: Arc<AtomicBool>,
+    /// held by the writer while it writes a chunk
+    writing: Arc<Mutex<()>>,
     dropped: AtomicBool,
     /// bytes handed to put, before any escaping
     taken: AtomicU64,
@@ -46,7 +48,11 @@ impl Out {
             Dest::Stderr => (2, Box::new(std::io::stderr())),
             Dest::Null => (-1, Box::new(std::io::sink())),
         };
-        Out::to(w, crate::sys::is_tty(fd), None)
+        let gate = match dest {
+            Dest::Stderr => stderr_gate(),
+            _ => Arc::new(Mutex::new(())),
+        };
+        Out::gated(w, crate::sys::is_tty(fd), None, gate)
     }
 
     /// stdout for the shell relay: bytes go out as they are (TermFilter has
@@ -59,18 +65,28 @@ impl Out {
         )
     }
 
-    fn to(mut w: Box<dyn Write + Send>, tty: bool, screen: Option<Arc<Mutex<Screen>>>) -> Out {
+    fn to(w: Box<dyn Write + Send>, tty: bool, screen: Option<Arc<Mutex<Screen>>>) -> Out {
+        Out::gated(w, tty, screen, Arc::new(Mutex::new(())))
+    }
+
+    fn gated(
+        mut w: Box<dyn Write + Send>,
+        tty: bool,
+        screen: Option<Arc<Mutex<Screen>>>,
+        writing: Arc<Mutex<()>>,
+    ) -> Out {
         let (tx, rx) = mpsc::channel::<Chunk>();
         let queued = Arc::new(AtomicUsize::new(0));
         let broken = Arc::new(AtomicBool::new(false));
         let skip = Arc::new(AtomicBool::new(false));
         let last_done = Arc::new(AtomicBool::new(false));
-        let (q, b, sk, done, scr) = (
+        let (q, b, sk, done, scr, wr) = (
             queued.clone(),
             broken.clone(),
             skip.clone(),
             last_done.clone(),
             screen.clone(),
+            writing.clone(),
         );
         let lock = |s: &Arc<Mutex<Screen>>| s.lock().unwrap_or_else(|e| e.into_inner()).clone();
         std::thread::spawn(move || {
@@ -82,6 +98,7 @@ impl Out {
                         true,
                     ),
                 };
+                let _writing = wr.lock().unwrap_or_else(|e| e.into_inner());
                 if !b.load(Ordering::Relaxed) && (last || !sk.load(Ordering::Relaxed)) {
                     if w.write_all(&chunk).is_err() || w.flush().is_err() {
                         b.store(true, Ordering::Relaxed);
@@ -103,6 +120,7 @@ impl Out {
             broken,
             skip,
             last_done,
+            writing,
             dropped: AtomicBool::new(false),
             taken: AtomicU64::new(0),
             tty,
@@ -156,6 +174,7 @@ impl Out {
             broken: self.broken.clone(),
             skip: self.skip.clone(),
             last_done: self.last_done.clone(),
+            writing: self.writing.clone(),
             dropped: AtomicBool::new(false),
             taken: AtomicU64::new(0),
             tty: self.tty,
@@ -172,12 +191,16 @@ impl Out {
     }
 
     /// waits until everything queued is written. false if anything was dropped,
-    /// the writer broke, or the deadline came first
+    /// the writer broke, or the deadline came first. past the deadline the
+    /// writer is stopped: what is still queued is never written
     pub fn complete(&self, until: Instant) -> bool {
         self.drain(until);
-        self.queued.load(Ordering::Relaxed) == 0
-            && !self.broken.load(Ordering::Relaxed)
-            && !self.dropped()
+        let all = self.queued.load(Ordering::Relaxed) == 0;
+        let ok = all && !self.broken.load(Ordering::Relaxed) && !self.dropped();
+        if !all {
+            self.broken.store(true, Ordering::Relaxed);
+        }
+        ok
     }
 
     pub fn drain(&self, until: Instant) {
@@ -236,6 +259,20 @@ impl Out {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+static GATE: std::sync::OnceLock<Arc<Mutex<()>>> = std::sync::OnceLock::new();
+
+/// every writer to stderr takes this for each chunk it writes, and a record
+/// written straight to fd 2 takes it too (json::write_fd), so one never
+/// lands inside the other
+fn stderr_gate() -> Arc<Mutex<()>> {
+    GATE.get_or_init(|| Arc::new(Mutex::new(()))).clone()
+}
+
+pub fn stderr_exclusive() -> std::sync::MutexGuard<'static, ()> {
+    let g = GATE.get_or_init(|| Arc::new(Mutex::new(())));
+    g.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// whether the caller's terminal takes utf-8, going by the locale. with no
@@ -850,6 +887,56 @@ fn sgr(params: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a reader that takes its time over every write
+    struct Slow(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Slow {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(200));
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_while_the_gate_is_held_or_after_complete_gave_up() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(Mutex::new(()));
+        let out = Out::gated(Box::new(Slow(seen.clone())), false, None, gate.clone());
+        for c in [b"aaa", b"bbb", b"ccc"] {
+            out.put(c, None);
+        }
+        assert!(!out.complete(Instant::now() + Duration::from_millis(100)));
+        let held = gate.lock().unwrap();
+        // the write that was under way has ended whole
+        let at = seen.lock().unwrap().len();
+        assert_eq!(at % 3, 0);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(seen.lock().unwrap().len(), at);
+        drop(held);
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(seen.lock().unwrap().len(), at);
+    }
+
+    #[test]
+    fn a_record_to_fd_2_waits_for_the_gate() {
+        let held = stderr_exclusive();
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        let t = std::thread::spawn(move || {
+            crate::json::write_fd(2, "");
+            d.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!done.load(Ordering::SeqCst));
+        drop(held);
+        t.join().unwrap();
+        assert!(done.load(Ordering::SeqCst));
+    }
 
     /// a reader that stalls: each write waits until the test lets it through
     struct Stalled(mpsc::Receiver<()>, Arc<Mutex<Vec<u8>>>);

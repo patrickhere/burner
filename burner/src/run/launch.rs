@@ -1006,7 +1006,7 @@ fn run_vm(
                 }
             }
             if let Some(pr) = &meta.problem {
-                diag.put(format!("burner: {pr}\n").as_bytes(), None);
+                diag.put(problem_line(pr, meta.guest_error).as_bytes(), None);
             }
             // a stand-in that said yes is never silent about it
             if let Some((line, warning)) = guest.as_ref().and_then(super::report::stand_in_line) {
@@ -1185,6 +1185,17 @@ struct FromResult {
     guest_result: Option<String>,
 }
 
+/// the line after the output for what the parser or guest init said: the
+/// guest's words escaped like any other text of its, and named as its
+fn problem_line(pr: &str, guest: bool) -> String {
+    let said = crate::guesttext::escape(pr.as_bytes());
+    if guest {
+        format!("burner: guest init said: {said}\n")
+    } else {
+        format!("burner: {said}\n")
+    }
+}
+
 fn from_result(meta: &result::Meta) -> FromResult {
     let mut r = FromResult {
         outcome: RunOutcome::SandboxError,
@@ -1239,6 +1250,23 @@ struct Vmm {
     net: Option<crate::macnet::Proc>,
 }
 
+/// bin is a symlink the installer switches in one rename; resolved once so a
+/// launch uses a jailer and a firecracker from the same release. as root,
+/// whoever could write paths.root or either binary would pick what runs as
+/// root, so all of it has to be root's alone
+#[cfg(target_os = "linux")]
+pub(super) fn trusted_bin(cfg: &Config) -> Result<PathBuf> {
+    let bin = fs::canonicalize(cfg.paths.root.join("bin")).context("no firecracker installed")?;
+    for f in [
+        cfg.paths.root.clone(),
+        bin.join("jailer"),
+        bin.join("firecracker"),
+    ] {
+        config::trusted_file(&f)?;
+    }
+    Ok(bin)
+}
+
 /// set up the jail and start firecracker under the jailer
 #[cfg(target_os = "linux")]
 fn launch(
@@ -1250,6 +1278,17 @@ fn launch(
     uid: u32,
     size: (u16, u16),
 ) -> Result<Vmm> {
+    let bin = trusted_bin(cfg)?;
+    for f in [
+        cfg.paths.root.join("kernel/vmlinux"),
+        cfg.paths
+            .root
+            .join("images")
+            .join(&p.img)
+            .join("rootfs.ext4"),
+    ] {
+        config::trusted_file(&f)?;
+    }
     let jail = cfg.paths.root.join("jail").join("firecracker").join(id);
     let root = jail.join("root");
     fs::create_dir_all(jail.parent().context("jail path")?)?;
@@ -1366,9 +1405,6 @@ fn launch(
         .create_new(true)
         .mode(0o600)
         .open(jail.join("firecracker.log"))?;
-    // bin is a symlink the installer switches in one rename; resolve it once so
-    // this launch uses a jailer and a firecracker from the same release
-    let bin = fs::canonicalize(cfg.paths.root.join("bin")).context("no firecracker installed")?;
     let mut jailer = Command::new(bin.join("jailer"));
     // own process group so a ctrl-c meant for burner doesn't hit the VM first.
     // firecracker never sees the caller's terminal, even for a shell: burner relays it
@@ -2226,6 +2262,18 @@ fn stale_image_warning(img: &str, proto: u32, shell: bool) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_guests_words_are_escaped_and_named() {
+        assert_eq!(
+            problem_line("a\\b \u{202e}c", true),
+            "burner: guest init said: a\\x5cb \\u{202e}c\n"
+        );
+        assert_eq!(
+            problem_line("result has x twice", false),
+            "burner: result has x twice\n"
+        );
+    }
+
     /// a run's console as stream leaves it: (stdout shown, stderr shown,
     /// frames cut, the reach)
     fn shown(o: Outcome, out: u64, err: u64, cut: u64, reach: Option<Reach>) -> Live {
@@ -2714,5 +2762,40 @@ mod tests {
         );
         let full: Vec<Vm> = cfg.vm_uids().map(|u| vm(Some(u))).collect();
         assert_eq!(free_uid(&cfg, &full), None);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn bin_has_to_be_roots_alone() {
+        // /tmp is world writable, so the tree lives in the checkout
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target")
+            .join(format!("burner-bin-{}", crate::sys::random_hex(6).unwrap()));
+        let rel = root.join("fc/v1");
+        fs::create_dir_all(&rel).unwrap();
+        for f in ["jailer", "firecracker"] {
+            fs::write(rel.join(f), b"").unwrap();
+        }
+        symlink("fc/v1", root.join("bin")).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.root = root.clone();
+        let set =
+            |p: &std::path::Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        let mut seen = Vec::new();
+        for (dir, jailer) in [(0o755, 0o755), (0o757, 0o755), (0o755, 0o757)] {
+            set(&root, dir);
+            set(&rel.join("jailer"), jailer);
+            seen.push(super::trusted_bin(&cfg).is_ok());
+        }
+        set(&root, 0o755);
+        fs::remove_file(rel.join("firecracker")).unwrap();
+        seen.push(super::trusted_bin(&cfg).is_ok());
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(seen, [true, false, false, false]);
     }
 }

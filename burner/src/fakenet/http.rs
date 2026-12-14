@@ -51,7 +51,7 @@ enum St {
     Chunk(u64),
     ChunkEnd,
     /// chunked: trailers to the empty line
-    Trailer,
+    Trailer(usize),
     /// past the last request burner reads (the 16th, or one that asked to
     /// close): what else comes is kept, its start, for the log at the end
     Over,
@@ -246,7 +246,7 @@ impl Http {
                         .and_then(|h| u64::from_str_radix(h.trim(), 16).ok());
                     self.buf.drain(..took);
                     match size {
-                        Some(0) => self.st = St::Trailer,
+                        Some(0) => self.st = St::Trailer(0),
                         Some(n) => self.st = St::Chunk(n),
                         None => {
                             self.bad(&mut out);
@@ -277,7 +277,7 @@ impl Http {
                     }
                     self.st = St::ChunkSize;
                 }
-                St::Trailer => {
+                St::Trailer(read) => {
                     let Ok(l) = line_at_most(&self.buf, HEAD_MAX) else {
                         self.bad(&mut out);
                         break;
@@ -287,6 +287,11 @@ impl Http {
                     self.buf.drain(..took);
                     if empty {
                         self.finish(&mut out);
+                    } else if read + took > HEAD_MAX {
+                        self.bad(&mut out);
+                        break;
+                    } else {
+                        self.st = St::Trailer(read + took);
                     }
                 }
             }
@@ -505,6 +510,21 @@ mod tests {
         let mut h = Http::default();
         let r = h.feed(b);
         (r.done, r.close)
+    }
+
+    #[test]
+    fn trailers_have_a_total_cap() {
+        let mut h = Http::default();
+        let mut r =
+            h.feed(b"POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n");
+        let mut sent = 0;
+        while !r.close && sent < 4 * HEAD_MAX {
+            let line = b"X: y\r\n";
+            r = h.feed(line);
+            sent += line.len();
+        }
+        assert!(r.close, "{sent} bytes of trailers went on");
+        assert!(sent > HEAD_MAX && sent <= HEAD_MAX + 16, "{sent}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! `burner run --expose PORT`: one port in the VM, reached from this host's
 //! loopback for as long as the run lives. burner run listens on 127.0.0.1
-//! on a port the kernel picks and connects each caller through to the VM:
+//! and ::1 on a port the kernel picks and connects each caller through to the VM:
 //! on linux straight to the guest over its tap, from the tap's gateway
 //! address, on a mac through macnet, which opens the connection inside the
 //! VM's network. the VM gets no new reach: nothing here lets it start a
@@ -138,10 +138,13 @@ pub struct Forward {
     stop: Arc<AtomicBool>,
     /// a handle on every connection through it, to close them with it
     open: Open,
+    #[cfg(test)]
+    busy: Arc<AtomicUsize>,
     accept: Option<JoinHandle<()>>,
 }
 
-type Open = Arc<Mutex<HashMap<u64, TcpStream>>>;
+/// each with whether it has named the secret yet
+type Open = Arc<Mutex<HashMap<u64, (TcpStream, bool)>>>;
 
 impl Forward {
     /// the host name a request has to carry, with its port
@@ -172,7 +175,7 @@ fn host_name(token: &str, port: u16) -> String {
 impl Drop for Forward {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        for (_, s) in self.open.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+        for (_, (s, _)) in self.open.lock().unwrap_or_else(|e| e.into_inner()).drain() {
             let _ = s.shutdown(Shutdown::Both);
         }
         if let Some(t) = self.accept.take() {
@@ -328,55 +331,113 @@ pub fn new_token() -> io::Result<String> {
     crate::sys::random_hex(TOKEN_HEX / 2)
 }
 
-/// listen on 127.0.0.1, a port the kernel picks, and pass every connection
-/// whose first request names the forward's host on to `connect`
+/// 127.0.0.1 and ::1 on one port the kernel picks: TOKEN.localhost names
+/// both, and a client may try either, so a local process mustn't be able
+/// to hold the one burner didn't. a host with no ::1 has nothing to hold
+fn listeners() -> io::Result<Vec<TcpListener>> {
+    for _ in 0..16 {
+        let v4 = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = v4.local_addr()?.port();
+        match TcpListener::bind(("::1", port)) {
+            Ok(v6) => return Ok(vec![v4, v6]),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(e) if e.raw_os_error() == Some(libc::EADDRNOTAVAIL) => return Ok(vec![v4]),
+            Err(e) if e.raw_os_error() == Some(libc::EAFNOSUPPORT) => return Ok(vec![v4]),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "no port free on both 127.0.0.1 and ::1",
+    ))
+}
+
+/// listen on 127.0.0.1 and ::1, a port the kernel picks, and pass every
+/// connection whose first request names the forward's host on to `connect`
 pub fn start(vm: u16, connect: Connect) -> io::Result<Forward> {
     let token = new_token()?;
-    let l = TcpListener::bind(("127.0.0.1", 0))?;
-    l.set_nonblocking(true)?;
-    let local = l.local_addr()?.port();
+    let ls = listeners()?;
+    for l in &ls {
+        l.set_nonblocking(true)?;
+    }
+    let local = ls[0].local_addr()?.port();
     let want = host_name(&token, local);
     let stop = Arc::new(AtomicBool::new(false));
     let open: Open = Arc::new(Mutex::new(HashMap::new()));
     let busy = Arc::new(AtomicUsize::new(0));
+    #[cfg(test)]
+    let counted = busy.clone();
     let (st, op) = (stop.clone(), open.clone());
     let accept = std::thread::spawn(move || {
         let mut next = 0u64;
         while !st.load(Ordering::SeqCst) {
-            let mut p = libc::pollfd {
-                fd: l.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: poll on one pollfd we own
-            unsafe { libc::poll(&mut p, 1, 200) };
-            let Ok((c, _)) = l.accept() else { continue };
-            if busy.load(Ordering::SeqCst) >= CONNS {
-                let _ = (&c).write_all(&answer(
-                    "503 Service Unavailable",
-                    "burner: too many connections through this forward\n",
-                ));
-                continue;
+            let mut p: Vec<libc::pollfd> = ls
+                .iter()
+                .map(|l| libc::pollfd {
+                    fd: l.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                })
+                .collect();
+            // SAFETY: poll on pollfds of listeners we own
+            unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, 200) };
+            for l in &ls {
+                let Ok((c, _)) = l.accept() else { continue };
+                let full = || {
+                    let _ = (&c).write_all(&answer(
+                        "503 Service Unavailable",
+                        "burner: too many connections through this forward\n",
+                    ));
+                };
+                // a caller that hasn't named the secret yet gives up its
+                // place to a new one: the oldest of them goes, and the new
+                // one waits for its worker to end, so there are never more
+                // than CONNS
+                if busy.load(Ordering::SeqCst) >= CONNS {
+                    let idle = {
+                        let mut o = op.lock().unwrap_or_else(|e| e.into_inner());
+                        let id = o.iter().filter(|(_, (_, ok))| !ok).map(|(i, _)| *i).min();
+                        id.and_then(|i| o.remove(&i))
+                    };
+                    let Some((old, _)) = idle else {
+                        full();
+                        continue;
+                    };
+                    let _ = old.shutdown(Shutdown::Both);
+                    let up = Instant::now() + Duration::from_secs(1);
+                    while busy.load(Ordering::SeqCst) >= CONNS && Instant::now() < up {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    if busy.load(Ordering::SeqCst) >= CONNS {
+                        full();
+                        continue;
+                    }
+                }
+                let Ok(keep) = c.try_clone() else { continue };
+                next += 1;
+                let id = next;
+                op.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, (keep, false));
+                busy.fetch_add(1, Ordering::SeqCst);
+                let (want, connect, st) = (want.clone(), connect.clone(), st.clone());
+                let (b2, op2) = (busy.clone(), op.clone());
+                let worker = std::thread::Builder::new().spawn(move || {
+                    let named = || {
+                        if let Some(e) = op2.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id)
+                        {
+                            e.1 = true;
+                        }
+                    };
+                    let _ = serve(c, &want, &connect, &st, &named);
+                    op2.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                    b2.fetch_sub(1, Ordering::SeqCst);
+                });
+                if worker.is_err() {
+                    op.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                    busy.fetch_sub(1, Ordering::SeqCst);
+                }
             }
-            let Ok(keep) = c.try_clone() else { continue };
-            next += 1;
-            let id = next;
-            op.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id, keep);
-            busy.fetch_add(1, Ordering::SeqCst);
-            let (want, connect, busy, st, op) = (
-                want.clone(),
-                connect.clone(),
-                busy.clone(),
-                st.clone(),
-                op.clone(),
-            );
-            std::thread::spawn(move || {
-                let _ = serve(c, &want, &connect, &st);
-                op.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                busy.fetch_sub(1, Ordering::SeqCst);
-            });
         }
     });
     Ok(Forward {
@@ -385,12 +446,20 @@ pub fn start(vm: u16, connect: Connect) -> io::Result<Forward> {
         token,
         stop,
         open,
+        #[cfg(test)]
+        busy: counted,
         accept: Some(accept),
     })
 }
 
 /// one caller: its first request's head, checked, then both ways as it is
-fn serve(c: TcpStream, want: &str, connect: &Connect, stop: &AtomicBool) -> io::Result<()> {
+fn serve(
+    c: TcpStream,
+    want: &str,
+    connect: &Connect,
+    stop: &AtomicBool,
+    named: &dyn Fn(),
+) -> io::Result<()> {
     c.set_nonblocking(false)?;
     let _ = c.set_nodelay(true);
     let deadline = Instant::now() + HEAD_WAIT;
@@ -417,6 +486,7 @@ fn serve(c: TcpStream, want: &str, connect: &Connect, stop: &AtomicBool) -> io::
             Head::Ok => break,
         }
     }
+    named();
     c.set_read_timeout(None)?;
     let mut vm = match connect() {
         Ok(v) => v,
@@ -598,6 +668,87 @@ mod tests {
             .peer_addr()
             .unwrap();
         assert!(addr.ip().is_loopback());
+    }
+
+    #[test]
+    fn the_secret_is_held_on_both_loopbacks() {
+        // a host with no ::1 has nothing for anyone to hold
+        if let Err(e) = TcpListener::bind("[::1]:0") {
+            assert!(
+                matches!(
+                    e.raw_os_error(),
+                    Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT)
+                ),
+                "{e}"
+            );
+            return;
+        }
+        let connect: Connect = Arc::new(|| Err(io::Error::from(io::ErrorKind::ConnectionRefused)));
+        let f = start(80, connect).unwrap();
+        let mut c = TcpStream::connect(("::1", f.local)).expect("nothing listens on [::1]");
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut s = String::new();
+        let _ = c.read_to_string(&mut s);
+        assert!(s.starts_with("HTTP/1.1 403"), "{s}");
+    }
+
+    #[test]
+    fn silent_callers_can_not_fill_the_forward() {
+        let (vm_port, vm) = echo_vm();
+        let connect: Connect = Arc::new(move || {
+            Ok(Box::new(TcpStream::connect(("127.0.0.1", vm_port))?) as Box<dyn Duplex>)
+        });
+        let f = start(80, connect).unwrap();
+        let idle: Vec<TcpStream> = (0..CONNS + 8)
+            .map(|_| TcpStream::connect(("127.0.0.1", f.local)).unwrap())
+            .collect();
+        let up = Instant::now() + Duration::from_secs(10);
+        while f.busy.load(Ordering::SeqCst) < CONNS && Instant::now() < up {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let r = ask(f.local, &f.host());
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        vm.join().unwrap();
+        drop(idle);
+    }
+
+    #[test]
+    fn evicting_never_runs_past_the_worker_limit() {
+        let connect: Connect = Arc::new(|| Err(io::Error::from(io::ErrorKind::ConnectionRefused)));
+        let f = start(80, connect).unwrap();
+        let mut held: Vec<TcpStream> = Vec::new();
+        for _ in 0..CONNS {
+            held.push(TcpStream::connect(("127.0.0.1", f.local)).unwrap());
+        }
+        let up = Instant::now() + Duration::from_secs(10);
+        while f.busy.load(Ordering::SeqCst) < CONNS && Instant::now() < up {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (busy, stop, top) = (
+            f.busy.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let seen = {
+            let (busy, stop, top) = (busy.clone(), stop.clone(), top.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    top.fetch_max(busy.load(Ordering::SeqCst), Ordering::SeqCst);
+                }
+            })
+        };
+        for _ in 0..600 {
+            held.push(TcpStream::connect(("127.0.0.1", f.local)).unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::SeqCst);
+        seen.join().unwrap();
+        assert!(
+            top.load(Ordering::SeqCst) <= CONNS,
+            "{}",
+            top.load(Ordering::SeqCst)
+        );
     }
 
     #[test]

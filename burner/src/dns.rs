@@ -421,6 +421,197 @@ pub fn answer_for_guest(b: &[u8], ticket: u16, q: &Question, max: usize) -> Opti
     Some(v)
 }
 
+/// what an upstream's answer comes to with the addresses `bad` names taken
+/// out of every section
+#[derive(Debug, PartialEq, Eq)]
+pub enum Scrub {
+    /// nothing was taken out
+    Clean,
+    /// the same answer without those records, names written whole
+    Stripped(Vec<u8>),
+    /// every address in the answer section went: no name left to give
+    Empty,
+}
+
+const MAX_SCRUB_RECORDS: usize = 512;
+
+/// the name at `start` as wire bytes with no compression, and how many
+/// bytes it took where it started
+fn wire_name(b: &[u8], start: usize) -> R<(Vec<u8>, usize)> {
+    let (mut at, mut used, mut hops) = (start, None, 0);
+    let mut out = Vec::new();
+    loop {
+        let len = *b.get(at).ok_or(Malformed("cut off"))? as usize;
+        match len & 0xc0 {
+            0xc0 => {
+                let ptr = (u16_at(b, at)? & 0x3fff) as usize;
+                hops += 1;
+                if ptr >= at || hops > MAX_HOPS {
+                    return Err(Malformed("a bad compression pointer"));
+                }
+                if used.is_none() {
+                    used = Some(at + 2 - start);
+                }
+                at = ptr;
+                continue;
+            }
+            0 => {}
+            _ => return Err(Malformed("an odd label type")),
+        }
+        if len == 0 {
+            out.push(0);
+            break;
+        }
+        if len > MAX_LABEL {
+            return Err(Malformed("a label over 63 bytes"));
+        }
+        out.extend(b.get(at..at + 1 + len).ok_or(Malformed("cut off"))?);
+        if out.len() >= MAX_NAME {
+            return Err(Malformed("a name over 255 bytes"));
+        }
+        at += 1 + len;
+    }
+    Ok((out, used.unwrap_or_else(|| at + 1 - start)))
+}
+
+/// the types from before RFC 3597, whose names a server may have compressed
+/// and that whole_record doesn't know how to write
+const OLD_NAMED: [u16; 13] = [3, 4, 7, 8, 9, 14, 17, 18, 21, 24, 26, 30, 36];
+
+/// one record with its names written whole, so what's taken out before it
+/// can't leave a pointer pointing at the wrong place. every other type's data
+/// has no compressed names (RFC 3597) and goes as it is. Err for one of
+/// the old types it can't rewrite
+fn whole_record(b: &[u8], at: usize, n: usize, rtype: u16, rd: usize, rdlen: usize) -> R<Vec<u8>> {
+    let mut v = wire_name(b, at)?.0;
+    v.extend(b.get(at + n..at + n + 8).ok_or(Malformed("cut off"))?);
+    let data = &b[rd..rd + rdlen];
+    let mut r = Vec::new();
+    match rtype {
+        1 | 16 | 28 | 33 | 41 => r.extend(data),
+        2 | 5 | 12 | 39 => {
+            let (w, c) = wire_name(b, rd)?;
+            if c > rdlen {
+                return Err(Malformed("a name past its record"));
+            }
+            r = w;
+        }
+        15 => {
+            if rdlen < 3 {
+                return Err(Malformed("a name past its record"));
+            }
+            let (w, c) = wire_name(b, rd + 2)?;
+            if c + 2 > rdlen {
+                return Err(Malformed("a name past its record"));
+            }
+            r.extend(&data[..2]);
+            r.extend(w);
+        }
+        6 => {
+            let (m, c1) = wire_name(b, rd)?;
+            let (rn, c2) = wire_name(b, rd + c1)?;
+            if rdlen != c1 + c2 + 20 {
+                return Err(Malformed("an SOA that isn't one"));
+            }
+            r.extend(m);
+            r.extend(rn);
+            r.extend(&data[c1 + c2..]);
+        }
+        t if OLD_NAMED.contains(&t) => return Err(Malformed("a record type it can't rewrite")),
+        _ => r.extend(data),
+    }
+    v.extend((r.len() as u16).to_be_bytes());
+    v.extend(r);
+    Ok(v)
+}
+
+/// an upstream's answer with every A and AAAA record `bad` says yes to taken
+/// out, in the answer, authority and additional sections. what's left keeps
+/// its order. when that was every address of the answer section, it's Empty:
+/// a CNAME chain that ended in them leads nowhere. Err for a message that
+/// doesn't walk whole
+pub fn scrub(b: &[u8], bad: &dyn Fn(std::net::IpAddr) -> bool) -> R<Scrub> {
+    let (_, _, _, q_end) = question(b, true)?;
+    let counts = [u16_at(b, 6)?, u16_at(b, 8)?, u16_at(b, 10)?].map(usize::from);
+    if counts.iter().sum::<usize>() > MAX_SCRUB_RECORDS {
+        return Err(Malformed("too many records"));
+    }
+    struct Rec {
+        section: usize,
+        at: usize,
+        n: usize,
+        rtype: u16,
+        rd: usize,
+        rdlen: usize,
+        gone: bool,
+    }
+    let mut recs = Vec::new();
+    let mut at = q_end;
+    let (mut any, mut answer_addr_left, mut answer_addr_gone) = (false, false, false);
+    for (section, &count) in counts.iter().enumerate() {
+        for _ in 0..count {
+            let (_, n) = name(b, at)?;
+            let rtype = u16_at(b, at + n)?;
+            let rdlen = u16_at(b, at + n + 8)? as usize;
+            let rd = at + n + 10;
+            let data = b.get(rd..rd + rdlen).ok_or(Malformed("cut off"))?;
+            let ip = match (rtype, rdlen) {
+                (1, 4) => Some(std::net::IpAddr::from([data[0], data[1], data[2], data[3]])),
+                (28, 16) => {
+                    let mut o = [0u8; 16];
+                    o.copy_from_slice(data);
+                    Some(std::net::IpAddr::from(o))
+                }
+                _ => None,
+            };
+            let gone = ip.is_some_and(bad);
+            if ip.is_some() && section == 0 {
+                if gone {
+                    answer_addr_gone = true;
+                } else {
+                    answer_addr_left = true;
+                }
+            }
+            any |= gone;
+            recs.push(Rec {
+                section,
+                at,
+                n,
+                rtype,
+                rd,
+                rdlen,
+                gone,
+            });
+            at = rd + rdlen;
+        }
+    }
+    if !any {
+        return Ok(Scrub::Clean);
+    }
+    if answer_addr_gone && !answer_addr_left {
+        return Ok(Scrub::Empty);
+    }
+    let mut body = Vec::new();
+    let mut kept = [0u16; 3];
+    for r in recs.iter().filter(|r| !r.gone) {
+        body.extend(whole_record(b, r.at, r.n, r.rtype, r.rd, r.rdlen)?);
+        kept[r.section] += 1;
+    }
+    let mut v = b[..HEADER].to_vec();
+    // what's left isn't what the signatures were made over
+    v[3] &= !0x20;
+    v[4..6].copy_from_slice(&1u16.to_be_bytes());
+    for (i, k) in kept.iter().enumerate() {
+        v[6 + 2 * i..8 + 2 * i].copy_from_slice(&k.to_be_bytes());
+    }
+    v.extend(&b[HEADER..q_end]);
+    v.extend(body);
+    if v.len() > 65535 {
+        return Err(Malformed("too long"));
+    }
+    Ok(Scrub::Stripped(v))
+}
+
 /// a kept answer served `secs` after it came: each record's ttl less
 /// `secs`, never under 0, and an authority SOA's minimum too, since a
 /// negative answer lives for the lower of the two. OPT's ttl field is its
@@ -895,5 +1086,177 @@ pub(crate) mod tests {
         assert!(!shown_name_ok("a\nb"));
         assert!(!shown_name_ok("\u{1b}[31m"));
         assert!(!shown_name_ok(""));
+    }
+
+    /// a record for `reply`
+    pub(crate) enum Rr<'a> {
+        A([u8; 4]),
+        Aaaa(&'a str),
+        /// the next name in a chain: its owner is the last one's target, its
+        /// target "<label>.<the question>" with a pointer for the rest
+        Cname(&'a str),
+        /// a type and its data as they are
+        Raw(u16, &'a [u8]),
+    }
+
+    /// a response to `name` A with the three sections, names compressed the
+    /// way servers do it
+    pub(crate) fn reply(id: u16, name: &str, an: &[Rr], ns: &[Rr], ar: &[Rr]) -> Vec<u8> {
+        let mut v = query(id, name, 1);
+        v[2] = 0x81;
+        v[3] = 0x80;
+        for (i, s) in [an, ns, ar].iter().enumerate() {
+            v[6 + 2 * i..8 + 2 * i].copy_from_slice(&(s.len() as u16).to_be_bytes());
+        }
+        let mut owner = 12u16;
+        for r in an.iter().chain(ns).chain(ar) {
+            v.extend((0xc000 | owner).to_be_bytes());
+            match r {
+                Rr::A(ip) => {
+                    v.extend([0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                    v.extend(ip);
+                }
+                Rr::Aaaa(a) => {
+                    v.extend([0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
+                    v.extend(a.parse::<Ipv6Addr>().unwrap().octets());
+                }
+                Rr::Raw(t, d) => {
+                    v.extend(t.to_be_bytes());
+                    v.extend([0, 1, 0, 0, 0, 60]);
+                    v.extend((d.len() as u16).to_be_bytes());
+                    v.extend(*d);
+                }
+                Rr::Cname(l) => {
+                    v.extend([0, 5, 0, 1, 0, 0, 0, 60]);
+                    v.extend((l.len() as u16 + 3).to_be_bytes());
+                    owner = v.len() as u16;
+                    v.push(l.len() as u8);
+                    v.extend(l.bytes());
+                    v.extend([0xc0, 12]);
+                }
+            }
+        }
+        v
+    }
+
+    fn private4(ip: std::net::IpAddr) -> bool {
+        matches!(ip, std::net::IpAddr::V4(a) if a.octets()[0] == 10)
+    }
+
+    #[test]
+    fn scrub_takes_out_only_what_it_is_told_to() {
+        // nothing to take out: the answer as it came
+        let a = reply(7, "a.example", &[Rr::A([8, 8, 8, 8])], &[], &[]);
+        assert_eq!(scrub(&a, &private4), Ok(Scrub::Clean));
+        // every address of the answer gone: no answer left
+        let a = reply(
+            7,
+            "a.example",
+            &[Rr::A([10, 0, 0, 1]), Rr::A([10, 0, 0, 2])],
+            &[],
+            &[],
+        );
+        assert_eq!(scrub(&a, &private4), Ok(Scrub::Empty));
+        // a chain that ends in one
+        let a = reply(
+            7,
+            "a.example",
+            &[Rr::Cname("x"), Rr::A([10, 0, 0, 1])],
+            &[],
+            &[],
+        );
+        assert_eq!(scrub(&a, &private4), Ok(Scrub::Empty));
+        // some left: the public ones, the cname chain after a removed record
+        // still points where it did
+        let a = reply(
+            7,
+            "a.example",
+            &[
+                Rr::A([10, 0, 0, 1]),
+                Rr::Cname("x"),
+                Rr::A([8, 8, 8, 8]),
+                Rr::Cname("y"),
+                Rr::A([10, 0, 0, 2]),
+            ],
+            &[],
+            &[],
+        );
+        let Ok(Scrub::Stripped(v)) = scrub(&a, &private4) else {
+            panic!()
+        };
+        let r = parse_response(&v).unwrap();
+        assert_eq!(
+            r.records,
+            [
+                Data::Cname("x.a.example".into()),
+                Data::A(Ipv4Addr::new(8, 8, 8, 8)),
+                Data::Cname("y.a.example".into()),
+            ]
+        );
+        assert_eq!((r.id, r.rcode, r.name.as_str()), (7, 0, "a.example"));
+        // and what's left walks whole
+        assert_eq!(scrub(&v, &|_| false), Ok(Scrub::Clean));
+        // an address in the additional section goes without taking the
+        // answer with it
+        let a = reply(
+            7,
+            "a.example",
+            &[Rr::A([8, 8, 8, 8])],
+            &[],
+            &[Rr::A([10, 1, 1, 1])],
+        );
+        let Ok(Scrub::Stripped(v)) = scrub(&a, &private4) else {
+            panic!()
+        };
+        assert_eq!(v[10..12], [0, 0]);
+        assert_eq!(
+            parse_response(&v).unwrap().records,
+            [Data::A(Ipv4Addr::new(8, 8, 8, 8))]
+        );
+        // a message that doesn't walk whole is no answer
+        assert!(scrub(&a[..a.len() - 2], &private4).is_err());
+    }
+
+    #[test]
+    fn scrub_keeps_the_types_it_doesnt_look_into() {
+        // an https record, a txt one and an authenticated answer, with a
+        // private address in the additional section
+        let https = [0, 1, 0, 1, 0, 0, 2, 0, 1, 0xc0, 0x0c];
+        let mut a = reply(
+            7,
+            "a.example",
+            &[
+                Rr::Raw(65, &https),
+                Rr::Raw(16, b"\x03abc"),
+                Rr::A([8, 8, 8, 8]),
+            ],
+            &[],
+            &[Rr::A([10, 1, 1, 1])],
+        );
+        a[3] |= 0x20;
+        let Ok(Scrub::Stripped(v)) = scrub(&a, &private4) else {
+            panic!()
+        };
+        assert_eq!(
+            (v[6..8].to_vec(), v[10..12].to_vec()),
+            (vec![0, 3], vec![0, 0])
+        );
+        assert!(v.windows(https.len()).any(|w| w == https));
+        assert_eq!(
+            v[3] & 0x20,
+            0,
+            "the AD bit stays set on an answer that was changed"
+        );
+        assert_eq!(scrub(&v, &|_| false), Ok(Scrub::Clean));
+        // an old type whose names it can't write over is an error, not an
+        // answer with the record gone
+        let a = reply(
+            7,
+            "a.example",
+            &[Rr::Raw(7, &[0xc0, 12]), Rr::A([8, 8, 8, 8])],
+            &[],
+            &[Rr::A([10, 1, 1, 1])],
+        );
+        assert!(scrub(&a, &private4).is_err());
     }
 }
