@@ -162,10 +162,33 @@ enum Outcome {
 mod tests {
     use super::*;
 
+    /// raises the signals in a process of its own: a handler that isn't
+    /// installed would end the test binary (ctrl-\ dumps core, ctrl-z stops
+    /// it), and the counts would stay behind for the tests that follow
     #[test]
     fn quit_and_stop_end_the_run_like_ctrl_c() {
+        const CHILD: &str = "BURNER_SIGNAL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let me = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(me)
+                .args([
+                    "--exact",
+                    "run::tests::quit_and_stop_end_the_run_like_ctrl_c",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{:?}: {}{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
         interrupted();
-        for sig in [libc::SIGQUIT, libc::SIGTSTP] {
+        for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP] {
             let before = signals();
             // SAFETY: raising a signal that has a handler now
             unsafe { libc::raise(sig) };
