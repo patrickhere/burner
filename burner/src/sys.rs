@@ -126,6 +126,26 @@ pub fn proc_start(pid: u32) -> Option<u64> {
     f.nth(18)?.parse().ok()
 }
 
+/// proc_start that says why it found nothing: Ok(None) when the process is
+/// gone (or a zombie), Err when it could not be looked at, which says nothing
+/// about whether it runs
+#[cfg(target_os = "linux")]
+pub fn proc_start_checked(pid: u32) -> io::Result<Option<u64>> {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(_) => Ok(proc_start(pid)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// macOS can't tell a process that is gone from one it can't look at
+#[cfg(target_os = "macos")]
+pub fn proc_start_checked(pid: u32) -> io::Result<Option<u64>> {
+    Ok(proc_start(pid))
+}
+
 /// a process's start time in microseconds since the epoch, None for a zombie
 #[cfg(target_os = "macos")]
 pub fn proc_start(pid: u32) -> Option<u64> {

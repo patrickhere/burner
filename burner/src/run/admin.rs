@@ -634,14 +634,33 @@ fn wrapper_stuck(v: &ledger::Vm, now: f64) -> bool {
     ) && v.deadline_boot.is_some_and(|d| now > d + 60.0)
 }
 
-/// the run's dir, unless the wrapper that made it still lives: it reads its
-/// result from there
-fn clear_run_dir(cfg: &Config, id: &str) -> bool {
-    let dir = cfg.paths.root.join("run").join(id);
+/// how old a run dir with no readable owner has to be before it is taken for
+/// abandoned. the owner file is written right after the dir is made
+const OWNERLESS_GRACE: u64 = 600;
+
+/// whether nobody can still be using a run dir: its owner is confirmed gone, or
+/// no one can read who owns it and it is old. an owner that is there but can't
+/// be looked at, or a file that is unreadable or malformed in a dir that is
+/// not old, is not taken for a dead one: the wrapper reads its result from
+/// here, also after a partial cleanup has cleared its ledger entry
+fn run_dir_unowned(dir: &Path) -> bool {
     let owner: Option<Ident> = fs::read(dir.join("owner"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
-    if owner.as_ref().is_some_and(Ident::alive) {
+    match owner {
+        Some(o) => o.gone(),
+        None => fs::metadata(dir)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|d| d.as_secs() > OWNERLESS_GRACE),
+    }
+}
+
+/// the run's dir, unless the wrapper that made it may still live
+fn clear_run_dir(cfg: &Config, id: &str) -> bool {
+    let dir = cfg.paths.root.join("run").join(id);
+    if !run_dir_unowned(&dir) {
         return false;
     }
     remove_tree(&dir)
@@ -797,10 +816,7 @@ pub fn reap(cfg: &Config) -> Result<ExitCode> {
         if !valid_id(&name) || known.contains(&name) {
             continue;
         }
-        let owner: Option<Ident> = fs::read(e.path().join("owner"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
-        if owner.as_ref().is_some_and(|o| !o.alive()) || (owner.is_none() && old(&e.path(), 600)) {
+        if run_dir_unowned(&e.path()) {
             remove_tree(&e.path());
         }
     }
@@ -899,8 +915,30 @@ mod tests {
         fs::write(dir.join("owner"), serde_json::to_vec(&Ident::me()).unwrap()).unwrap();
         assert!(!clear_run_dir(&cfg, id));
         assert!(dir.join("result.tar").exists());
-        // no owner left to wait for
+        // an owner file nobody can read is not a dead owner: a fresh dir stays
+        fs::write(dir.join("owner"), b"{not json").unwrap();
+        assert!(!clear_run_dir(&cfg, id));
         fs::remove_file(dir.join("owner")).unwrap();
+        assert!(!clear_run_dir(&cfg, id));
+        assert!(dir.join("result.tar").exists());
+        // old enough, it is abandoned
+        let old = SystemTime::now() - Duration::from_secs(OWNERLESS_GRACE + 60);
+        fs::File::open(&dir).unwrap().set_modified(old).unwrap();
+        assert!(clear_run_dir(&cfg, id));
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_dead_owners_run_dir_goes_at_once() {
+        let cfg = scratch_cfg("deadowner");
+        let id = "burner-0123456789ac";
+        let dir = cfg.paths.root.join("run").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let dead = Ident {
+            boot: "another boot".into(),
+            ..Ident::me()
+        };
+        fs::write(dir.join("owner"), serde_json::to_vec(&dead).unwrap()).unwrap();
         assert!(clear_run_dir(&cfg, id));
         assert!(!dir.exists());
     }
