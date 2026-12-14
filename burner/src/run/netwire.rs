@@ -165,6 +165,89 @@ pub(super) fn wants_ca(net: Mode, shell: bool, proto: u32) -> bool {
     net == Mode::Fake && (!shell || proto >= INIT_CA_PROTO)
 }
 
+/// what stopping the VM from a thread of the log needs: the config for the
+/// ledger and the network, and the run's slot
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct Stopper {
+    cfg: Config,
+    slot: u32,
+}
+
+#[cfg(target_os = "linux")]
+static STOPPER: Mutex<Option<Stopper>> = Mutex::new(None);
+
+/// how far stopping a VM got
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq)]
+enum Stopped {
+    /// everything in its cgroup was signalled
+    Killed,
+    /// that could not be confirmed, so its network was taken away
+    NetDropped,
+    /// neither: it may be running, networked, until the reaper gets to it
+    Unconfirmed,
+}
+
+/// stop a VM whose log or watch failed: mark it cancelled first (the run's own
+/// loop then stops it and its direct child), then kill its cgroup, and when
+/// that cannot be confirmed take its network away, so nothing that keeps
+/// running has one nobody records
+#[cfg(any(target_os = "linux", test))]
+fn stop_with(
+    cancel: impl FnOnce(),
+    kill: impl FnOnce() -> bool,
+    drop_net: impl FnOnce() -> bool,
+) -> Stopped {
+    cancel();
+    if kill() {
+        Stopped::Killed
+    } else if drop_net() {
+        Stopped::NetDropped
+    } else {
+        Stopped::Unconfirmed
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn stop_vm(id: &str) -> Stopped {
+    let st = STOPPER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let got = stop_with(
+        || {
+            if let Some(s) = &st
+                && let Ok(led) = crate::ledger::Ledger::open(&s.cfg.paths.state)
+            {
+                let _ = led.update(id, |x| x.cancel = true);
+            }
+        },
+        || super::admin::kill_cgroup(id),
+        || {
+            st.as_ref()
+                .is_some_and(|s| crate::net::tap_down_for(&s.cfg, s.slot, id))
+        },
+    );
+    match got {
+        Stopped::Killed => {}
+        Stopped::NetDropped => super::admin::log_line(&format!(
+            "{id}: couldn't confirm the VM stopped, its network was taken away"
+        )),
+        Stopped::Unconfirmed => super::admin::log_line(&format!(
+            "{id}: couldn't confirm the VM stopped or take its network away, the reaper retries"
+        )),
+    }
+    got
+}
+
+/// a producer's pipe ended: unless the run is closing it down, that is a
+/// failure under a running VM, and the VM is stopped
+#[cfg(any(target_os = "linux", test))]
+fn producer_gone(stopping: &AtomicBool, died: &AtomicBool, stop: impl FnOnce()) {
+    if !stopping.load(Ordering::SeqCst) {
+        died.store(true, Ordering::SeqCst);
+        stop();
+    }
+}
+
 fn live<T>(f: impl FnOnce(&mut Option<Live>) -> T) -> T {
     let mut g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut g)
@@ -559,7 +642,7 @@ fn watchdog(tap: &str, id: &str, mut w: Watch, l: &Watched) {
             Health::Blind => COUNTS_UNREAD,
         };
         *l.stalled.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
-        super::admin::kill_cgroup(id);
+        stop_vm(id);
         super::admin::log_line(&format!("{id}: {why}"));
         return;
     }
@@ -774,11 +857,10 @@ pub(super) fn start_gateway(
                 last,
                 ready,
                 || {
-                    if !stopping.load(Ordering::SeqCst) {
-                        died.store(true, Ordering::SeqCst);
-                        super::admin::kill_cgroup(&id);
+                    producer_gone(&stopping, &died, || {
+                        stop_vm(&id);
                         super::admin::log_line(&format!("{id}: {GATEWAY_DIED}"));
-                    }
+                    })
                 },
                 true,
             )
@@ -994,6 +1076,10 @@ pub(super) fn start_linux(
     use anyhow::Context;
 
     let s = crate::net::slot(cfg, i)?;
+    *STOPPER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Stopper {
+        cfg: cfg.clone(),
+        slot: i,
+    });
     let model = Model::new(
         cfg,
         mode,
@@ -1058,11 +1144,10 @@ pub(super) fn start_linux(
         );
         std::thread::spawn(move || {
             pump(out, coll, said, last, ready, || {
-                if !stopping.load(Ordering::SeqCst) {
-                    died.store(true, Ordering::SeqCst);
-                    super::admin::kill_cgroup(&id);
+                producer_gone(&stopping, &died, || {
+                    stop_vm(&id);
                     super::admin::log_line(&format!("{id}: {READER_DIED}"));
-                }
+                })
             })
         })
     };
@@ -1310,6 +1395,8 @@ fn counts(cfg: &Config, id: &str) -> Option<crate::netlog::NetCounts> {
 /// after teardown: the run's log, whole. None for a run without a network
 pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
     stop();
+    #[cfg(target_os = "linux")]
+    STOPPER.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut l = live(|l| l.take())?;
     for t in [l.thread.take(), l.watch.take(), l.gw_thread.take()]
         .into_iter()
@@ -1777,6 +1864,54 @@ mod tests {
         // the producer's own word, kept apart from numbering gaps
         assert_eq!(said.load(Ordering::SeqCst), 4);
     }
+    #[test]
+    fn a_log_failure_marks_the_run_then_kills_and_only_then_drops_the_network() {
+        use std::cell::RefCell;
+        let order = RefCell::new(Vec::new());
+        let step = |name: &'static str, ok: bool| {
+            let order = &order;
+            move || {
+                order.borrow_mut().push(name);
+                ok
+            }
+        };
+        let cancel = {
+            let o = &order;
+            move || o.borrow_mut().push("cancel")
+        };
+        // the kill worked: the network is left to teardown
+        assert_eq!(
+            stop_with(cancel, step("kill", true), step("net", true)),
+            Stopped::Killed
+        );
+        assert_eq!(*order.borrow(), ["cancel", "kill"]);
+        order.borrow_mut().clear();
+        // the kill could not be confirmed: the network goes
+        let cancel = {
+            let o = &order;
+            move || o.borrow_mut().push("cancel")
+        };
+        assert_eq!(
+            stop_with(cancel, step("kill", false), step("net", true)),
+            Stopped::NetDropped
+        );
+        assert_eq!(*order.borrow(), ["cancel", "kill", "net"]);
+        // and when that fails too, it is said so, not passed off as stopped
+        assert_eq!(stop_with(|| {}, || false, || false), Stopped::Unconfirmed);
+    }
+
+    #[test]
+    fn a_producer_that_ends_under_a_running_vm_stops_it_and_one_being_closed_does_not() {
+        let (stopping, died) = (AtomicBool::new(false), AtomicBool::new(false));
+        let mut stopped = false;
+        producer_gone(&stopping, &died, || stopped = true);
+        assert!(stopped && died.load(Ordering::SeqCst));
+        let (stopping, died) = (AtomicBool::new(true), AtomicBool::new(false));
+        let mut stopped = false;
+        producer_gone(&stopping, &died, || stopped = true);
+        assert!(!stopped && !died.load(Ordering::SeqCst));
+    }
+
     /// a sink that refuses everything
     struct Broken;
     impl std::io::Write for Broken {
