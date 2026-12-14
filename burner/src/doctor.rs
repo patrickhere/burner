@@ -241,11 +241,19 @@ fn cgroups(r: &mut Report) {
     if missing.is_empty() {
         r.line(Level::Ok, "cgroups", "v2 with cpu, memory and pids");
         if cgroup_kill_there(Path::new("/sys/fs/cgroup")) == Some(false) {
-            r.line(
-                Level::Warn,
-                "cgroup.kill",
-                "this kernel has none (it came with 5.14): VMs are stopped pid by pid, so a host process that forks inside a VM's cgroup during the sweep can outlast it",
-            );
+            if pidfd_there() {
+                r.line(
+                    Level::Warn,
+                    "cgroup.kill",
+                    "this kernel has none (it came with 5.14): VMs are stopped pid by pid, through pidfds, so a host process that forks inside a VM's cgroup during the sweep can outlast it",
+                );
+            } else {
+                r.line(
+                    Level::Fail,
+                    "cgroup.kill",
+                    "this kernel has neither cgroup.kill (5.14) nor pidfd_open (5.3), and burner will not signal a bare pid number as root: it can't stop a VM here, use Linux 5.3 or newer (5.14 or newer for cgroup.kill)",
+                );
+            }
         }
     } else {
         r.line(
@@ -254,6 +262,19 @@ fn cgroups(r: &mut Report) {
             format!("v2 is missing controllers: {}", missing.join(", ")),
         );
     }
+}
+
+/// whether the kernel has pidfd_open (Linux 5.3), which the pid by pid stop needs
+fn pidfd_there() -> bool {
+    // SAFETY: a plain syscall on our own pid; the fd, if any, is closed
+    unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0);
+        if fd >= 0 {
+            libc::close(fd as libc::c_int);
+            return true;
+        }
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
 }
 
 /// whether the kernel gives cgroups a cgroup.kill file, the one-write way to

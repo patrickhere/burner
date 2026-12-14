@@ -34,6 +34,8 @@ pub mod guesttext;
 #[doc(hidden)]
 pub mod json;
 #[doc(hidden)]
+pub mod killerr;
+#[doc(hidden)]
 #[cfg(target_os = "macos")]
 pub mod krun;
 #[doc(hidden)]

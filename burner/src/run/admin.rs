@@ -222,12 +222,17 @@ pub fn log_line(msg: &str) {
 }
 
 /// kill what is in the VM's cgroup. a failure is logged: the VM stays marked
-/// and the reaper tries again
-pub(super) fn kill_cgroup(id: &str) {
-    if let Err(e) = cgroup::kill(id) {
-        log_line(&format!(
-            "{id}: couldn't stop everything in its cgroup: {e}"
-        ));
+/// and the reaper tries again. false when it may still be running, for a
+/// caller that has to do something about that
+pub(super) fn kill_cgroup(id: &str) -> bool {
+    match cgroup::kill(id) {
+        Ok(()) => true,
+        Err(e) => {
+            log_line(&format!(
+                "{id}: couldn't stop everything in its cgroup: {e}"
+            ));
+            false
+        }
     }
 }
 
