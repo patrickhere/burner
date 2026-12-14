@@ -161,7 +161,7 @@ fn run(
 
 fn stop(child: &mut Child, name: &str) {
     let _ = child.kill();
-    cgroup::kill(name);
+    super::admin::kill_cgroup(name);
     let _ = child.wait();
 }
 
@@ -170,7 +170,7 @@ fn stop(child: &mut Child, name: &str) {
 fn cleanup(cfg: &Config, name: &str) {
     #[cfg(target_os = "linux")]
     {
-        cgroup::kill(name);
+        super::admin::kill_cgroup(name);
         let end = Instant::now() + Duration::from_secs(10);
         while cgroup::populated(name) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(100));
@@ -278,7 +278,7 @@ fn launch_vm(
     fs::create_dir(&dir)?;
     let bin = launch::trusted_bin(cfg)?;
     let mut jailer = Command::new(bin.join("jailer"));
-    jailer.process_group(0);
+    sys::own_session(&mut jailer);
     let me = std::process::id() as libc::pid_t;
     // SAFETY: join_from_child only makes plain syscalls
     unsafe {

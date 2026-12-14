@@ -126,6 +126,26 @@ pub fn proc_start(pid: u32) -> Option<u64> {
     f.nth(18)?.parse().ok()
 }
 
+/// proc_start that says why it found nothing: Ok(None) when the process is
+/// gone (or a zombie), Err when it could not be looked at, which says nothing
+/// about whether it runs
+#[cfg(target_os = "linux")]
+pub fn proc_start_checked(pid: u32) -> io::Result<Option<u64>> {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(_) => Ok(proc_start(pid)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// macOS can't tell a process that is gone from one it can't look at
+#[cfg(target_os = "macos")]
+pub fn proc_start_checked(pid: u32) -> io::Result<Option<u64>> {
+    Ok(proc_start(pid))
+}
+
 /// a process's start time in microseconds since the epoch, None for a zombie
 #[cfg(target_os = "macos")]
 pub fn proc_start(pid: u32) -> Option<u64> {
@@ -235,6 +255,21 @@ pub fn spawn(cmd: &mut Command) -> io::Result<std::process::Child> {
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     cmd.spawn()
+}
+
+/// the child leads a session of its own: out of the caller's terminal group, so
+/// ctrl-c, ctrl-z and ctrl-\\ reach burner alone, and with no controlling terminal
+pub fn own_session(cmd: &mut Command) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async-signal-safe
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
+    }
 }
 
 /// Command::output through spawn: stdin null, stdout and stderr captured, as
@@ -1014,6 +1049,26 @@ pub fn private_dir(path: &std::path::Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
+/// a new private directory for a test. never an existing one, so nothing a test
+/// hands to code that runs as root was there before the test made it
+#[cfg(test)]
+pub fn test_dir(name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    for n in 0..100 {
+        let d =
+            std::env::temp_dir().join(format!("burner-{name}-{}-{nanos}-{n}", std::process::id()));
+        match fs::DirBuilder::new().mode(0o700).create(&d) {
+            Ok(()) => return d,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("{}: {e}", d.display()),
+        }
+    }
+    panic!("no free test dir name");
+}
+
 #[cfg(target_os = "macos")]
 mod iokit {
     use std::ffi::{c_char, c_void};
@@ -1093,6 +1148,19 @@ impl Drop for Awake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_session_leaves_the_callers() {
+        let mut cmd = Command::new("sleep");
+        let mut child = spawn(own_session(cmd.arg("30"))).unwrap();
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: getsid(2) of our own child, not yet waited for
+        let (sid, ours) = unsafe { (libc::getsid(pid), libc::getsid(0)) };
+        child.kill().unwrap();
+        let _ = child.wait();
+        assert_eq!(sid, pid);
+        assert_ne!(sid, ours);
+    }
 
     #[test]
     fn hang_ups() {

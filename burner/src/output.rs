@@ -847,6 +847,13 @@ fn sgr(params: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// a give_up for waiting on a sink once the VM is gone: stops at `until` as
+/// well as when `also` does, so a terminal or pipe that never reads again
+/// can't hold the run's exit forever
+pub fn or_by(until: Instant, also: impl Fn() -> bool) -> impl Fn() -> bool {
+    move || Instant::now() >= until || also()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -953,6 +960,31 @@ mod tests {
         let want = [&b"\x1b[?1049h"[..], &shown(b"\x1b[?1049h").reset()].concat();
         assert_eq!(*got.lock().unwrap(), want);
         assert!(want.ends_with(&[&b"\x1b[?1049l"[..], &Screen::default().reset()].concat()));
+    }
+
+    #[test]
+    fn a_sink_that_never_reads_is_waited_for_only_until_the_deadline() {
+        // the writer blocks on its first write and is never let through
+        let (_go, wait) = mpsc::channel();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let o = Out::to(
+            Box::new(Stalled(wait, got)),
+            false,
+            Some(Arc::new(Mutex::new(Screen::default()))),
+        );
+        o.put(b"stuck\r\n", None);
+        std::thread::sleep(Duration::from_millis(50));
+        o.finish_reset();
+        let t = Instant::now();
+        o.wait_last(or_by(Instant::now() + Duration::from_millis(200), || false));
+        o.settle(or_by(Instant::now() + Duration::from_millis(200), || false));
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(200), "{took:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        // and a signal still cuts it short before the deadline
+        let t = Instant::now();
+        o.wait_last(or_by(Instant::now() + Duration::from_secs(60), || true));
+        assert!(t.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

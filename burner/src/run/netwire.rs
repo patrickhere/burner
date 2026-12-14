@@ -9,7 +9,8 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::Ipv4Addr;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -109,10 +110,30 @@ pub(super) fn notices(on: bool) {
     NOTICES.store(on, Ordering::SeqCst);
 }
 
-/// the rate notice, once, when the collector has one to give
+/// the rate notice, once, when the collector has one to give. this runs with
+/// the collector's lock held, so it only queues the line: a thread of its own
+/// writes it. a stderr that blocks stalls that thread and nothing else, and a
+/// queue that is full drops the line (there is one notice a run)
 fn notice(c: &mut Collector) {
     if c.rate_notice() && NOTICES.load(Ordering::SeqCst) {
-        eprintln!("{}", crate::netlog::RATE_NOTICE);
+        static OUT: OnceLock<SyncSender<&'static str>> = OnceLock::new();
+        let tx = OUT.get_or_init(|| {
+            let (tx, rx) = sync_channel(NOTICE_QUEUE);
+            std::thread::spawn(move || write_notices(rx, &mut std::io::stderr()));
+            tx
+        });
+        let _ = tx.try_send(crate::netlog::RATE_NOTICE);
+    }
+}
+
+/// how many notices wait for the writer
+const NOTICE_QUEUE: usize = 4;
+
+/// write what comes in, a line each, until the sender is gone. an error on
+/// the sink ends nothing: the notice is a courtesy, the run goes on
+fn write_notices(rx: Receiver<&'static str>, out: &mut impl std::io::Write) {
+    for line in rx {
+        let _ = writeln!(out, "{line}");
     }
 }
 
@@ -151,6 +172,89 @@ pub(super) const INIT_CA_PROTO: u32 = super::GUEST_PROTO;
 /// that installs it
 pub(super) fn wants_ca(net: Mode, shell: bool, proto: u32) -> bool {
     net == Mode::Fake && (!shell || proto >= INIT_CA_PROTO)
+}
+
+/// what stopping the VM from a thread of the log needs: the config for the
+/// ledger and the network, and the run's slot
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct Stopper {
+    cfg: Config,
+    slot: u32,
+}
+
+#[cfg(target_os = "linux")]
+static STOPPER: Mutex<Option<Stopper>> = Mutex::new(None);
+
+/// how far stopping a VM got
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq)]
+enum Stopped {
+    /// everything in its cgroup was signalled
+    Killed,
+    /// that could not be confirmed, so its network was taken away
+    NetDropped,
+    /// neither: it may be running, networked, until the reaper gets to it
+    Unconfirmed,
+}
+
+/// stop a VM whose log or watch failed: mark it cancelled first (the run's own
+/// loop then stops it and its direct child), then kill its cgroup, and when
+/// that cannot be confirmed take its network away, so nothing that keeps
+/// running has one nobody records
+#[cfg(any(target_os = "linux", test))]
+fn stop_with(
+    cancel: impl FnOnce(),
+    kill: impl FnOnce() -> bool,
+    drop_net: impl FnOnce() -> bool,
+) -> Stopped {
+    cancel();
+    if kill() {
+        Stopped::Killed
+    } else if drop_net() {
+        Stopped::NetDropped
+    } else {
+        Stopped::Unconfirmed
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn stop_vm(id: &str) -> Stopped {
+    let st = STOPPER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let got = stop_with(
+        || {
+            if let Some(s) = &st
+                && let Ok(led) = crate::ledger::Ledger::open(&s.cfg.paths.state)
+            {
+                let _ = led.update(id, |x| x.cancel = true);
+            }
+        },
+        || super::admin::kill_cgroup(id),
+        || {
+            st.as_ref()
+                .is_some_and(|s| crate::net::tap_down_for(&s.cfg, s.slot, id))
+        },
+    );
+    match got {
+        Stopped::Killed => {}
+        Stopped::NetDropped => super::admin::log_line(&format!(
+            "{id}: couldn't confirm the VM stopped, its network was taken away"
+        )),
+        Stopped::Unconfirmed => super::admin::log_line(&format!(
+            "{id}: couldn't confirm the VM stopped or take its network away, the reaper retries"
+        )),
+    }
+    got
+}
+
+/// a producer's pipe ended: unless the run is closing it down, that is a
+/// failure under a running VM, and the VM is stopped
+#[cfg(any(target_os = "linux", test))]
+fn producer_gone(stopping: &AtomicBool, died: &AtomicBool, stop: impl FnOnce()) {
+    if !stopping.load(Ordering::SeqCst) {
+        died.store(true, Ordering::SeqCst);
+        stop();
+    }
 }
 
 fn live<T>(f: impl FnOnce(&mut Option<Live>) -> T) -> T {
@@ -582,7 +686,7 @@ fn watchdog(cfg: &Config, tap: &str, id: &str, mut w: Watch, l: &Watched) {
             Health::Blind => COUNTS_UNREAD,
         };
         *l.stalled.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
-        crate::cgroup::kill(id);
+        stop_vm(id);
         super::admin::log_line(&format!("{id}: {why}"));
         return;
     }
@@ -740,6 +844,8 @@ pub(super) fn start_gateway(
         .current_dir("/")
         .uid(gu)
         .gid(gu);
+    // not in burner's terminal group: a ctrl-c stops the run, not its log
+    crate::sys::own_session(&mut cmd);
     // SAFETY: dup2, setrlimit, prctl and getppid only, all async-signal-safe
     unsafe {
         cmd.pre_exec(move || {
@@ -796,11 +902,10 @@ pub(super) fn start_gateway(
                 last,
                 ready,
                 || {
-                    if !stopping.load(Ordering::SeqCst) {
-                        died.store(true, Ordering::SeqCst);
-                        crate::cgroup::kill(&id);
+                    producer_gone(&stopping, &died, || {
+                        stop_vm(&id);
                         super::admin::log_line(&format!("{id}: {GATEWAY_DIED}"));
-                    }
+                    })
                 },
                 true,
             )
@@ -1016,6 +1121,10 @@ pub(super) fn start_linux(
     use anyhow::Context;
 
     let s = crate::net::slot(cfg, i)?;
+    *STOPPER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Stopper {
+        cfg: cfg.clone(),
+        slot: i,
+    });
     let model = Model::new(
         cfg,
         mode,
@@ -1037,6 +1146,7 @@ pub(super) fn start_linux(
         .current_dir("/")
         .uid(ru)
         .gid(ru);
+    crate::sys::own_session(&mut cmd);
     // SAFETY: setrlimit, prctl and getppid only, all async-signal-safe
     unsafe {
         cmd.pre_exec(move || {
@@ -1079,11 +1189,10 @@ pub(super) fn start_linux(
         );
         std::thread::spawn(move || {
             pump(out, coll, said, last, ready, || {
-                if !stopping.load(Ordering::SeqCst) {
-                    died.store(true, Ordering::SeqCst);
-                    crate::cgroup::kill(&id);
+                producer_gone(&stopping, &died, || {
+                    stop_vm(&id);
                     super::admin::log_line(&format!("{id}: {READER_DIED}"));
-                }
+                })
             })
         })
     };
@@ -1220,7 +1329,9 @@ pub(super) fn stop() {
     else {
         return;
     };
-    stopping.store(true, Ordering::SeqCst);
+    if stopping.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let until = Instant::now() + Duration::from_millis(300);
     while Instant::now() < until {
         let quiet = last
@@ -1329,6 +1440,8 @@ fn counts(cfg: &Config, id: &str) -> Option<crate::netlog::NetCounts> {
 /// after teardown: the run's log, whole. None for a run without a network
 pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
     stop();
+    #[cfg(target_os = "linux")]
+    STOPPER.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut l = live(|l| l.take())?;
     for t in [l.thread.take(), l.watch.take(), l.gw_thread.take()]
         .into_iter()
@@ -1365,6 +1478,43 @@ pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
     log.dns = l.dns_use.take();
     log.fake = l.fake_use.take();
     Some(log)
+}
+
+/// a run's network log with `child` as its reader, for tests of what ends it
+#[cfg(test)]
+pub(super) fn test_live(child: Child) {
+    let cfg = Config::default();
+    let model = Model::new(&cfg, Mode::Web, Platform::Linux, Vec::new());
+    let guest = std::net::Ipv4Addr::new(172, 29, 217, 2);
+    let coll = Collector::new(model, guest, Instant::now());
+    live(|l| {
+        *l = Some(Live {
+            id: "test".into(),
+            mode: Mode::Web,
+            platform: Platform::Linux,
+            started_unix: 0,
+            coll: Arc::new(Mutex::new(Some(coll))),
+            said: Arc::new(AtomicU64::new(0)),
+            last: Arc::new(Mutex::new(Instant::now())),
+            stopping: Arc::new(AtomicBool::new(false)),
+            died: Arc::new(AtomicBool::new(false)),
+            stalled: Arc::new(Mutex::new(None)),
+            child: Some(child),
+            thread: None,
+            watch: None,
+            gw: None,
+            gw_thread: None,
+            gw_died: Arc::new(AtomicBool::new(false)),
+            dns_use: None,
+            fake_use: None,
+        })
+    });
+}
+
+/// what `test_live` left, its reader taken out
+#[cfg(test)]
+pub(super) fn test_take() -> Option<Child> {
+    live(|l| l.take()).and_then(|mut l| l.child.take())
 }
 
 #[cfg(test)]
@@ -1770,5 +1920,86 @@ mod tests {
         assert_eq!(c.lost, 4);
         // the producer's own word, kept apart from numbering gaps
         assert_eq!(said.load(Ordering::SeqCst), 4);
+    }
+    #[test]
+    fn a_log_failure_marks_the_run_then_kills_and_only_then_drops_the_network() {
+        use std::cell::RefCell;
+        let order = RefCell::new(Vec::new());
+        let step = |name: &'static str, ok: bool| {
+            let order = &order;
+            move || {
+                order.borrow_mut().push(name);
+                ok
+            }
+        };
+        let cancel = {
+            let o = &order;
+            move || o.borrow_mut().push("cancel")
+        };
+        // the kill worked: the network is left to teardown
+        assert_eq!(
+            stop_with(cancel, step("kill", true), step("net", true)),
+            Stopped::Killed
+        );
+        assert_eq!(*order.borrow(), ["cancel", "kill"]);
+        order.borrow_mut().clear();
+        // the kill could not be confirmed: the network goes
+        let cancel = {
+            let o = &order;
+            move || o.borrow_mut().push("cancel")
+        };
+        assert_eq!(
+            stop_with(cancel, step("kill", false), step("net", true)),
+            Stopped::NetDropped
+        );
+        assert_eq!(*order.borrow(), ["cancel", "kill", "net"]);
+        // and when that fails too, it is said so, not passed off as stopped
+        assert_eq!(stop_with(|| {}, || false, || false), Stopped::Unconfirmed);
+    }
+
+    #[test]
+    fn a_producer_that_ends_under_a_running_vm_stops_it_and_one_being_closed_does_not() {
+        let (stopping, died) = (AtomicBool::new(false), AtomicBool::new(false));
+        let mut stopped = false;
+        producer_gone(&stopping, &died, || stopped = true);
+        assert!(stopped && died.load(Ordering::SeqCst));
+        let (stopping, died) = (AtomicBool::new(true), AtomicBool::new(false));
+        let mut stopped = false;
+        producer_gone(&stopping, &died, || stopped = true);
+        assert!(!stopped && !died.load(Ordering::SeqCst));
+    }
+
+    /// a sink that refuses everything
+    struct Broken;
+    impl std::io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }
+    }
+
+    #[test]
+    fn a_notice_sink_that_fails_does_not_panic_or_end_the_writer() {
+        let (tx, rx) = sync_channel(NOTICE_QUEUE);
+        tx.send("a").unwrap();
+        tx.send("b").unwrap();
+        drop(tx);
+        // returns once the sender is gone, having tried both
+        write_notices(rx, &mut Broken);
+    }
+
+    #[test]
+    fn a_blocked_notice_sink_never_blocks_the_sender() {
+        let (tx, rx) = sync_channel::<&'static str>(NOTICE_QUEUE);
+        // nobody reads: the writer is stuck on its sink
+        for _ in 0..NOTICE_QUEUE {
+            tx.try_send("x").unwrap();
+        }
+        let t = Instant::now();
+        assert!(tx.try_send("x").is_err());
+        assert!(t.elapsed() < Duration::from_secs(1));
+        drop(rx);
     }
 }

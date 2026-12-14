@@ -106,7 +106,7 @@ pub(super) enum Released {
 /// cgroup is empty and removed take down its tap and delete its jail. the run
 /// dir is left to the caller, the wrapper still reads the result from it
 pub(super) fn release(cfg: &Config, id: &str, slot: Slot, wait: Duration) -> Released {
-    cgroup::kill(id);
+    kill_cgroup(id);
     let end = Instant::now() + wait;
     while cgroup::populated(id) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(100));
@@ -159,7 +159,7 @@ pub fn teardown(cfg: &Config, id: &str, child: Option<&mut Child>) -> bool {
         #[cfg(target_os = "macos")]
         net_last_line(id, c.id());
     }
-    cgroup::kill(id);
+    kill_cgroup(id);
     let end = Instant::now() + Duration::from_secs(15);
     let exited = |c: &mut Option<&mut Child>| {
         c.as_deref_mut()
@@ -178,6 +178,11 @@ pub fn teardown(cfg: &Config, id: &str, child: Option<&mut Child>) -> bool {
     } else {
         Released::Running
     };
+    // the log's reader and the gateway go before the slot and the uid are
+    // free: a run that takes them next binds the same nflog group
+    if released == Released::Done {
+        super::netwire::stop();
+    }
     let Ok(led) = Ledger::open(&cfg.paths.state) else {
         return false;
     };
@@ -214,6 +219,21 @@ pub(super) fn caller_uid() -> String {
 
 pub fn log_line(msg: &str) {
     sys::syslog(msg);
+}
+
+/// kill what is in the VM's cgroup. a failure is logged: the VM stays marked
+/// and the reaper tries again. false when it may still be running, for a
+/// caller that has to do something about that
+pub(super) fn kill_cgroup(id: &str) -> bool {
+    match cgroup::kill(id) {
+        Ok(()) => true,
+        Err(e) => {
+            log_line(&format!(
+                "{id}: couldn't stop everything in its cgroup: {e}"
+            ));
+            false
+        }
+    }
 }
 
 // ---- ls, kill, reap ----
@@ -585,7 +605,7 @@ fn kill_mine(cfg: &Config, tag: Option<&str>) -> Result<ExitCode> {
 /// only gone once its wrapper (or the reaper) has cleaned it up
 fn stop_and_wait(cfg: &Config, ids: &[String]) -> Vec<bool> {
     for id in ids {
-        cgroup::kill(id);
+        kill_cgroup(id);
         log_line(&format!("kill {id}"));
     }
     let mut gone = vec![false; ids.len()];
@@ -614,6 +634,38 @@ fn wrapper_stuck(v: &ledger::Vm, now: f64) -> bool {
     ) && v.deadline_boot.is_some_and(|d| now > d + 60.0)
 }
 
+/// how old a run dir with no readable owner has to be before it is taken for
+/// abandoned. the owner file is written right after the dir is made
+const OWNERLESS_GRACE: u64 = 600;
+
+/// whether nobody can still be using a run dir: its owner is confirmed gone, or
+/// no one can read who owns it and it is old. an owner that is there but can't
+/// be looked at, or a file that is unreadable or malformed in a dir that is
+/// not old, is not taken for a dead one: the wrapper reads its result from
+/// here, also after a partial cleanup has cleared its ledger entry
+fn run_dir_unowned(dir: &Path) -> bool {
+    let owner: Option<Ident> = fs::read(dir.join("owner"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    match owner {
+        Some(o) => o.gone(),
+        None => fs::metadata(dir)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|d| d.as_secs() > OWNERLESS_GRACE),
+    }
+}
+
+/// the run's dir, unless the wrapper that made it may still live
+fn clear_run_dir(cfg: &Config, id: &str) -> bool {
+    let dir = cfg.paths.root.join("run").join(id);
+    if !run_dir_unowned(&dir) {
+        return false;
+    }
+    remove_tree(&dir)
+}
+
 /// run every 30s from a timer: stop VMs past their deadline, clean up after
 /// wrappers that died, keep the network filter current. the ledger lock is only
 /// held for reads and the final deletes, never across subprocesses or file removal
@@ -633,7 +685,7 @@ pub fn reap(cfg: &Config) -> Result<ExitCode> {
             continue;
         }
         if v.deadline_boot.is_some_and(|d| now > d + 5.0) {
-            cgroup::kill(&v.id);
+            kill_cgroup(&v.id);
             // still setting up long past its time: something it ran is stuck
             // read again: the snapshot may be stale and the VM running by now
             let now_v = ledger::peek(&cfg.paths.state, &v.id);
@@ -667,7 +719,7 @@ pub fn reap(cfg: &Config) -> Result<ExitCode> {
         if released == Released::Running {
             continue;
         }
-        let run_gone = remove_tree(&cfg.paths.root.join("run").join(&v.id));
+        let run_gone = clear_run_dir(cfg, &v.id);
         done.push((v.id.clone(), released == Released::Done && run_gone));
     }
     {
@@ -764,10 +816,7 @@ pub fn reap(cfg: &Config) -> Result<ExitCode> {
         if !valid_id(&name) || known.contains(&name) {
             continue;
         }
-        let owner: Option<Ident> = fs::read(e.path().join("owner"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
-        if owner.as_ref().is_some_and(|o| !o.alive()) || (owner.is_none() && old(&e.path(), 600)) {
+        if run_dir_unowned(&e.path()) {
             remove_tree(&e.path());
         }
     }
@@ -802,6 +851,97 @@ pub fn reap(cfg: &Config) -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch_cfg(name: &str) -> Config {
+        let d = crate::sys::test_dir(&format!("adm-{name}"));
+        let mut cfg = Config::default();
+        cfg.paths.state = d.join("state");
+        cfg.paths.root = d.join("root");
+        cfg
+    }
+
+    /// an id no real VM has, for tests whose teardown reaches the host's cgroups
+    #[cfg(target_os = "linux")]
+    fn own_id() -> String {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let n = u64::from(std::process::id()) << 24 | t & 0xff_ffff;
+        format!("burner-{:012x}", n & 0xffff_ffff_ffff)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn teardown_stops_the_log_reader_before_the_slot_is_free() {
+        let cfg = scratch_cfg("teardown");
+        let id = own_id();
+        let id = id.as_str();
+        let vm = ledger::Vm {
+            id: id.into(),
+            status: Status::Running,
+            ..Default::default()
+        };
+        assert!(Ledger::open(&cfg.paths.state).unwrap().create(&vm).unwrap());
+        let reader = sys::spawn(std::process::Command::new("sleep").arg("60")).unwrap();
+        fs::create_dir_all(cfg.paths.root.join(VM_DIRS)).unwrap();
+        let pid = reader.id() as libc::pid_t;
+        super::super::netwire::test_live(reader);
+        let entry = cfg.paths.state.join("vms").join(format!("{id}.json"));
+        // what the reader is when the ledger entry, and with it the slot, goes
+        let seen = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(10);
+            while entry.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            // SAFETY: signal 0 only asks whether the pid is there
+            unsafe { libc::kill(pid, 0) }
+        });
+        assert!(teardown(&cfg, id, None));
+        let reader_there = seen.join().unwrap();
+        if let Some(mut c) = super::super::netwire::test_take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert_eq!(reader_there, -1, "the reader outlived the ledger entry");
+    }
+
+    #[test]
+    fn a_live_wrappers_run_dir_stays() {
+        let cfg = scratch_cfg("rundir");
+        let id = "burner-0123456789ab";
+        let dir = cfg.paths.root.join("run").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("result.tar"), b"x").unwrap();
+        fs::write(dir.join("owner"), serde_json::to_vec(&Ident::me()).unwrap()).unwrap();
+        assert!(!clear_run_dir(&cfg, id));
+        assert!(dir.join("result.tar").exists());
+        // an owner file nobody can read is not a dead owner: a fresh dir stays
+        fs::write(dir.join("owner"), b"{not json").unwrap();
+        assert!(!clear_run_dir(&cfg, id));
+        fs::remove_file(dir.join("owner")).unwrap();
+        assert!(!clear_run_dir(&cfg, id));
+        assert!(dir.join("result.tar").exists());
+        // old enough, it is abandoned
+        let old = SystemTime::now() - Duration::from_secs(OWNERLESS_GRACE + 60);
+        fs::File::open(&dir).unwrap().set_modified(old).unwrap();
+        assert!(clear_run_dir(&cfg, id));
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_dead_owners_run_dir_goes_at_once() {
+        let cfg = scratch_cfg("deadowner");
+        let id = "burner-0123456789ac";
+        let dir = cfg.paths.root.join("run").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let dead = Ident {
+            boot: "another boot".into(),
+            ..Ident::me()
+        };
+        fs::write(dir.join("owner"), serde_json::to_vec(&dead).unwrap()).unwrap();
+        assert!(clear_run_dir(&cfg, id));
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn ls_json() {
