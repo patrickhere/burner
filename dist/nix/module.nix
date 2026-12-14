@@ -42,6 +42,11 @@ let
     sha256 = pins.kernel;
   };
 
+  # burner's taps by name, one per slot of the subnet
+  tapNames = map (i: "bn${toString i}") (lib.range 0 (cfg.netSlots - 1));
+  tapSet = "{ ${lib.concatMapStringsSep ", " (n: ''"${n}"'') tapNames} }";
+  tapRules = lib.concatMapStringsSep "\n      " (n: "iptables -w -A burner-fw -i ${n} -j nixos-fw-accept") tapNames;
+
   # same commands as dist/sudoers.example
   sudoCommands = [
     "run *" "shell" "shell *" "ls" "ls *" "kill *" "images" "images --json"
@@ -56,6 +61,12 @@ in
       type = lib.types.package;
       default = flake.packages.${pkgs.stdenv.hostPlatform.system}.burner;
       description = "the burner package";
+    };
+
+    netSlots = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 64;
+      description = "how many /30 slots net.subnet holds, 64 for the default /24: burner's taps are bn0 to one less than this";
     };
 
     allowedUsers = lib.mkOption {
@@ -89,14 +100,14 @@ in
     ];
 
     # the nixos firewall drops what burner's own input chain accepts, since each base chain gets its
-    # own verdict. VMs reach the host only for dns, and burner's chain drops everything else from bn*
-    # first, so letting bn* through here adds nothing. bluetooth pan (bnep) is no tap: burner's chain
-    # leaves it alone, so it stays under the nixos firewall.
+    # own verdict. VMs reach the host only for dns, and burner's chain drops everything else from a
+    # tap first, so letting the taps through here adds nothing. only the taps, by name: a bluetooth
+    # pan or any other link that starts with bn is no tap, burner's chain leaves it alone, and it
+    # stays under the nixos firewall.
     networking.firewall.extraCommands = lib.mkIf (!config.networking.nftables.enable) ''
       iptables -w -N burner-fw 2>/dev/null || true
       iptables -w -F burner-fw
-      iptables -w -A burner-fw -i bnep+ -j RETURN
-      iptables -w -A burner-fw -j nixos-fw-accept
+      ${tapRules}
       iptables -w -I nixos-fw -i bn+ -j burner-fw
     '';
     networking.firewall.extraStopCommands = lib.mkIf (!config.networking.nftables.enable) ''
@@ -106,7 +117,7 @@ in
     '';
     # the nftables firewall refuses extraCommands, so the same rule goes in its own input chain
     networking.firewall.extraInputRules = lib.mkIf config.networking.nftables.enable ''
-      iifname "bn*" iifname != "bnep*" accept
+      iifname ${tapSet} accept
     '';
 
     systemd.services.burner-net = {

@@ -1070,6 +1070,9 @@ mod linux {
         gws: &[(String, Ipv4Addr)],
     ) -> String {
         let fake = crate::net::FAKE_PORT;
+        // burner's taps by name: a bluetooth pan's bnep0 or any other link
+        // that starts with bn isn't one, and isn't a guest
+        let taps = crate::net::tap_set(gws.len() as u32);
         let (own, skip) = if gws.is_empty() {
             (String::new(), String::new())
         } else {
@@ -1092,10 +1095,10 @@ mod linux {
         format!(
             "table inet {name} {{\n{own}\
              \x20   chain w_fwd {{\n        type filter hook forward priority filter - 5; policy accept;\n{fwd}    }}\n\
-             \x20   chain w_in {{\n        type filter hook input priority filter + 50; policy accept;\n{skip}        iifname \"bn*\" iifname != \"bnep*\" counter comment \"in\"\n    }}\n\
+             \x20   chain w_in {{\n        type filter hook input priority filter + 50; policy accept;\n{skip}        iifname {taps} counter comment \"in\"\n    }}\n\
              \x20   chain w_post {{\n        type filter hook postrouting priority filter; policy accept;\n        ip saddr {subnet} oifname != \"{uplink}\" oifname != \"bn*\" counter comment \"post\"\n    }}\n\
-             \x20   chain w_v6sent {{\n        type filter hook prerouting priority -451; policy accept;\n        iifname \"bn*\" iifname != \"bnep*\" meta nfproto ipv6 counter comment \"v6sent\"\n    }}\n\
-             \x20   chain w_v6past {{\n        type filter hook prerouting priority -449; policy accept;\n        iifname \"bn*\" iifname != \"bnep*\" meta nfproto ipv6 counter comment \"v6past\"\n    }}\n\
+             \x20   chain w_v6sent {{\n        type filter hook prerouting priority -451; policy accept;\n        iifname {taps} meta nfproto ipv6 counter comment \"v6sent\"\n    }}\n\
+             \x20   chain w_v6past {{\n        type filter hook prerouting priority -449; policy accept;\n        iifname {taps} meta nfproto ipv6 counter comment \"v6past\"\n    }}\n\
              }}\n"
         )
     }
@@ -1619,13 +1622,14 @@ mod tests {
         // burner's own dns and fake port at a gateway aren't a way in
         // only at a tap's own gateway: bn0 to bn1's gateway still counts
         assert!(t.contains("elements = { \"bn0\" . 172.29.217.1, \"bn1\" . 172.29.217.5 }"));
-        assert!(t.contains("iifname . ip daddr @w_gw meta l4proto { tcp, udp } th dport { 53, 29217 } return\n        iifname \"bn*\" iifname != \"bnep*\" counter comment \"in\""));
-        assert!(t.contains(
-            "iifname \"bn*\" iifname != \"bnep*\" meta nfproto ipv6 counter comment \"v6sent\""
-        ));
-        assert!(t.contains(
-            "iifname \"bn*\" iifname != \"bnep*\" meta nfproto ipv6 counter comment \"v6past\""
-        ));
+        assert!(t.contains("iifname . ip daddr @w_gw meta l4proto { tcp, udp } th dport { 53, 29217 } return\n        iifname { \"bn0\", \"bn1\" } counter comment \"in\""));
+        assert!(!t.contains("bnep"), "no prefix matching: {t}");
+        assert!(
+            t.contains("iifname { \"bn0\", \"bn1\" } meta nfproto ipv6 counter comment \"v6sent\"")
+        );
+        assert!(
+            t.contains("iifname { \"bn0\", \"bn1\" } meta nfproto ipv6 counter comment \"v6past\"")
+        );
         let mut c = std::collections::HashMap::new();
         assert_eq!(linux::v6_saw(None), "inconclusive");
         c.insert("v6sent".to_string(), 4u64);
