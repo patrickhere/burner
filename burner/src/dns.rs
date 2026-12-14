@@ -474,17 +474,15 @@ fn wire_name(b: &[u8], start: usize) -> R<(Vec<u8>, usize)> {
     Ok((out, used.unwrap_or_else(|| at + 1 - start)))
 }
 
+/// the types from before RFC 3597, whose names a server may have compressed
+/// and that whole_record doesn't know how to write
+const OLD_NAMED: [u16; 13] = [3, 4, 7, 8, 9, 14, 17, 18, 21, 24, 26, 30, 36];
+
 /// one record with its names written whole, so what's taken out before it
-/// can't leave a pointer pointing at the wrong place. None for a type whose
-/// names this doesn't know how to write
-fn whole_record(
-    b: &[u8],
-    at: usize,
-    n: usize,
-    rtype: u16,
-    rd: usize,
-    rdlen: usize,
-) -> R<Option<Vec<u8>>> {
+/// can't leave a pointer pointing at the wrong place. every other type's data
+/// has no compressed names (RFC 3597) and goes as it is. Err for one of
+/// the old types it can't rewrite
+fn whole_record(b: &[u8], at: usize, n: usize, rtype: u16, rd: usize, rdlen: usize) -> R<Vec<u8>> {
     let mut v = wire_name(b, at)?.0;
     v.extend(b.get(at + n..at + n + 8).ok_or(Malformed("cut off"))?);
     let data = &b[rd..rd + rdlen];
@@ -519,11 +517,12 @@ fn whole_record(
             r.extend(rn);
             r.extend(&data[c1 + c2..]);
         }
-        _ => return Ok(None),
+        t if OLD_NAMED.contains(&t) => return Err(Malformed("a record type it can't rewrite")),
+        _ => r.extend(data),
     }
     v.extend((r.len() as u16).to_be_bytes());
     v.extend(r);
-    Ok(Some(v))
+    Ok(v)
 }
 
 /// an upstream's answer with every A and AAAA record `bad` says yes to taken
@@ -595,12 +594,12 @@ pub fn scrub(b: &[u8], bad: &dyn Fn(std::net::IpAddr) -> bool) -> R<Scrub> {
     let mut body = Vec::new();
     let mut kept = [0u16; 3];
     for r in recs.iter().filter(|r| !r.gone) {
-        if let Some(v) = whole_record(b, r.at, r.n, r.rtype, r.rd, r.rdlen)? {
-            body.extend(v);
-            kept[r.section] += 1;
-        }
+        body.extend(whole_record(b, r.at, r.n, r.rtype, r.rd, r.rdlen)?);
+        kept[r.section] += 1;
     }
     let mut v = b[..HEADER].to_vec();
+    // what's left isn't what the signatures were made over
+    v[3] &= !0x20;
     v[4..6].copy_from_slice(&1u16.to_be_bytes());
     for (i, k) in kept.iter().enumerate() {
         v[6 + 2 * i..8 + 2 * i].copy_from_slice(&k.to_be_bytes());
@@ -1096,6 +1095,8 @@ pub(crate) mod tests {
         /// the next name in a chain: its owner is the last one's target, its
         /// target "<label>.<the question>" with a pointer for the rest
         Cname(&'a str),
+        /// a type and its data as they are
+        Raw(u16, &'a [u8]),
     }
 
     /// a response to `name` A with the three sections, names compressed the
@@ -1118,6 +1119,12 @@ pub(crate) mod tests {
                 Rr::Aaaa(a) => {
                     v.extend([0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
                     v.extend(a.parse::<Ipv6Addr>().unwrap().octets());
+                }
+                Rr::Raw(t, d) => {
+                    v.extend(t.to_be_bytes());
+                    v.extend([0, 1, 0, 0, 0, 60]);
+                    v.extend((d.len() as u16).to_be_bytes());
+                    v.extend(*d);
                 }
                 Rr::Cname(l) => {
                     v.extend([0, 5, 0, 1, 0, 0, 0, 60]);
@@ -1208,5 +1215,48 @@ pub(crate) mod tests {
         );
         // a message that doesn't walk whole is no answer
         assert!(scrub(&a[..a.len() - 2], &private4).is_err());
+    }
+
+    #[test]
+    fn scrub_keeps_the_types_it_doesnt_look_into() {
+        // an https record, a txt one and an authenticated answer, with a
+        // private address in the additional section
+        let https = [0, 1, 0, 1, 0, 0, 2, 0, 1, 0xc0, 0x0c];
+        let mut a = reply(
+            7,
+            "a.example",
+            &[
+                Rr::Raw(65, &https),
+                Rr::Raw(16, b"\x03abc"),
+                Rr::A([8, 8, 8, 8]),
+            ],
+            &[],
+            &[Rr::A([10, 1, 1, 1])],
+        );
+        a[3] |= 0x20;
+        let Ok(Scrub::Stripped(v)) = scrub(&a, &private4) else {
+            panic!()
+        };
+        assert_eq!(
+            (v[6..8].to_vec(), v[10..12].to_vec()),
+            (vec![0, 3], vec![0, 0])
+        );
+        assert!(v.windows(https.len()).any(|w| w == https));
+        assert_eq!(
+            v[3] & 0x20,
+            0,
+            "the AD bit stays set on an answer that was changed"
+        );
+        assert_eq!(scrub(&v, &|_| false), Ok(Scrub::Clean));
+        // an old type whose names it can't write over is an error, not an
+        // answer with the record gone
+        let a = reply(
+            7,
+            "a.example",
+            &[Rr::Raw(7, &[0xc0, 12]), Rr::A([8, 8, 8, 8])],
+            &[],
+            &[Rr::A([10, 1, 1, 1])],
+        );
+        assert!(scrub(&a, &private4).is_err());
     }
 }
