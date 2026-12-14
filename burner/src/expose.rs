@@ -574,9 +574,9 @@ mod tests {
         let closed = closer.join().unwrap();
         assert!(closed.duration_since(t) >= Duration::from_millis(200));
         // the upstream connection was dropped, and the request never went on
-        up_there
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        // macos refuses a timeout on a socket whose peer is gone, and the
+        // read below ends at once without it
+        let _ = up_there.set_read_timeout(Some(Duration::from_secs(5)));
         let mut got = Vec::new();
         let _ = (&up_there).read_to_end(&mut got);
         assert!(got.is_empty(), "the request reached the VM after the close");
