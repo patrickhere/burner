@@ -38,9 +38,14 @@ pub const GATEWAY_DIED: &str = "burner's dns stopped, VM stopped so nothing goes
 const READER_STALLED: &str =
     "the network log reader stalled, VM stopped so nothing goes unrecorded";
 
-/// and when another tool wiped the filter and it couldn't be put back
-#[cfg(target_os = "linux")]
+/// and when another tool wiped the filter and it couldn't be put back, by
+/// how far stopping the VM got
+#[cfg(any(target_os = "linux", test))]
 const FILTER_GONE: &str = "the network filter was wiped and couldn't be put back, VM stopped";
+#[cfg(any(target_os = "linux", test))]
+const FILTER_GONE_NET: &str = "the network filter was wiped and couldn't be put back, the VM couldn't be confirmed stopped, its network was taken away";
+#[cfg(any(target_os = "linux", test))]
+const FILTER_GONE_LOOSE: &str = "the network filter was wiped and couldn't be put back, the VM couldn't be confirmed stopped and its network couldn't be taken away";
 
 /// and when the watchdog couldn't tell, with the counters unreadable
 #[cfg(target_os = "linux")]
@@ -615,19 +620,89 @@ fn slot_counts(json: &[u8], tap: &str) -> Option<Counts> {
     })
 }
 
-/// ok() within `by`, tried every `step`
+/// ok(left) true before `deadline`, tried every `step`. `left` is what's
+/// left of the deadline, so a probe can bound itself by it. one deadline for
+/// the whole wait: a probe that answers true after it doesn't count
 #[cfg(any(target_os = "linux", test))]
-fn wait_until(by: Duration, step: Duration, mut ok: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + by;
+fn wait_until(
+    deadline: Instant,
+    step: Duration,
+    now: impl Fn() -> Instant,
+    sleep: impl Fn(Duration),
+    mut ok: impl FnMut(Duration) -> bool,
+) -> bool {
     loop {
-        if ok() {
-            return true;
-        }
-        if Instant::now() >= end {
+        let left = deadline.saturating_duration_since(now());
+        if left.is_zero() {
             return false;
         }
-        std::thread::sleep(step);
+        let got = ok(left);
+        let left = deadline.saturating_duration_since(now());
+        if left.is_zero() {
+            return false;
+        }
+        if got {
+            return true;
+        }
+        sleep(step.min(left));
     }
+}
+
+/// what the run says once the filter couldn't be put back, by how far
+/// stopping the VM got: it only says stopped when it was
+#[cfg(any(target_os = "linux", test))]
+fn filter_gone_why(got: &Stopped) -> &'static str {
+    match got {
+        Stopped::Killed => FILTER_GONE,
+        Stopped::NetDropped => FILTER_GONE_NET,
+        Stopped::Unconfirmed => FILTER_GONE_LOOSE,
+    }
+}
+
+/// linux: whether burner's table is loaded, None when nft didn't answer in
+/// `limit`
+#[cfg(target_os = "linux")]
+fn table_probe(limit: Duration) -> Option<bool> {
+    crate::sys::run_timeout(
+        std::process::Command::new("nft").args(["list", "table", "inet", crate::net::TABLE]),
+        None,
+        limit,
+    )
+    .ok()
+    .map(|o| o.status.success())
+}
+
+/// linux: put a wiped filter back, and stop the VM if it isn't back one
+/// deadline from now. this runs on a thread of its own, so the watchdog
+/// keeps reading the reader's health meanwhile. the reload waits on net.lock
+/// in a thread nobody waits for; the probes are cut off by what's left of
+/// the deadline, and an answer after it is too late
+#[cfg(target_os = "linux")]
+fn repair(
+    cfg: Config,
+    id: String,
+    stopping: Arc<AtomicBool>,
+    stalled: Arc<Mutex<Option<&'static str>>>,
+    busy: Arc<AtomicBool>,
+) {
+    let deadline = Instant::now() + REPAIR_BY;
+    let reload = cfg.clone();
+    std::thread::spawn(move || crate::net::check(&reload));
+    let back = wait_until(
+        deadline,
+        Duration::from_millis(200),
+        Instant::now,
+        std::thread::sleep,
+        |left| table_probe(left.min(COUNTER_TIMEOUT)) == Some(true),
+    );
+    if !back && !stopping.load(Ordering::SeqCst) {
+        // never says "stopped" before it knows
+        *stalled.lock().unwrap_or_else(|e| e.into_inner()) = Some(FILTER_GONE_LOOSE);
+        let why = filter_gone_why(&stop_vm(&id));
+        *stalled.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+        super::admin::log_line(&format!("{id}: {why}"));
+    }
+    busy.store(false, Ordering::SeqCst);
 }
 
 /// linux: every few seconds, the messages the slot's counters say the
@@ -644,6 +719,7 @@ fn watchdog(cfg: &Config, tap: &str, id: &str, mut w: Watch, l: &Watched) {
             .as_ref()
             .map(|c| seen(c, &l.said))
     };
+    let repairing = Arc::new(AtomicBool::new(false));
     loop {
         let until = Instant::now() + WATCH_EVERY;
         while Instant::now() < until {
@@ -654,26 +730,19 @@ fn watchdog(cfg: &Config, tap: &str, id: &str, mut w: Watch, l: &Watched) {
         }
         let now = Instant::now();
         let Some(before) = passed() else { return };
-        let mut c = live_counts(tap);
+        let c = live_counts(tap);
         // the table is gone, wiped by another tool's `nft flush ruleset`: put
-        // it back now, not at the reaper's next pass
-        if c.is_none() && !crate::net::table_exists() {
-            // off this thread: the reload waits on net.lock, and the VM runs
-            // unfiltered for as long as that takes
-            let cfg = cfg.clone();
-            std::thread::spawn(move || crate::net::check(&cfg));
-            let back = wait_until(
-                REPAIR_BY,
-                Duration::from_millis(200),
-                crate::net::table_exists,
-            );
-            if !back {
-                *l.stalled.lock().unwrap_or_else(|e| e.into_inner()) = Some(FILTER_GONE);
-                crate::cgroup::kill(id);
-                super::admin::log_line(&format!("{id}: {FILTER_GONE}"));
-                return;
-            }
-            c = live_counts(tap);
+        // it back now, not at the reaper's next pass. on a thread of its own
+        // with its own deadline, so this keeps watching the reader meanwhile
+        if c.is_none()
+            && !repairing.load(Ordering::SeqCst)
+            && table_probe(COUNTER_TIMEOUT) == Some(false)
+        {
+            repairing.store(true, Ordering::SeqCst);
+            let (cfg, id) = (cfg.clone(), id.to_string());
+            let (stopping, stalled, busy) =
+                (l.stopping.clone(), l.stalled.clone(), repairing.clone());
+            std::thread::spawn(move || repair(cfg, id, stopping, stalled, busy));
         }
         let Some(after) = passed() else { return };
         if l.stopping.load(Ordering::SeqCst) {
@@ -1522,16 +1591,79 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    /// a clock the test moves: sleeping and slow probes advance it
+    fn fake_clock() -> (Instant, std::rc::Rc<std::cell::Cell<Duration>>) {
+        (
+            Instant::now(),
+            std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO)),
+        )
+    }
+
     #[test]
     fn wait_until_gives_up_at_the_deadline() {
-        let step = Duration::from_millis(1);
-        assert!(!wait_until(Duration::from_millis(20), step, || false));
+        let (t0, at) = fake_clock();
+        let now = || t0 + at.get();
+        let sleep = |d: Duration| at.set(at.get() + d);
+        let step = Duration::from_millis(200);
+        let by = t0 + Duration::from_secs(10);
+        assert!(!wait_until(by, step, now, sleep, |_| false));
+        assert_eq!(at.get(), Duration::from_secs(10));
+        at.set(Duration::ZERO);
         let mut n = 0;
-        assert!(wait_until(Duration::from_secs(5), step, || {
+        assert!(wait_until(by, step, now, sleep, |_| {
             n += 1;
             n == 3
         }));
         assert_eq!(n, 3);
+    }
+
+    /// a probe that blocks past the deadline and then says yes is late:
+    /// the filter wasn't back in time, so the VM is stopped
+    #[test]
+    fn a_slow_probe_is_too_late() {
+        let (t0, at) = fake_clock();
+        let now = || t0 + at.get();
+        let sleep = |d: Duration| at.set(at.get() + d);
+        let by = t0 + Duration::from_secs(10);
+        let mut asked = Vec::new();
+        let back = wait_until(by, Duration::from_millis(200), now, sleep, |left| {
+            asked.push(left);
+            // nft answers after 30s, with the table there
+            at.set(at.get() + Duration::from_secs(30));
+            true
+        });
+        assert!(!back);
+        // asked once, told the whole 10s it had, so it can cut itself off
+        assert_eq!(asked, vec![Duration::from_secs(10)]);
+    }
+
+    /// each probe is told what's left, never more than the deadline
+    #[test]
+    fn probes_get_the_time_left() {
+        let (t0, at) = fake_clock();
+        let now = || t0 + at.get();
+        let sleep = |d: Duration| at.set(at.get() + d);
+        let by = t0 + Duration::from_secs(1);
+        let mut lefts = Vec::new();
+        let back = wait_until(by, Duration::from_millis(400), now, sleep, |left| {
+            lefts.push(left);
+            false
+        });
+        assert!(!back);
+        assert_eq!(lefts, [1000, 600, 200].map(Duration::from_millis).to_vec());
+    }
+
+    #[test]
+    fn a_failed_stop_is_not_called_a_stop() {
+        assert!(filter_gone_why(&Stopped::Killed).ends_with("VM stopped"));
+        for got in [Stopped::NetDropped, Stopped::Unconfirmed] {
+            let why = filter_gone_why(&got);
+            assert!(
+                !why.ends_with("VM stopped") && why.contains("couldn't be confirmed stopped"),
+                "{why}"
+            );
+        }
+        assert!(filter_gone_why(&Stopped::NetDropped).contains("network was taken away"));
     }
 
     /// a run with --net fake gets the CA on any image, a shell only where
