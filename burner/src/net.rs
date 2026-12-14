@@ -1840,7 +1840,8 @@ pub fn tunnel_words(t: &Tunnel, uplink: Option<&str>) -> String {
         ),
         Tunnel::Policy { dev, table } => format!(
             "{dev} has a default route in table {table}, a full-tunnel vpn when a policy rule picks that table: \
-             VM packets use burner's own table, so VM traffic leaves outside the vpn, through {} from this host's own address",
+             VM packets use burner's own table, so VM traffic leaves outside the vpn, through {} from this host's own address, \
+             unless a rule of the vpn's with an earlier priority than burner's catches it first, and then VMs get no network",
             uplink.unwrap_or("the uplink")
         ),
     }
@@ -2990,6 +2991,7 @@ pub(crate) mod tests {
             Some("eth0"),
         );
         assert!(w.contains("leaves outside the vpn, through eth0"), "{w}");
+        assert!(w.contains("earlier priority"), "{w}");
     }
 
     #[test]
