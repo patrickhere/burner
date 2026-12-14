@@ -890,7 +890,13 @@ impl Collector {
             "o" | "q" => {
                 self.up_seen += 1;
                 let flow = (proto, sport, dst, dport);
-                let pos = self.pending.iter().position(|t| t.flow == flow);
+                // an icmp flow has no ports: its type tells two attempts at
+                // one address apart, a timestamp request the filter dropped
+                // from the echo request it let out
+                let pos = self
+                    .pending
+                    .iter()
+                    .position(|t| t.flow == flow && (proto != Proto::Icmp || t.flags == flags));
                 let tried = pos.and_then(|i| self.pending.remove(i));
                 let dns = dns.or_else(|| tried.and_then(|t| t.dns));
                 if p == "q" || dns.is_some() {
@@ -2183,6 +2189,34 @@ mod tests {
         assert_eq!(run(Mode::Web, 8).reason, Some(Reason::Rate));
         // open mode has no such rule: past the new-connection meter
         assert_eq!(run(Mode::Open, 13).reason, Some(Reason::Rate));
+    }
+
+    /// a dropped timestamp request and an allowed echo request to one address:
+    /// the let-out message is the echo's, not the timestamp's
+    #[test]
+    fn an_allowed_echo_is_not_matched_to_another_icmp_type() {
+        let g = "172.29.217.2";
+        let t0 = Instant::now();
+        let mut c = Collector::new(model(Mode::Web), GUEST, t0);
+        c.line(pkt("t", 1, g, "1.1.1.1", 0, 0, 13), t0);
+        c.line(pkt("t", 1, g, "1.1.1.1", 0, 0, 8), t0);
+        c.line(pkt("o", 1, g, "1.1.1.1", 0, 0, 8), t0);
+        let log = finish(c, t0);
+        let verdicts: Vec<(Verdict, Option<Reason>)> =
+            log.events.iter().map(|e| (e.verdict, e.reason)).collect();
+        assert_eq!(
+            verdicts.iter().filter(|v| v.0 == Verdict::Allowed).count(),
+            1,
+            "{verdicts:?}"
+        );
+        assert!(
+            verdicts.contains(&(Verdict::Blocked, Some(Reason::Proto))),
+            "the timestamp request was dropped, not rate limited: {verdicts:?}"
+        );
+        assert!(
+            !verdicts.iter().any(|v| v.1 == Some(Reason::Rate)),
+            "{verdicts:?}"
+        );
     }
 
     #[test]
