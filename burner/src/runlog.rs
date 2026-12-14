@@ -412,11 +412,28 @@ fn keep_remote(
     Ok(keeps(&cfg.log))
 }
 
+/// a far end's report with the text an older burner left unescaped (a soft
+/// hyphen, a tag) written as this one writes it, so the recheck doesn't
+/// throw out a whole section for one name that was fine then
+fn upgraded(v: &Value) -> Value {
+    match v {
+        Value::String(s) => {
+            Value::String(crate::guesttext::upgrade(s).unwrap_or_else(|| s.clone()))
+        }
+        Value::Array(a) => Value::Array(a.iter().map(upgraded).collect()),
+        Value::Object(o) => {
+            Value::Object(o.iter().map(|(k, v)| (k.clone(), upgraded(v))).collect())
+        }
+        v => v.clone(),
+    }
+}
+
 /// a far end's `files`, as it would be kept here: null unless it reads as
 /// this burner's shape and passes the same recheck a local one does
 pub(crate) fn checked_files(v: Option<&Value>) -> Value {
     v.filter(|v| v.is_object())
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .map(upgraded)
+        .and_then(|v| serde_json::from_value(v).ok())
         .and_then(crate::run::records::reread_files)
         .and_then(|f| serde_json::to_value(f).ok())
         .unwrap_or(Value::Null)
@@ -424,7 +441,8 @@ pub(crate) fn checked_files(v: Option<&Value>) -> Value {
 
 pub(crate) fn checked_processes(v: Option<&Value>) -> Value {
     v.filter(|v| v.is_object())
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .map(upgraded)
+        .and_then(|v| serde_json::from_value(v).ok())
         .and_then(crate::run::records::reread_processes)
         .and_then(|p| serde_json::to_value(p).ok())
         .unwrap_or(Value::Null)
@@ -1399,6 +1417,21 @@ mod tests {
         let k = Store::at(&[(&d, true)]).find(Some(&id(4))).unwrap();
         assert!(k.result["files"].is_null() && k.result["processes"].is_null());
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_report_from_before_the_soft_hyphen_was_escaped_is_kept() {
+        // what a 0.3 or 0.4 burner wrote for an argv with a soft hyphen in it
+        let old = serde_json::json!({"seen": true, "by": "guest", "why": null,
+            "complete": true, "started": 1, "programs": 1, "lost": 0,
+            "not_listed": 0, "rows_cut": 0,
+            "execs": [{"t": 0.1, "exe": "/bin/sh", "argv": ["sh", "a\u{ad}b\\x0a"],
+                "uid": 0, "pid": 5, "ppid": 1, "count": 1, "exit": 0}],
+            "left_running": [], "services": []});
+        let kept = checked_processes(Some(&old));
+        assert_eq!(kept["execs"][0]["argv"][1], "a\\u{00ad}b\\x0a", "{kept}");
+        // and what this burner wrote reads back the same
+        assert_eq!(checked_processes(Some(&kept)), kept);
     }
 
     #[test]

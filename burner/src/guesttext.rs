@@ -55,6 +55,16 @@ pub fn is_escaped(s: &str) -> bool {
     unescape(s).is_some_and(|b| escape(&b) == s)
 }
 
+/// a string an older burner wrote, with a character it didn't escape yet
+/// (a soft hyphen, a tag) left as it was, in the form this one writes. None
+/// when s has no such character or isn't escaped text at all
+pub fn upgrade(s: &str) -> Option<String> {
+    if !s.chars().any(hidden) {
+        return None;
+    }
+    unescape(s).map(|b| escape(&b))
+}
+
 /// the bytes behind an escaped string, None when an escape is malformed
 fn unescape(s: &str) -> Option<Vec<u8>> {
     let hex = |c: char| c.to_digit(16).filter(|_| !c.is_ascii_uppercase());
@@ -100,6 +110,20 @@ fn unescape(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_burner_s_text_is_upgraded() {
+        // written before the soft hyphen and the tags were escaped
+        let old = "a\u{ad}b\\x0a\u{e0041}";
+        assert!(!is_escaped(old));
+        let new = upgrade(old).unwrap();
+        assert_eq!(new, "a\\u{00ad}b\\x0a\\u{e0041}");
+        assert!(is_escaped(&new));
+        // nothing to upgrade, or not escaped text to begin with
+        assert_eq!(upgrade("plain"), None);
+        assert_eq!(upgrade("\\x2f"), None);
+        assert_eq!(upgrade("bad\u{ad}\\q"), None);
+    }
 
     #[test]
     fn escapes() {
