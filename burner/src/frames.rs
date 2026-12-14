@@ -10,9 +10,11 @@
 //! console cut, and it's dropped, stderr never gets a byte of it, and with
 //! it the rest of its line (the SYNC that follows a cut). so is a marker
 //! start cut short with a SYNC right behind it. anything else that
-//! isn't a whole marker is stdout. a frame with another token is stdout,
-//! and the job knows the token, so all it can do is move or drop its own
-//! bytes in the live view; what's kept is init's capture on the result disk
+//! isn't a whole marker is stdout. a frame with another key is stdout (the
+//! token in these markers is the key guest init makes for the run and says
+//! before the job starts, not the one on the kernel command line), so a job
+//! that doesn't get the key can only move or drop its own bytes in the live
+//! view; what's kept is init's capture on the result disk
 
 /// a frame's LEN at most: the hold is bounded
 pub const FRAME_CAP: usize = 64 << 10;

@@ -12,11 +12,25 @@ const SEQ_MAX: usize = 32;
 /// key's sequence in one write, but a read can still end inside it
 const ESC_WAIT: Duration = Duration::from_millis(100);
 
+/// what a terminal in bracketed paste mode wraps pasted text in
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+/// the most a paste can hold before it's refused
+const PASTE_MAX: usize = 8192;
+/// a paste that goes this long with nothing more is given up on
+const PASTE_WAIT: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 pub struct Keys {
     held: Vec<u8>,
-    /// when the held bytes started waiting
+    /// when the held bytes started waiting, or the last of a paste came
     since: Option<Instant>,
+    /// the raw bytes of a paste in progress
+    paste: Option<Vec<u8>>,
+    /// a paste that timed out: its tail is still coming, and is thrown away
+    /// through the end marker instead of being typed as keys
+    skip: bool,
+    refused: bool,
 }
 
 impl Keys {
@@ -30,6 +44,44 @@ impl Keys {
         buf.extend_from_slice(b);
         let mut at = 0;
         while at < buf.len() {
+            if self.skip {
+                let rest = &buf[at..];
+                if let Some(i) = rest.windows(PASTE_END.len()).position(|w| w == PASTE_END) {
+                    self.skip = false;
+                    at += i + PASTE_END.len();
+                    continue;
+                }
+                let keep = (1..PASTE_END.len())
+                    .rev()
+                    .find(|&n| rest.ends_with(&PASTE_END[..n]))
+                    .unwrap_or(0);
+                self.held = rest[rest.len() - keep..].to_vec();
+                at = buf.len();
+                break;
+            }
+            if self.paste.is_some() {
+                let rest = &buf[at..];
+                if let Some(i) = rest.windows(PASTE_END.len()).position(|w| w == PASTE_END) {
+                    self.take_paste(&rest[..i], &mut out);
+                    at += i + PASTE_END.len();
+                    continue;
+                }
+                // the end of the marker can arrive in the next read
+                let keep = (1..PASTE_END.len())
+                    .rev()
+                    .find(|&n| rest.ends_with(&PASTE_END[..n]))
+                    .unwrap_or(0);
+                let text = rest.len() - keep;
+                self.add_paste(&rest[..text]);
+                self.held = rest[text..].to_vec();
+                at = buf.len();
+                break;
+            }
+            if buf[at..].starts_with(PASTE_START) {
+                self.paste = Some(Vec::new());
+                at += PASTE_START.len();
+                continue;
+            }
             match key(&buf[at..]) {
                 Parsed::Key(n, k) => {
                     out.extend(k);
@@ -43,7 +95,9 @@ impl Keys {
             }
         }
         // a key that only started in this read gets its own wait
-        self.since = if self.held.is_empty() {
+        self.since = if self.paste.is_some() {
+            Some(now)
+        } else if self.held.is_empty() {
             None
         } else if at < old {
             Some(self.since.unwrap_or(now))
@@ -55,13 +109,64 @@ impl Keys {
 
     /// when what's held stops waiting, if anything is
     pub fn deadline(&self) -> Option<Instant> {
-        self.since.map(|t| t + ESC_WAIT)
+        if self.skip {
+            return None;
+        }
+        let wait = if self.paste.is_some() {
+            PASTE_WAIT
+        } else {
+            ESC_WAIT
+        };
+        self.since.map(|t| t + wait)
+    }
+
+    /// true once if a paste was thrown away since the last call
+    pub fn take_refused(&mut self) -> bool {
+        std::mem::take(&mut self.refused)
+    }
+
+    fn add_paste(&mut self, b: &[u8]) {
+        if let Some(p) = &mut self.paste {
+            p.extend_from_slice(b);
+            // one past the cap is enough to know it's over
+            p.truncate(PASTE_MAX + 1);
+        }
+    }
+
+    /// a paste of one line is typed. more than one is refused whole, as
+    /// running or keeping only some of its lines would quietly lose the rest
+    fn take_paste(&mut self, last: &[u8], out: &mut Vec<KeyEvent>) {
+        self.add_paste(last);
+        let bytes = self.paste.take().unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix(['\n', '\r']))
+            .unwrap_or(&text);
+        if bytes.len() > PASTE_MAX || text.contains(['\r', '\n']) {
+            self.refused = true;
+            return;
+        }
+        out.extend(text.chars().map(|c| {
+            let m = if c.is_uppercase() {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            KeyEvent::new(KeyCode::Char(c), m)
+        }));
     }
 
     /// past the deadline a lone ESC is the escape key, and the start of
     /// anything else is dropped
     pub fn expire(&mut self, now: Instant) -> Vec<KeyEvent> {
         if self.deadline().is_none_or(|d| now < d) {
+            return Vec::new();
+        }
+        if self.paste.is_some() {
+            self.clear();
+            self.skip = true;
+            self.refused = true;
             return Vec::new();
         }
         let esc = self.held == [0x1b];
@@ -75,6 +180,8 @@ impl Keys {
 
     pub fn clear(&mut self) {
         self.held.clear();
+        self.paste = None;
+        self.skip = false;
         self.since = None;
     }
 }
@@ -330,6 +437,83 @@ mod tests {
             codes(&[b"\x1bO\r"]),
             [(KeyCode::Char('O'), KeyModifiers::ALT), (KeyCode::Enter, n)]
         );
+    }
+
+    #[test]
+    fn a_pasted_line_is_typed_not_acted_on() {
+        let n = KeyModifiers::NONE;
+        // the enter at the end of a single line is not a launch
+        assert_eq!(
+            codes(&[b"\x1b[200~ls\n\x1b[201~"]),
+            [(KeyCode::Char('l'), n), (KeyCode::Char('s'), n)]
+        );
+        assert_eq!(
+            codes(&[b"\x1b[200~\x1b[A\x1b[201~q"]),
+            [
+                (KeyCode::Char('\x1b'), n),
+                (KeyCode::Char('['), n),
+                (KeyCode::Char('A'), KeyModifiers::SHIFT),
+                (KeyCode::Char('q'), n)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_multi_line_paste_is_refused_whole() {
+        let mut k = Keys::default();
+        let now = Instant::now();
+        // the first line's enter is last in one read, the rest is in the next
+        assert!(k.feed(b"\x1b[200~set -e\r", now).is_empty());
+        assert!(k.feed(b"ls\r\n\x1b[201~", now).is_empty());
+        assert!(k.take_refused());
+        assert!(!k.take_refused());
+        assert_eq!(k.feed(b"q", now).len(), 1);
+    }
+
+    #[test]
+    fn a_paste_split_inside_its_markers() {
+        let n = KeyModifiers::NONE;
+        assert_eq!(
+            codes(&[b"\x1b[20", b"0~a\x1b[2", b"01", b"~b"]),
+            [(KeyCode::Char('a'), n), (KeyCode::Char('b'), n)]
+        );
+    }
+
+    #[test]
+    fn a_huge_or_endless_paste_is_refused() {
+        let mut k = Keys::default();
+        let t = Instant::now();
+        let mut big = b"\x1b[200~".to_vec();
+        big.extend(std::iter::repeat_n(b'a', PASTE_MAX + 1));
+        big.extend(b"\x1b[201~");
+        assert!(k.feed(&big, t).is_empty());
+        assert!(k.take_refused());
+        assert!(k.feed(b"\x1b[200~ab", t).is_empty());
+        assert!(!k.take_refused());
+        assert_eq!(k.deadline(), Some(t + PASTE_WAIT));
+        assert!(k.expire(t + PASTE_WAIT).is_empty());
+        assert!(k.take_refused());
+        assert_eq!(k.deadline(), None);
+    }
+
+    #[test]
+    fn the_tail_of_a_paste_that_timed_out_is_not_typed() {
+        let mut k = Keys::default();
+        let t = Instant::now();
+        assert!(k.feed(b"\x1b[200~echo a\r", t).is_empty());
+        let late = t + PASTE_WAIT;
+        assert!(k.expire(late).is_empty());
+        assert!(k.take_refused());
+        // the rest arrives late, with an enter in it, the marker split
+        assert!(k.feed(b"echo tail\r\x1b[20", late).is_empty());
+        assert!(k.feed(b"1~", late).is_empty());
+        assert_eq!(k.deadline(), None);
+        assert!(!k.take_refused());
+        let n = KeyModifiers::NONE;
+        let got = k.feed(b"q\r", late);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].code, got[0].modifiers), (KeyCode::Char('q'), n));
+        assert_eq!(got[1].code, KeyCode::Enter);
     }
 
     #[test]

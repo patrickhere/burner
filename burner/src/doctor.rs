@@ -688,23 +688,25 @@ fn seccomp_holds() -> std::result::Result<(), String> {
 fn vm_uids(r: &mut Report, cfg: &Config) {
     let ids = cfg.all_uids();
     let mut clash = Vec::new();
+    let mut local_only = Vec::new();
+    let mut unread = Vec::new();
     for db in ["passwd", "group"] {
         let keys: Vec<String> = ids.clone().map(|i| i.to_string()).collect();
         // by key, so accounts from ldap and the like count too. exit 2 means
         // some keys weren't found, the normal answer here
-        let text = sys::run_timeout(
+        let text = getent_answer(sys::run_timeout(
             Command::new("getent").arg(db).args(&keys),
             None,
             Duration::from_secs(30),
-        )
-        .ok()
-        .filter(|o| matches!(o.status.code(), Some(0 | 2)))
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_else(|| fs::read_to_string(format!("/etc/{db}")).unwrap_or_default());
+        ))
+        .unwrap_or_else(|| {
+            local_only.push(db);
+            etc_text(&format!("/etc/{db}"), true, &mut unread)
+        });
         clash.extend(ids_in(&text, &ids).into_iter().map(|n| format!("{db} {n}")));
     }
     for f in ["/etc/subuid", "/etc/subgid"] {
-        let text = fs::read_to_string(f).unwrap_or_default();
+        let text = etc_text(f, false, &mut unread);
         clash.extend(
             sub_ranges_in(&text, &ids)
                 .into_iter()
@@ -712,23 +714,75 @@ fn vm_uids(r: &mut Report, cfg: &Config) {
         );
     }
     let range = format!("{}-{}", ids.start, ids.end - 1);
-    if clash.is_empty() {
-        r.line(
-            Level::Ok,
-            "vm uids",
-            format!("{range}, nothing else uses them"),
-        );
-    } else {
+    let (level, msg) = uid_verdict(&range, clash, &local_only, &unread);
+    r.line(level, "vm uids", msg);
+}
+
+/// a file's text, empty and noted in `unread` when it couldn't be read. a
+/// subuid or subgid file that isn't there is normal and has no ranges
+fn etc_text(path: &str, needed: bool, unread: &mut Vec<String>) -> String {
+    match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if !needed && e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => {
+            unread.push(path.to_string());
+            String::new()
+        }
+    }
+}
+
+/// getent's answer, None when it didn't run, ran out of time or failed
+fn getent_answer(o: std::io::Result<std::process::Output>) -> Option<String> {
+    let o = o.ok().filter(|o| matches!(o.status.code(), Some(0 | 2)))?;
+    Some(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// `local_only` are the databases getent didn't answer for, so only the
+/// files in /etc were read, and `unread` the files that couldn't be: neither
+/// can say the range is free
+fn uid_verdict(
+    range: &str,
+    mut clash: Vec<String>,
+    local_only: &[&str],
+    unread: &[String],
+) -> (Level, String) {
+    if !clash.is_empty() {
         clash.truncate(5);
-        r.line(
+        return (
             Level::Fail,
-            "vm uids",
             format!(
                 "{range} is partly taken ({}), pick another jail.uid_base",
                 clash.join(", ")
             ),
         );
     }
+    if !unread.is_empty() {
+        let getent = if local_only.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", and getent didn't answer for {}",
+                local_only.join(" and ")
+            )
+        };
+        return (
+            Level::Warn,
+            format!(
+                "{range}, but couldn't read {}{getent}, so it isn't known to be free",
+                unread.join(" and ")
+            ),
+        );
+    }
+    if !local_only.is_empty() {
+        return (
+            Level::Warn,
+            format!(
+                "{range}, nothing in /etc uses them, but getent didn't answer for {}, so ldap and the like weren't checked",
+                local_only.join(" and ")
+            ),
+        );
+    }
+    (Level::Ok, format!("{range}, nothing else uses them"))
 }
 
 /// "name id" for each passwd or group line whose id is in `ids`
@@ -841,6 +895,45 @@ mod tests {
         let subuid = "alice:100000:65536\nbob:362144:65536\nend:399000:1000\nafter:401024:65536\n";
         assert_eq!(sub_ranges_in(subuid, &ids), vec!["bob"]);
         assert!(sub_ranges_in("", &ids).is_empty());
+    }
+
+    #[test]
+    fn uid_check_needs_getent() {
+        use std::os::unix::process::ExitStatusExt;
+        let out = |code: i32| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: b"x:x:1:1\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        assert!(getent_answer(Ok(out(0))).is_some());
+        assert!(getent_answer(Ok(out(2))).is_some());
+        assert!(getent_answer(Ok(out(1))).is_none());
+        assert!(getent_answer(Err(std::io::Error::other("timed out"))).is_none());
+        let (l, _) = uid_verdict("1-2", Vec::new(), &[], &[]);
+        assert!(l == Level::Ok);
+        let (l, m) = uid_verdict("1-2", Vec::new(), &["passwd"], &[]);
+        assert!(l == Level::Warn && m.contains("passwd"), "{m}");
+        let (l, _) = uid_verdict("1-2", vec!["passwd x 1".into()], &["group"], &[]);
+        assert!(l == Level::Fail);
+        // a file that couldn't be read is not "nothing in /etc uses them"
+        let unread = ["/etc/passwd".to_string()];
+        let (l, m) = uid_verdict("1-2", Vec::new(), &["passwd"], &unread);
+        assert!(l == Level::Warn && m.contains("/etc/passwd"), "{m}");
+        assert!(!m.contains("nothing in /etc"), "{m}");
+        let (l, m) = uid_verdict("1-2", Vec::new(), &[], &["/etc/subuid".to_string()]);
+        assert!(l == Level::Warn && m.contains("/etc/subuid"), "{m}");
+    }
+
+    #[test]
+    fn etc_files_that_cant_be_read_are_noted() {
+        let mut unread = Vec::new();
+        assert_eq!(etc_text("/nonexistent/subuid", false, &mut unread), "");
+        assert!(unread.is_empty());
+        assert_eq!(etc_text("/nonexistent/passwd", true, &mut unread), "");
+        assert_eq!(unread, ["/nonexistent/passwd"]);
+        // a directory is unreadable as text, wherever it's found
+        etc_text("/", false, &mut unread);
+        assert_eq!(unread, ["/nonexistent/passwd", "/"]);
     }
 
     const PROXMOX_DEFAULT: &str = "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: QEMU Virtual CPU version 2.5+\n\

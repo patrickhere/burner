@@ -406,7 +406,7 @@ fn not_seen_lines(why: &str, img: &str) -> Vec<String> {
         "stopped" => vec!["the run was stopped (burner kill, ctrl-c, or the host's time limit), so nothing was looked at after it".into()],
         "no_vm" => vec!["the run never got a VM".into()],
         "scratch_unreadable" => vec!["the inspector VM couldn't mount the scratch disk (the job may have written to it raw)".into()],
-        "inspector_timeout" => vec!["the inspector VM ran past its time and was stopped. the list is what it had by then".into()],
+        "inspector_timeout" => vec!["the inspector VM ran past its time and was stopped, and nothing it had listed could be read back".into()],
         "remote_old" => vec!["the far end's burner doesn't make a report".into()],
         "no_listener" => vec!["the exec listener didn't start, so the processes weren't listed".into()],
         _ => vec!["the inspector VM failed, so the files weren't listed".into()],
@@ -524,6 +524,16 @@ fn files_lines(f: &serde_json::Value, out: &mut Vec<String>, limits: &mut Vec<St
     }
 }
 
+/// the line for rows the text leaves out. they're rows of the list as it came,
+/// which isn't the real count when the list itself was cut
+fn more_rows(n: usize, whole: bool, indent: &str) -> String {
+    if whole {
+        format!("{indent}+{n} more")
+    } else {
+        format!("{indent}+{n} more in the list")
+    }
+}
+
 /// the services part: every call, 10 at most. on an image with systemd as
 /// pid 1 the rows are systemd's (source systemd): units it really ran
 fn services_lines(p: Option<&serde_json::Value>, out: &mut Vec<String>) {
@@ -556,7 +566,7 @@ fn services_lines(p: Option<&serde_json::Value>, out: &mut Vec<String>) {
             ));
         }
         if units.len() > SERVICE_LINES {
-            out.push(format!("    +{} more", units.len() - SERVICE_LINES));
+            out.push(more_rows(units.len() - SERVICE_LINES, whole, "    "));
         }
         if calls.is_empty() {
             if !whole {
@@ -587,7 +597,7 @@ fn services_lines(p: Option<&serde_json::Value>, out: &mut Vec<String>) {
         ));
     }
     if calls.len() > SERVICE_LINES {
-        out.push(format!("    +{} more", calls.len() - SERVICE_LINES));
+        out.push(more_rows(calls.len() - SERVICE_LINES, whole, "    "));
     }
     if !whole {
         out.push("    (the list may be missing some)".into());
@@ -658,6 +668,9 @@ fn processes_lines(p: &serde_json::Value, out: &mut Vec<String>, limits: &mut Ve
                 st(l, "exe").unwrap_or("?"),
                 argv.join(" ")
             ));
+        }
+        if left.len() > SERVICE_LINES {
+            out.push(more_rows(left.len() - SERVICE_LINES, whole, "      "));
         }
         if !whole {
             out.push("      (the list may be missing some)".into());
@@ -1030,6 +1043,40 @@ mod tests {
         ] {
             assert!(t.contains(want), "{want}\n{t}");
         }
+    }
+
+    #[test]
+    fn a_cut_list_does_not_count_the_real_rows() {
+        let calls: Vec<_> = (0..13)
+            .map(|i| serde_json::json!({"t": 1.0, "tool": "systemctl", "argv": [format!("u{i}")], "uid": 0, "source": "stand-in", "states": []}))
+            .collect();
+        let r = |complete| {
+            serde_json::json!({
+                "files": {"seen": false, "why": "no_vm"},
+                "processes": {"seen": true, "by": "guest", "why": null, "complete": complete, "started": 1, "programs": 1, "lost": 0,
+                  "not_listed": 0, "rows_cut": 0, "execs": [], "left_running": [], "services": calls}
+            })
+        };
+        let whole = lines(&head("exited"), &r(true), None).join("\n");
+        assert!(whole.contains("    +3 more\n"), "{whole}");
+        let cut = lines(&head("exited"), &r(false), None).join("\n");
+        assert!(cut.contains("    +3 more in the list\n"), "{cut}");
+        assert!(cut.contains("(the list may be missing some)"), "{cut}");
+    }
+
+    #[test]
+    fn left_running_says_what_it_cut() {
+        let left: Vec<_> = (0..13)
+            .map(|i| serde_json::json!({"exe": format!("/bin/p{i}"), "argv": []}))
+            .collect();
+        let r = serde_json::json!({
+            "files": {"seen": false, "why": "no_vm"},
+            "processes": {"seen": true, "by": "guest", "why": null, "complete": true, "started": 1, "programs": 1, "lost": 0,
+              "not_listed": 0, "rows_cut": 0, "execs": [], "left_running": left, "services": []}
+        });
+        let t = lines(&head("exited"), &r, None).join("\n");
+        assert!(t.contains("/bin/p9") && !t.contains("/bin/p10"), "{t}");
+        assert!(t.contains("      +3 more"), "{t}");
     }
 
     #[test]

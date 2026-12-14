@@ -330,8 +330,14 @@ impl RunArgs {
         ];
         let mut opt = |k: &str, val: Option<String>| {
             if let Some(val) = val {
-                v.push(format!("--{k}"));
-                v.push(val);
+                // a value that looks like a flag has to stay attached to its
+                // option, or the far end reads it as another one
+                if val.starts_with('-') {
+                    v.push(format!("--{k}={val}"));
+                } else {
+                    v.push(format!("--{k}"));
+                    v.push(val);
+                }
             }
         };
         opt("cpus", self.cpus.map(|n| n.to_string()));
@@ -356,6 +362,8 @@ impl RunArgs {
             if self.user {
                 v.push("--user".into());
             }
+            // an image named like a flag stays an image on the far end
+            v.push("--".into());
             v.push(self.img.clone());
             return v;
         }
@@ -1247,7 +1255,7 @@ mod tests {
         let s = <S as clap::Parser>::try_parse_from(["shell", "--wait", "1m", "debian"]).unwrap();
         assert_eq!(
             shell_run_args(&s.a).remote_argv(n, false)[3..],
-            ["--wait", "1m", "debian"]
+            ["--wait", "1m", "--", "debian"]
         );
     }
 
@@ -1543,6 +1551,17 @@ mod tests {
     }
 
     #[test]
+    fn remote_argv_keeps_a_flag_shaped_value_with_its_option() {
+        let n = "0123456789abcdef0123456789abcdef";
+        let a = parse(&["--img=-weird", "--", "x"]);
+        let argv = a.remote_argv(n, false);
+        assert!(argv.contains(&"--img=-weird".to_string()), "{argv:?}");
+        assert!(!argv.contains(&"-weird".to_string()), "{argv:?}");
+        let back = parse(&argv[1..].iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(back.img, "-weird");
+    }
+
+    #[test]
     fn remote_argv_takes_the_log_mode() {
         let n = "0123456789abcdef0123456789abcdef";
         for (mode, want) in [
@@ -1563,7 +1582,7 @@ mod tests {
         }
         let s = <S as clap::Parser>::try_parse_from(["shell", "--log", "none", "debian"]).unwrap();
         let sh = shell_run_args(&s.a).remote_argv(n, false);
-        assert_eq!(sh[3..], ["--log", "none", "debian"]);
+        assert_eq!(sh[3..], ["--log", "none", "--", "debian"]);
     }
 
     #[test]

@@ -437,17 +437,9 @@ fn run(cfg: &Config, a: &RunArgs) -> Result<u8> {
         guest_proto: Some(p.proto),
         user: Some(if p.user { "burner" } else { "root" }),
     });
-    // the parser reads what a VM wrote, so it must never share an id with one
     #[cfg(target_os = "linux")]
-    {
-        let (pu, pg) = sys::user_ids(result::PARSE_USER)
-            .with_context(|| format!("no {} user, see burner doctor", result::PARSE_USER))?;
-        if cfg.vm_uids().contains(&pu) || cfg.vm_uids().contains(&pg) {
-            anyhow::bail!(
-                "{} has a uid or gid in the VM range (jail.uid_base), see burner doctor",
-                result::PARSE_USER
-            );
-        }
+    if let Some(why) = old_parse_clash(cfg, sys::user_ids(OLD_PARSE_USER)) {
+        anyhow::bail!(why);
     }
     let runs = cfg.paths.root.join("run");
     fs::create_dir_all(&runs)?;
@@ -1048,9 +1040,15 @@ fn run_vm(
                 json::note_warning(Kind::Result, msg, false);
                 diag.put(format!("burner: {msg}\n").as_bytes(), None);
             }
-            say_guest_word(&shown, disagree, meta.ended.as_deref(), &diag);
+            let reach = reach_at_end(shown.reach, p.proto, meta.ctl.as_deref());
+            say_guest_word(
+                &Live { reach, ..shown },
+                disagree,
+                meta.ended.as_deref(),
+                &diag,
+            );
             if p.proto >= 2 && meta.ctl.as_deref() == Some("shared") {
-                let msg = "this image's guest init couldn't keep its control state out of the job's reach (no mount namespace)";
+                let msg = "this image's guest init couldn't keep its control state out of the job's reach (no mount namespace, or the job's copy of /result wouldn't unmount)";
                 json::note_warning(Kind::Result, msg, false);
                 diag.put(format!("burner: {msg}\n").as_bytes(), None);
             }
@@ -1890,6 +1888,24 @@ fn build_job(
     Ok(())
 }
 
+/// the account older installs ran the result parser as. nothing runs as it
+/// now and a host without it is fine, but one that still has it can't also
+/// have a VM or helper run under its uid or gid
+#[cfg(target_os = "linux")]
+const OLD_PARSE_USER: &str = "burner-parse";
+
+/// `ids` are that account's uid and gid, if it exists
+#[cfg(target_os = "linux")]
+fn old_parse_clash(cfg: &Config, ids: Option<(u32, u32)>) -> Option<String> {
+    let (u, g) = ids?;
+    let all = cfg.all_uids();
+    (all.contains(&u) || all.contains(&g)).then(|| {
+        format!(
+            "{OLD_PARSE_USER} has a uid or gid in the VM range (jail.uid_base), see burner doctor"
+        )
+    })
+}
+
 /// the lowest of 0..n not in `taken`
 fn first_free(taken: &[u32], n: u32) -> Option<u32> {
     (0..n).find(|i| !taken.contains(i))
@@ -2209,8 +2225,9 @@ fn tail_of(path: &Path, n: u64) -> Vec<u8> {
     v
 }
 
-/// where the command shared guest init's processes (debian-systemd's unit
-/// mode, or no namespace of its own), a root one can read the frames' key
+/// where the command could reach guest init's control state (it shared init's
+/// processes: debian-systemd's unit mode, or no namespace of its own; or
+/// its /result mount stayed attached), a root one can read the frames' key
 /// and rewrite what init reads and keeps, so what burner can't check from
 /// here is said to be the guest's word: the split of the live view and where
 /// each stream goes on after it, once there was a live view, and a poweroff
@@ -2229,18 +2246,29 @@ fn guest_word(shown: &Live, differs: bool, ended: Option<&str>) -> Vec<(Kind, St
     if shown.stdout_shown > 0 || shown.stderr_shown > 0 || cut {
         said.push((
             Kind::Output,
-            "the command shared guest init's processes in this VM, so which live bytes were stderr (stderr_live_bytes) and where stdout and stderr go on after the live view are the guest's word".to_string(),
+            "the command could reach guest init's control state in this VM (shared processes, or a result mount that stayed attached), so which live bytes were stderr (stderr_live_bytes) and where stdout and stderr go on after the live view are the guest's word".to_string(),
             differs || cut,
         ));
     }
     if let Some(e @ ("poweroff" | "reboot")) = ended {
         said.push((
             Kind::Result,
-            format!("the command shared guest init's processes and files in this VM, so this {e} is guest init's reading and the guest's word: a root command can change what it reads"),
+            format!("the command could reach guest init's control state in this VM (shared processes, or a result mount that stayed attached), so this {e} is guest init's reading and the guest's word: a root command can change what it reads"),
             true,
         ));
     }
     said
+}
+
+/// the reach the console announced, unless init's own word at the end is
+/// that the job could reach its control state after all: its detach of /result
+/// failed after the key line said `own`
+fn reach_at_end(announced: Option<Reach>, proto: u32, ctl: Option<&str>) -> Option<Reach> {
+    if proto >= 2 && ctl == Some("shared") {
+        Some(Reach::Shared)
+    } else {
+        announced
+    }
 }
 
 /// the json's guest's-word warnings for this run, and on stderr the ones to print
@@ -2293,6 +2321,30 @@ mod tests {
             stderr_shown: err,
             frames_cut: cut,
             reach,
+        }
+    }
+
+    #[test]
+    fn a_failed_detach_after_own_is_the_guest_s_word() {
+        let own = Some(Reach::Own);
+        assert_eq!(reach_at_end(own, 3, None), own);
+        assert_eq!(reach_at_end(own, 3, Some("own")), own);
+        assert_eq!(reach_at_end(own, 3, Some("shared")), Some(Reach::Shared));
+        assert_eq!(reach_at_end(None, 3, Some("shared")), Some(Reach::Shared));
+        assert_eq!(reach_at_end(own, 1, Some("shared")), own);
+        let live = |reach| shown(Outcome::Done, 4, 0, 0, reach);
+        let r = reach_at_end(own, 3, Some("shared"));
+        assert!(guest_word(&live(own), false, None).is_empty());
+        assert!(!guest_word(&live(r), false, None).is_empty());
+    }
+
+    #[test]
+    fn the_guest_word_warning_doesnt_claim_shared_processes() {
+        // a failed detach can leave the job in a pid namespace of its own
+        let l = shown(Outcome::Done, 4, 0, 0, Some(Reach::Shared));
+        for (_, m, _) in guest_word(&l, true, Some("poweroff")) {
+            assert!(!m.contains("shared guest init"), "{m}");
+            assert!(m.contains("control state"), "{m}");
         }
     }
 
@@ -2801,6 +2853,20 @@ mod tests {
 mod linux_tests {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    #[test]
+    fn the_old_parser_account_may_be_missing_but_not_overlap() {
+        let cfg = Config::default();
+        let base = cfg.jail.uid_base;
+        assert_eq!(old_parse_clash(&cfg, None), None);
+        assert_eq!(old_parse_clash(&cfg, Some((990, 990))), None);
+        assert_eq!(old_parse_clash(&cfg, Some((base - 1, base + 4096))), None);
+        for ids in [(base, 990), (990, base), (base + 4095, 990)] {
+            assert!(old_parse_clash(&cfg, Some(ids)).is_some(), "{ids:?}");
+        }
+    }
 
     #[test]
     fn bin_has_to_be_roots_alone() {
