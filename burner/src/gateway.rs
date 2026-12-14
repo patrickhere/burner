@@ -108,7 +108,7 @@ pub const KEY: i32 = 7;
 /// web and open: the pipe the ranges its answers may not hold come down,
 /// closed at its end
 pub const BLOCKED: i32 = 9;
-/// the most the blocked ranges may take: far under what a pipe holds
+/// the most the blocked ranges may take: key_pipe sizes the pipe for it
 pub const BLOCKED_MAX: usize = 32 << 10;
 /// tcp streams from the guest at once, and how long one may idle
 const STREAMS: usize = 8;

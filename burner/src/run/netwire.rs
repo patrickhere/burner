@@ -605,8 +605,27 @@ pub(super) fn watch_linux(tap: &str) -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 fn key_pipe(secret: &[u8]) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::io::Write;
+    use std::os::fd::AsRawFd;
     let (r, w) = crate::sys::pipe()?;
-    // far less than a pipe holds, so this never waits on the reader
+    // the reader isn't there yet, so the whole of it has to fit: a pipe can
+    // be smaller than the default (a user over its pipe pages gets one page)
+    let cap = |cmd| {
+        // SAFETY: fcntl on a pipe we own, with no pointer argument
+        unsafe { libc::fcntl(w.as_raw_fd(), cmd) }
+    };
+    if usize::try_from(cap(libc::F_GETPIPE_SZ)).unwrap_or(0) < secret.len() {
+        // SAFETY: as above, the size is the argument
+        let n = unsafe {
+            libc::fcntl(
+                w.as_raw_fd(),
+                libc::F_SETPIPE_SZ,
+                libc::c_int::try_from(secret.len()).unwrap_or(libc::c_int::MAX),
+            )
+        };
+        if usize::try_from(n).unwrap_or(0) < secret.len() {
+            return Err(std::io::Error::other("the pipe can't hold it"));
+        }
+    }
     std::fs::File::from(w).write_all(secret)?;
     Ok(r)
 }
@@ -1338,6 +1357,25 @@ pub(super) fn finish(cfg: &Config) -> Option<NetLog> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_secret_bigger_than_a_default_pipe_doesnt_wait_for_a_reader() {
+        use std::io::Read;
+        let secret = vec![b'k'; 70_000];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = secret.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(super::key_pipe(&s));
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("key_pipe waited for a reader that isn't there")
+            .unwrap();
+        let mut got = Vec::new();
+        std::fs::File::from(r).read_to_end(&mut got).unwrap();
+        assert_eq!(got, secret);
+    }
+
     use super::*;
     use std::net::Ipv4Addr;
 
