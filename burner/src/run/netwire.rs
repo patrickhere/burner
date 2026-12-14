@@ -9,7 +9,8 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::Ipv4Addr;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -100,10 +101,30 @@ pub(super) fn notices(on: bool) {
     NOTICES.store(on, Ordering::SeqCst);
 }
 
-/// the rate notice, once, when the collector has one to give
+/// the rate notice, once, when the collector has one to give. this runs with
+/// the collector's lock held, so it only queues the line: a thread of its own
+/// writes it. a stderr that blocks stalls that thread and nothing else, and a
+/// queue that is full drops the line (there is one notice a run)
 fn notice(c: &mut Collector) {
     if c.rate_notice() && NOTICES.load(Ordering::SeqCst) {
-        eprintln!("{}", crate::netlog::RATE_NOTICE);
+        static OUT: OnceLock<SyncSender<&'static str>> = OnceLock::new();
+        let tx = OUT.get_or_init(|| {
+            let (tx, rx) = sync_channel(NOTICE_QUEUE);
+            std::thread::spawn(move || write_notices(rx, &mut std::io::stderr()));
+            tx
+        });
+        let _ = tx.try_send(crate::netlog::RATE_NOTICE);
+    }
+}
+
+/// how many notices wait for the writer
+const NOTICE_QUEUE: usize = 4;
+
+/// write what comes in, a line each, until the sender is gone. an error on
+/// the sink ends nothing: the notice is a courtesy, the run goes on
+fn write_notices(rx: Receiver<&'static str>, out: &mut impl std::io::Write) {
+    for line in rx {
+        let _ = writeln!(out, "{line}");
     }
 }
 
@@ -1755,5 +1776,38 @@ mod tests {
         assert_eq!(c.lost, 4);
         // the producer's own word, kept apart from numbering gaps
         assert_eq!(said.load(Ordering::SeqCst), 4);
+    }
+    /// a sink that refuses everything
+    struct Broken;
+    impl std::io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }
+    }
+
+    #[test]
+    fn a_notice_sink_that_fails_does_not_panic_or_end_the_writer() {
+        let (tx, rx) = sync_channel(NOTICE_QUEUE);
+        tx.send("a").unwrap();
+        tx.send("b").unwrap();
+        drop(tx);
+        // returns once the sender is gone, having tried both
+        write_notices(rx, &mut Broken);
+    }
+
+    #[test]
+    fn a_blocked_notice_sink_never_blocks_the_sender() {
+        let (tx, rx) = sync_channel::<&'static str>(NOTICE_QUEUE);
+        // nobody reads: the writer is stuck on its sink
+        for _ in 0..NOTICE_QUEUE {
+            tx.try_send("x").unwrap();
+        }
+        let t = Instant::now();
+        assert!(tx.try_send("x").is_err());
+        assert!(t.elapsed() < Duration::from_secs(1));
+        drop(rx);
     }
 }
