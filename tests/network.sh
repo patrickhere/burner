@@ -64,10 +64,10 @@ for t in ${BURNER_TEST_TARGETS:-}; do candidates+=("extra ${t%:*} ${t##*:}"); do
 
 declare -A seen rebound
 probes=""; blocked=(); targets=(); rebinds=(); nreach=0
-# dns rebinding: a name that resolves to a blocked address is refused when the
-# VM connects, the filter goes by address. sslip.io answers 10-1-0-1.sslip.io
-# with 10.1.0.1. resolves-* says the resolver did hand out the private
-# address; a resolver that refuses those makes the check moot, not passed
+# dns rebinding: sslip.io answers 10-1-0-1.sslip.io with 10.1.0.1. burner's
+# gateway takes an address the VM can't reach out of the answer, so the guest
+# is never handed it (resolves-*) and can't connect to the name (rebind-*),
+# and the log has a blocked dns row with reason special for the name
 rebind() {  # name ip port
     local host="${2//./-}.sslip.io"
     probes+="p resolves-$1 \"nslookup $host | grep -qE '^Address( [0-9]+)?: $2( |\\\$)'\""$'\n'
@@ -218,12 +218,9 @@ peer_check "$T/web.txt" web
 if [ "$peer" = yes ]; then expect "$T/web.txt" other-gw-dns BLOCKED web; fi
 rebind_expect() {  # file mode
     for r in "${rebinds[@]}"; do
-        read -r k _ _ host <<< "$r"
-        if grep -qx "OPEN resolves-$k" "$1"; then
-            expect "$1" "rebind-$k" BLOCKED "$2"
-        else
-            echo "SKIP  $2: rebind-$k  (the resolver didn't hand out $host's private address)"
-        fi
+        read -r k _ _ _ <<< "$r"
+        expect "$1" "resolves-$k" BLOCKED "$2"
+        expect "$1" "rebind-$k" BLOCKED "$2"
     done
 }
 rebind_expect "$T/web.txt" web
@@ -289,11 +286,11 @@ check $? "log: a name the guest made up, byte for byte ($capture)" "not in the l
 named=""
 for r in "${rebinds[@]}"; do
     read -r k ip port host <<< "$r"
-    grep -qx "OPEN resolves-$k" "$T/web.txt" || continue
-    logq "$T/web.log" verdict=blocked "dst=$ip" "port=$port" "names~$host" && named+=" $k"
+    logq "$T/web.log" verdict=blocked kind=dns reason=special "name=$host" && named+=" $k"
 done
-[ -n "$named" ] && ok "log: rebinding attempts show the name that pointed at the blocked address ($named)" \
-  || bad "log: rebinding names" "none of ${#rebinds[@]} rows had the sslip.io name"
+[ "${#rebinds[@]}" -gt 0 ] && [ "$(wc -w <<< "$named")" = "${#rebinds[@]}" ] \
+  && ok "log: each rebinding name has a blocked dns row, reason special ($named)" \
+  || bad "log: rebinding names" "rows for:$named of ${#rebinds[@]}"
 [ "$(logf "$T/web.log" complete)" = true ] && [ "$(logf "$T/web.log" lost)" = 0 ] && ok "log: complete, nothing lost" \
   || bad "log: complete" "complete=$(logf "$T/web.log" complete) lost=$(logf "$T/web.log" lost)"
 # the summary is the last thing burner says before the json
@@ -994,8 +991,9 @@ for _ in $(seq 20); do
 done
 wrong=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$eport/" 2>/dev/null)
 ls_has=$(sudo burner ls | grep -c "127.0.0.1:$eport->8000")
-listen=$(ss -Htln "sport = :$eport" | awk '{print $4}')
-[ -n "$eport" ] && [ "$got" = exposed-ok ] && [ "$wrong" = 403 ] && [ "$ls_has" = 1 ] && [ "$listen" = "127.0.0.1:$eport" ] \
+listen=$(ss -Htln "sport = :$eport" | awk '{print $4}' | sort | tr '\n' ' ')
+[ -n "$eport" ] && [ "$got" = exposed-ok ] && [ "$wrong" = 403 ] && [ "$ls_has" = 1 ] \
+  && { [ "$listen" = "127.0.0.1:$eport " ] || [ "$listen" = "127.0.0.1:$eport [::1]:$eport " ]; } \
   && ok "--expose: the printed name gets to the VM's port, 127.0.0.1 gets a 403, burner ls shows it, it listens on loopback only" \
   || bad "--expose" "port=$eport got=$(printf %s "$got" | head -c 80) wrong=$wrong ls=$ls_has listen=$listen $(head -c 300 "$T/ex.err")"
 wit=$(sudo nft list chain inet burner_test_expose post | sed -n 's/.*oifname \(!= \)\{0,1\}"bn\*" counter packets \([0-9]*\) .*/\2/p' | tr '\n' ' ')
