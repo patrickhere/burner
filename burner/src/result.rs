@@ -77,6 +77,9 @@ pub struct Meta {
     /// run on another vcpu
     #[serde(default)]
     pub unguarded: bool,
+    /// processes the guest kernel's oom killer killed, from result/oom
+    #[serde(default)]
+    pub oom_kills: u64,
 }
 
 /// reads exactly `left` bytes or fails: a member whose body runs past the end
@@ -791,6 +794,9 @@ fn walk_guest<W: Write>(
                 meta.err_live = Some(read_lossy(&mut e)?)
             }
             "result/reboot.off" if layout == Layout::Guest => meta.unguarded = true,
+            "result/oom" if size <= 20 && layout == Layout::Guest => {
+                meta.oom_kills = read_small(&mut e)?.trim().parse().unwrap_or(0)
+            }
             "result/helper" if size <= 8 && layout == Layout::Guest => {
                 meta.helper = read_small(&mut e)?.trim() == "yes"
             }
@@ -1108,6 +1114,16 @@ mod tests {
         ]))
         .unwrap();
         assert!(ug.unguarded && !ok.unguarded && !off.unguarded);
+        // the guest's oom kills, a count or nothing
+        let oom = |b: &[u8]| {
+            walk_bytes(&tar_of(&[("result/rc", b"137\n"), ("result/oom", b)]))
+                .unwrap()
+                .oom_kills
+        };
+        assert_eq!(oom(b"2\n"), 2);
+        assert_eq!(oom(b"lots\n"), 0);
+        assert_eq!(oom(&[b'9'; 21]), 0);
+        assert_eq!(ok.oom_kills, 0);
         // a poweroff -f that killed both captures, stderr's after its live
         // view failed: the helper's states are all that says so
         let cut = walk_bytes(&tar_of(&[

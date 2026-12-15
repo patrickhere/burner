@@ -1007,6 +1007,11 @@ fn run_vm(
             if let Some(pr) = &meta.problem {
                 diag.put(problem_line(pr, meta.guest_error).as_bytes(), None);
             }
+            if meta.oom_kills > 0 {
+                let msg = oom_line(meta.oom_kills, p.mem_mib);
+                json::note_warning(Kind::Oom, &msg, false);
+                diag.put(format!("burner: {msg}\n").as_bytes(), None);
+            }
             // a stand-in that said yes is never silent about it
             if let Some((line, warning)) = guest.as_ref().and_then(super::report::stand_in_line) {
                 json::note_warning(Kind::Services, warning, false);
@@ -1199,6 +1204,15 @@ fn problem_line(pr: &str, guest: bool) -> String {
     } else {
         format!("burner: {said}\n")
     }
+}
+
+/// the line after the output when the guest ran out of memory: a command
+/// killed by the oom killer looks like any other SIGKILL otherwise
+fn oom_line(kills: u64, mem_mib: u32) -> String {
+    let what = if kills == 1 { "process" } else { "processes" };
+    format!(
+        "the guest ran out of memory and its oom killer killed {kills} {what}, with --mem {mem_mib}. a bigger --mem may get it through"
+    )
 }
 
 fn from_result(meta: &result::Meta) -> FromResult {
@@ -2310,6 +2324,15 @@ mod tests {
             problem_line("result has x twice", false),
             "burner: result has x twice\n"
         );
+    }
+
+    #[test]
+    fn an_oom_kill_names_the_memory() {
+        assert_eq!(
+            oom_line(1, 3072),
+            "the guest ran out of memory and its oom killer killed 1 process, with --mem 3072. a bigger --mem may get it through"
+        );
+        assert!(oom_line(3, 512).contains("killed 3 processes, with --mem 512."));
     }
 
     /// a run's console as stream leaves it: (stdout shown, stderr shown,

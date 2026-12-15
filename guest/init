@@ -1148,6 +1148,9 @@ end_job() {
 # result + /out onto the raw result disk
 send_result() {
     cd / || halt
+    # what the guest kernel's oom killer killed, for the line after the output
+    oom=$(sed -n 's/^oom_kill //p' /proc/vmstat 2>/dev/null)
+    [ "${oom:-0}" -gt 0 ] 2>/dev/null && echo "$oom" > /result/oom
     # result + /out straight onto the raw result disk, no copies on scratch
     # a run whose /out didn't make it back has failed, whatever the command returned.
     # if even the small tar fails, the host finds no exit code and fails the run too
