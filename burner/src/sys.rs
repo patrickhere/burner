@@ -372,6 +372,17 @@ pub fn is_tty(fd: i32) -> bool {
     unsafe { libc::isatty(fd) == 1 }
 }
 
+/// two fds onto one file, pipe or terminal, where a write to either lands
+/// between the other's
+pub fn same_file(a: i32, b: i32) -> bool {
+    let id = |fd| {
+        // SAFETY: zeroed stat is a valid out-parameter for fstat
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev, st.st_ino))
+    };
+    id(a).is_some_and(|x| id(b) == Some(x))
+}
+
 /// setrlimit's resource type: its own typedef on glibc, a plain int on musl
 #[cfg(target_env = "gnu")]
 pub type Resource = libc::__rlimit_resource_t;
@@ -1148,6 +1159,24 @@ impl Drop for Awake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_file_sees_through_dups() {
+        let (_r, w) = pipe().unwrap();
+        let (r2, _w2) = pipe().unwrap();
+        let w = w.as_raw_fd();
+        // SAFETY: dup of a fd we hold
+        let dup = unsafe { libc::dup(w) };
+        assert!(same_file(w, dup));
+        assert!(!same_file(w, r2.as_raw_fd()));
+        // SAFETY: closing the dup made above
+        unsafe { libc::close(dup) };
+        assert!(!same_file(w, dup), "a closed fd is nothing");
+        let p = std::env::temp_dir().join(format!("burner-same-{}", random_hex(6).unwrap()));
+        let (f1, f2) = (File::create(&p).unwrap(), File::open(&p).unwrap());
+        assert!(same_file(f1.as_raw_fd(), f2.as_raw_fd()), "opened twice");
+        let _ = fs::remove_file(&p);
+    }
 
     #[test]
     fn own_session_leaves_the_callers() {

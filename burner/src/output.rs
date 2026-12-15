@@ -48,8 +48,11 @@ impl Out {
             Dest::Stderr => (2, Box::new(std::io::stderr())),
             Dest::Null => (-1, Box::new(std::io::sink())),
         };
+        // stdout onto the same file as stderr takes stderr's gate too, so a
+        // line of burner's own or a json record can't land inside its chunk
         let gate = match dest {
             Dest::Stderr => stderr_gate(),
+            Dest::Stdout if crate::sys::same_file(1, 2) => stderr_gate(),
             _ => Arc::new(Mutex::new(())),
         };
         Out::gated(w, crate::sys::is_tty(fd), None, gate)
