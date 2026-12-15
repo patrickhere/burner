@@ -483,6 +483,7 @@ it only ever runs `burner` (or `$BURNER`), on linux through sudo when you're not
 - the network: `systemctl status burner-net`, and `sudo burner net show` for the rules. a VM with no internet on a docker host is usually docker's FORWARD drop policy, doctor prints the two lines that fix it
 - `cleanup-failed` in `burner ls` means a VM stopped but something of it (its cgroup, tap or jail dir) couldn't be removed yet. the reaper retries every 30s and the slot stays taken until it's gone
 - [upgrade and uninstall](#upgrade-and-uninstall) says how to take it all back off
+- bugs and requests go in [github issues](https://github.com/patrickhere/burner/issues). the [tangled mirror](https://tangled.org/patrickhere.tngl.sh/burner) gets the same pushes, but issues there aren't watched
 
 ## tests
 
