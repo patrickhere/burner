@@ -557,11 +557,12 @@ fn run_vm(
     });
     let tar_out = a.result.map(|_| Out::new(Dest::Stdout));
     // protocol 3 without --merge-output: the command's stderr on stderr,
-    // live like stdout, and from err.txt after. when stdout's live view is
-    // on stderr too, both go out through one writer in the console's order,
-    // so a line of one can't get the other's bytes inside it
+    // live like stdout, and from err.txt after. when stdout's live view goes
+    // to the same place as stderr (it's on stderr, or 2>&1, or one terminal),
+    // both go out through one writer in the console's order, so a line of
+    // one can't get the other's bytes inside it
     let err_live = p.split().then(|| {
-        if live_on_stderr {
+        if live_on_stderr || sys::same_file(1, 2) {
             live.share()
         } else {
             Out::new(Dest::Stderr)
