@@ -188,13 +188,25 @@ got=$(tar -C "$T/proj" -c bin | sudo burner run --img "$IMG" --in tar -- 'cat /w
 s=$(date +%s); sudo burner run --img "$IMG" --ttl 15s -- 'sleep 300' </dev/null >/dev/null 2>&1; rc=$?; e=$(date +%s)
 [ "$rc" = 124 ] && [ $((e-s)) -le 25 ] && ok "ttl kill at 15s (took $((e-s))s)" || bad "ttl" "rc=$rc secs=$((e-s))"
 
-# 10 concurrency: 2 run, the 3rd waits
-s=$(date +%s)
-for i in 1 2 3; do ( sudo burner run --img "$IMG" "${SMALL[@]}" --tag t$i -- 'sleep 12' </dev/null >/dev/null 2>"$T/c$i.err"; echo $? > "$T/c$i.rc" ) & sleep 0.5; done
-sleep 6; running=$(sudo burner ls | grep -c '^burner-'); wait; e=$(date +%s)
-grep -q 'waiting for a slot' "$T"/c*.err && [ "$running" = 2 ] && [ "$(cat "$T"/c*.rc | sort -u)" = 0 ] && [ $((e-s)) -ge 24 ] \
-  && ok "concurrency: 2 ran, 3rd queued, all finished (${running} at once, $((e-s))s)" \
-  || bad "concurrency" "running=$running rcs=$(cat "$T"/c*.rc | tr '\n' ' ') secs=$((e-s))"
+# this box's limits: the tests that fill every slot or the memory budget size
+# their runs to these, and skip when no run of theirs could
+cfgj=$(sudo burner config --json)
+max_vms=$(jq -r '.result.limits.max_vms' <<<"$cfgj")
+total_mem=$(jq -r '.result.limits.total_mem_mib' <<<"$cfgj")
+max_mem=$(jq -r '.result.limits.mem_mib' <<<"$cfgj")
+small_mem=${SMALL[3]}
+
+# 10 concurrency: max_vms run, the next one waits
+if [ "$max_vms" -ge 1 ] && [ "$max_vms" -le 8 ] && [ $((max_vms * small_mem)) -le "$total_mem" ]; then
+    s=$(date +%s)
+    for i in $(seq $((max_vms + 1))); do ( sudo burner run --img "$IMG" "${SMALL[@]}" --tag t$i -- 'sleep 12' </dev/null >/dev/null 2>"$T/c$i.err"; echo $? > "$T/c$i.rc" ) & sleep 0.5; done
+    sleep 6; running=$(sudo burner ls | grep -c '^burner-'); wait; e=$(date +%s)
+    grep -q 'waiting for a slot' "$T"/c*.err && [ "$running" = "$max_vms" ] && [ "$(cat "$T"/c*.rc | sort -u)" = 0 ] && [ $((e-s)) -ge 24 ] \
+      && ok "concurrency: $max_vms ran, the next queued, all finished (${running} at once, $((e-s))s)" \
+      || bad "concurrency" "max_vms=$max_vms running=$running rcs=$(cat "$T"/c*.rc | tr '\n' ' ') secs=$((e-s))"
+else
+    echo "SKIP  concurrency  (limits.max_vms is $max_vms and total_mem_mib $total_mem: needs 1 to 8 slots that ${small_mem}M VMs fill)"
+fi
 
 # 10b two VMs at once: each firecracker runs as its own uid out of jail.uid_base
 for i in 1 2; do ( sudo burner run --img "$IMG" "${SMALL[@]}" --tag u$i -- 'sleep 10' </dev/null >/dev/null 2>&1 ) & done
@@ -205,10 +217,15 @@ base=$(sudo burner config | awk '$1 == "uid_base" {print $3}')
 [ -n "$base" ] && echo "$uids" | awk -v b="$base" '{ for (i = 1; i <= NF; i++) if ($i < b || $i >= b + 1024) exit 1; exit NF != 2 }' \
   && ok "two VMs run as two uids from the VM range ($uids)" || bad "VM uids" "uids=$uids base=$base"
 
-# 11 total memory budget: 2 x 2G cannot run together
-( sudo burner run --img "$IMG" --mem 2048 -- 'sleep 8' </dev/null >/dev/null 2>&1 ) & sleep 3
-sudo burner run --img "$IMG" --mem 2048 -- 'true' </dev/null >/dev/null 2>"$T/m.err"; wait
-grep -q 'waiting for a slot' "$T/m.err" && ok "3G total memory budget enforced" || bad "memory budget" "$(cat "$T/m.err")"
+# 11 total memory budget: two VMs of just over half of it cannot run together
+half=$((total_mem / 2 + 1))
+if [ "$max_vms" -ge 2 ] && [ "$half" -le "$max_mem" ]; then
+    ( sudo burner run --img "$IMG" --mem "$half" -- 'sleep 8' </dev/null >/dev/null 2>&1 ) & sleep 3
+    sudo burner run --img "$IMG" --mem "$half" -- 'true' </dev/null >/dev/null 2>"$T/m.err"; wait
+    grep -q 'waiting for a slot' "$T/m.err" && ok "${total_mem}M total memory budget enforced" || bad "memory budget" "$(cat "$T/m.err")"
+else
+    echo "SKIP  memory budget  (limits.max_vms is $max_vms, and two VMs of ${half}M need limits.mem_mib $max_mem to allow that)"
+fi
 
 # 12 sudo burner kill: the killed run exits 130, whether the kill lands while the
 # job runs or while the VM is still booting (the VM can die before burner's own
@@ -245,20 +262,26 @@ head=$(sudo env -u SUDO_UID burner ls | head -n 1)
   || bad "ls and kill owners" "noroot=$r1,$r2 other=$ov kill=$rk head=$head mine=$(head -c 200 <<<"$mine")"
 
 # 12c kill --tag and --mine stop the caller's VMs and nobody else's, and
-# --wait gives up queueing when it says
-( sudo burner run --img "$IMG" "${SMALL[@]}" --tag grp -- 'sleep 300' </dev/null >/dev/null 2>"$T/g1.err"; echo $? > "$T/g1.rc" ) &
-( sudo env SUDO_UID=4242 burner run --img "$IMG" "${SMALL[@]}" --tag grp -- 'sleep 300' </dev/null >/dev/null 2>&1; echo $? > "$T/g2.rc" ) &
-for _ in $(seq 40); do [ "$(sudo env -u SUDO_UID burner ls | grep -c ' grp ')" = 2 ] && break; sleep 0.25; done
-ws=$(date +%s); sudo burner run --img "$IMG" "${SMALL[@]}" --wait 3s -- true </dev/null >/dev/null 2>"$T/w.err"; rw=$?; we=$(date +%s)
-kt=$(sudo burner kill --tag grp --json); rt=$?
-left=$(sudo env -u SUDO_UID burner ls | grep -c ' grp ')
-km=$(sudo burner kill --mine); rm_=$?
-sudo env SUDO_UID=4242 burner kill --mine >/dev/null; wait
-[ "$rw" = 125 ] && grep -q 'no free slot after 3s' "$T/w.err" && [ $((we - ws)) -le 15 ] \
-  && [ "$rt" = 0 ] && printf '%s' "$kt" | jq -e '(.result.vms | length) == 1 and .result.vms[0].state == "gone"' >/dev/null && [ "$left" = 1 ] \
-  && [ "$rm_" = 0 ] && [ "$km" = "no VMs of yours running" ] && [ "$(cat "$T/g1.rc")" = 130 ] && [ "$(cat "$T/g2.rc")" = 130 ] \
-  && ok "kill --tag and --mine stop only the caller's VMs, --wait 3s gives up (125)" \
-  || bad "kill --tag/--mine, --wait" "wait=$rw $((we - ws))s tag=$rt left=$left mine=$rm_ '$km' rcs=$(cat "$T/g1.rc" "$T/g2.rc" | tr '\n' ' ') $(head -c 200 <<<"$kt")"
+# --wait gives up queueing when it says. every slot has to be taken for that:
+# the two grp VMs and, on a box with more than 2, other users' fillers
+if [ "$max_vms" -ge 2 ] && [ $((max_vms * small_mem)) -le "$total_mem" ]; then
+    ( sudo burner run --img "$IMG" "${SMALL[@]}" --tag grp -- 'sleep 300' </dev/null >/dev/null 2>"$T/g1.err"; echo $? > "$T/g1.rc" ) &
+    ( sudo env SUDO_UID=4242 burner run --img "$IMG" "${SMALL[@]}" --tag grp -- 'sleep 300' </dev/null >/dev/null 2>&1; echo $? > "$T/g2.rc" ) &
+    for _ in $(seq $((max_vms - 2))); do ( sudo env SUDO_UID=4242 burner run --img "$IMG" "${SMALL[@]}" --tag fill -- 'sleep 300' </dev/null >/dev/null 2>&1 ) & done
+    for _ in $(seq 40); do [ "$(sudo env -u SUDO_UID burner ls | grep -c '^burner-')" = "$max_vms" ] && break; sleep 0.25; done
+    ws=$(date +%s); sudo burner run --img "$IMG" "${SMALL[@]}" --wait 3s -- true </dev/null >/dev/null 2>"$T/w.err"; rw=$?; we=$(date +%s)
+    kt=$(sudo burner kill --tag grp --json); rt=$?
+    left=$(sudo env -u SUDO_UID burner ls | grep -c ' grp ')
+    km=$(sudo burner kill --mine); rm_=$?
+    sudo env SUDO_UID=4242 burner kill --mine >/dev/null; wait
+    [ "$rw" = 125 ] && grep -q 'no free slot after 3s' "$T/w.err" && [ $((we - ws)) -le 15 ] \
+      && [ "$rt" = 0 ] && printf '%s' "$kt" | jq -e '(.result.vms | length) == 1 and .result.vms[0].state == "gone"' >/dev/null && [ "$left" = 1 ] \
+      && [ "$rm_" = 0 ] && [ "$km" = "no VMs of yours running" ] && [ "$(cat "$T/g1.rc")" = 130 ] && [ "$(cat "$T/g2.rc")" = 130 ] \
+      && ok "kill --tag and --mine stop only the caller's VMs, --wait 3s gives up (125)" \
+      || bad "kill --tag/--mine, --wait" "wait=$rw $((we - ws))s tag=$rt left=$left mine=$rm_ '$km' rcs=$(cat "$T/g1.rc" "$T/g2.rc" | tr '\n' ' ') $(head -c 200 <<<"$kt")"
+else
+    echo "SKIP  kill --tag/--mine, --wait  (limits.max_vms is $max_vms and total_mem_mib $total_mem: needs 2 or more slots that ${small_mem}M VMs fill)"
+fi
 
 # 13 argument fuzzing: all must be refused with rc 2 before any VM starts
 fz=0
@@ -391,7 +414,7 @@ s=$(date +%s)
 while sudo burner ls | grep -q ' stopme ' && [ $(($(date +%s) - s)) -le "$limit" ]; do sleep 2; done
 e=$(date +%s)
 # sudo stops itself along with its stopped child, wake it so it can exit
-sudo pkill -CONT -f "^sudo burner run --ttl ${ttl}s --tag stopme"
+sudo pkill -CONT -f "[s]udo burner run --ttl ${ttl}s --tag stopme"
 [ -n "$vid" ] && [ "$st" = running ] && ! sudo burner ls | grep -q ' stopme ' && ! sudo test -d "/sys/fs/cgroup/burner/$vid" \
   && ! sudo test -e "/var/lib/burner/jail/firecracker/$vid" \
   && ok "stopped wrapper: slot freed $((e - s))s after it stopped (${limit}s at most)" \
@@ -416,7 +439,8 @@ wait "$sleeper"
 mkdir -p "$T/evil"
 printf '#!/bin/sh\ntouch %s/pwned\nexit 1\n' "$T" > "$T/evil/mkfs.ext4"
 chmod 755 "$T/evil" "$T/evil/mkfs.ext4"
-out=$(sudo env PATH="$T/evil:$PATH" /usr/local/bin/burner run --img "$IMG" -- 'echo fine' </dev/null 2>&1); rc=$?
+bin=$(command -v burner)
+out=$(sudo env PATH="$T/evil:$PATH" "$bin" run --img "$IMG" -- 'echo fine' </dev/null 2>&1); rc=$?
 [ "$rc" = 0 ] && [ "$out" = fine ] && [ ! -e "$T/pwned" ] \
   && ok "a PATH passed through sudo isn't used for helpers" \
   || bad "PATH" "rc=$rc out=$out pwned=$([ -e "$T/pwned" ] && echo yes)"
@@ -641,7 +665,7 @@ sudo burner run --img "$IMG" --tag rofd --json-fd 2 -- 'sleep 20' </dev/null >/d
 # 30 the network log's reader parses packets the guest sent: it runs as
 # the VM's reader uid (the VM's own plus 1024), never root, never the VM's
 # own uid and never another run's, and goes with the run
-if sudo nft list table inet burner >/dev/null 2>&1; then
+if jq_is "$(sudo burner doctor --json)" '[.result.checks[] | select(.name == "vm network" and .level == "ok")] | length == 1'; then
     ( sudo burner run --img "$IMG" --net web --ttl 60s --tag netlog -- 'sleep 15' </dev/null >/dev/null 2>&1 ) &
     for _ in $(seq 30); do pgrep -f -- '__read-netlog' >/dev/null && break; sleep 1; done
     rpid=$(pgrep -f -- '__read-netlog' | head -n 1)
@@ -695,10 +719,16 @@ SH
 # sudo closes every fd past 2, so --json-fd 3 gets its fd from a root shell
 # that opens it and runs the command: json3 FILE CMD...
 json3() { local j=$1; shift; sudo sh -c 'j=$1; shift; exec "$@" 3>"$j"' sh "$j" "$@"; }
-sudo bash "$T/parser-watch.sh" > "$T/parser-seen" 2>/dev/null &
-pw=$!
-json3 "$T/parser.json" burner run --img "$IMG" --result tar --json-fd 3 -- 'mkdir -p /out/d/e; for i in $(seq 200); do echo "$i" > /out/d/e/f$i; done; head -c 40000000 /dev/urandom > /out/big; echo done' </dev/null > "$T/parser.tar" 2>/dev/null; prc=$?
-sudo kill "$pw" 2>/dev/null; wait "$pw" 2>/dev/null
+# the parser can be done before the watcher's next look, so a run that never
+# showed it is run again: up to 10 tries, the first run that shows one is
+# the one checked
+for try in $(seq 10); do
+    sudo bash "$T/parser-watch.sh" > "$T/parser-seen" 2>/dev/null &
+    pw=$!
+    json3 "$T/parser.json" burner run --img "$IMG" --result tar --json-fd 3 -- 'mkdir -p /out/d/e; for i in $(seq 200); do echo "$i" > /out/d/e/f$i; done; head -c 40000000 /dev/urandom > /out/big; echo done' </dev/null > "$T/parser.tar" 2>/dev/null; prc=$?
+    sudo kill "$pw" 2>/dev/null; wait "$pw" 2>/dev/null
+    [ -s "$T/parser-seen" ] || [ "$prc" != 0 ] && break
+done
 base=$(sudo burner config | awk '$1 == "uid_base" {print $3}')
 pu=$(awk '{print $1}' "$T/parser-seen" | sort -u | tr '\n' ' ')
 n=$(tar -tf "$T/parser.tar" 2>/dev/null | grep -c '^out/d/e/f')
@@ -706,7 +736,7 @@ n=$(tar -tf "$T/parser.tar" 2>/dev/null | grep -c '^out/d/e/f')
   && [ "$(echo "$pu" | wc -w)" = 1 ] && [ "${pu% }" -ge $((base + 3072)) ] && [ "${pu% }" -lt $((base + 4096)) ] \
   && grep -q 'Seccomp: 2' "$T/parser-seen" && grep -q 'NoNewPrivs: 1' "$T/parser-seen" \
   && ok "the result parser runs as its VM's parser uid ($pu), under its syscall filter, and parses a full result" \
-  || bad "result parser" "rc=$prc files=$n uids=$pu base=$base $(head -c 200 "$T/parser-seen")"
+  || bad "result parser" "tries=$try rc=$prc files=$n uids=$pu base=$base $(head -c 200 "$T/parser-seen")"
 
 # ---- 0.4: guest protocol 3, --user, the stand-in and --report (31 and up)
 
