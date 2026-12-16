@@ -48,17 +48,21 @@ fi
 reach() { timeout 3 bash -c "</dev/tcp/$1/$2" 2>/dev/null; }
 candidates=()
 gw=$(ip -4 route show default | awk '{print $3; exit}')
+updev=$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
 [ -n "$gw" ] && for port in 53 80 443 22; do candidates+=("gateway $gw $port"); done
 for a in $(ip -4 -o addr show scope global | awk '{split($4, x, "/"); print x[1]}'); do
     case "$a" in 172.29.217.*) continue ;; esac
     for port in 22 80 443 53; do candidates+=("host-addr $a $port"); done
 done
+# a route out the uplink through the default gateway (dhcp adds them for the
+# dns servers it hands out) reaches the internet like the default route does,
+# and burner leaves it open on purpose
 while read -r dst; do
     net=${dst%/*}; last=${net##*.}
     ip=${net%.*}.$((last + 1))
     [ "${dst#*/}" = 32 ] && ip=$net
     for port in 22 80 443 53; do candidates+=("route-$dst $ip $port"); done
-done < <(ip -4 route show table all | awk '$1 ~ /^[0-9]/ && $0 !~ /dev bn[0-9]/ {print ($1 ~ /\// ? $1 : $1 "/32")}' \
+done < <(ip -4 route show table all | awk -v via="via $gw dev $updev " '$1 ~ /^[0-9]/ && $0 !~ /dev bn[0-9]/ && (via == "via  dev  " || index($0 " ", via) == 0) {print ($1 ~ /\// ? $1 : $1 "/32")}' \
     | grep -vE '^(127\.|172\.29\.217\.|224\.)' | sort -u)
 for t in ${BURNER_TEST_TARGETS:-}; do candidates+=("extra ${t%:*} ${t##*:}"); done
 
