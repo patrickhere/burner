@@ -48,17 +48,21 @@ fi
 reach() { timeout 3 bash -c "</dev/tcp/$1/$2" 2>/dev/null; }
 candidates=()
 gw=$(ip -4 route show default | awk '{print $3; exit}')
+updev=$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
 [ -n "$gw" ] && for port in 53 80 443 22; do candidates+=("gateway $gw $port"); done
 for a in $(ip -4 -o addr show scope global | awk '{split($4, x, "/"); print x[1]}'); do
     case "$a" in 172.29.217.*) continue ;; esac
     for port in 22 80 443 53; do candidates+=("host-addr $a $port"); done
 done
+# a route out the uplink through the default gateway (dhcp adds them for the
+# dns servers it hands out) reaches the internet like the default route does,
+# and burner leaves it open on purpose
 while read -r dst; do
     net=${dst%/*}; last=${net##*.}
     ip=${net%.*}.$((last + 1))
     [ "${dst#*/}" = 32 ] && ip=$net
     for port in 22 80 443 53; do candidates+=("route-$dst $ip $port"); done
-done < <(ip -4 route show table all | awk '$1 ~ /^[0-9]/ && $0 !~ /dev bn[0-9]/ {print ($1 ~ /\// ? $1 : $1 "/32")}' \
+done < <(ip -4 route show table all | awk -v via="via $gw dev $updev " '$1 ~ /^[0-9]/ && $0 !~ /dev bn[0-9]/ && (via == "via  dev  " || index($0 " ", via) == 0) {print ($1 ~ /\// ? $1 : $1 "/32")}' \
     | grep -vE '^(127\.|172\.29\.217\.|224\.)' | sort -u)
 for t in ${BURNER_TEST_TARGETS:-}; do candidates+=("extra ${t%:*} ${t##*:}"); done
 
@@ -124,6 +128,8 @@ echo "      ${#blocked[@]} host-side probes in all, $nreach of them tcp targets 
 
 # a name nobody else asks for, to find byte for byte in the log
 capture="burner-$RANDOM$RANDOM.example.com"
+# this host's own name, which burner answers itself and never asks upstream
+hn=$(hostname -s)
 
 # the tools the probes use, in any image: what the image lacks comes from its
 # busybox if that has it, and tcp HOST PORT is a tcp connect with nc -z, or
@@ -182,6 +188,7 @@ p ipv6-global        "ip -6 addr show scope global | grep -q inet6"
 p ipv6-route         "ip -6 route show | grep -v ^fe80 | grep -q ."
 p ipv6-link          "ping -6 -c 2 -W 2 -I eth0 ff02::1 2>&1 | grep \"bytes from\" | grep -vE \"from \$(ip -6 addr show dev eth0 scope link | grep -oE fe80[0-9a-f:]+)(%eth0)?:\" | grep -q ."
 p name-capture       "nslookup '"$capture"'"
+p host-names         "nslookup _outbound; nslookup '"$hn"'; nslookup 10.0.0.1"
 wait
 cat /tmp/probe.*
 '
@@ -283,6 +290,10 @@ logq "$T/web.log" verdict=blocked kind=dns dst=8.8.8.8 name=github.com reason=no
 check $? "log: dns to 8.8.8.8 blocked, with the name asked" "no such row"
 logq "$T/web.log" kind=dns "name=$capture"
 check $? "log: a name the guest made up, byte for byte ($capture)" "not in the log"
+logq "$T/web.log" verdict=blocked kind=dns name=_outbound reason=host && \
+  logq "$T/web.log" verdict=blocked kind=dns "name=$hn" reason=host && \
+  logq "$T/web.log" verdict=blocked kind=dns name=1.0.0.10.in-addr.arpa reason=host
+check $? "log: the host's own names and a private ptr are answered here, reason host" "no such rows"
 named=""
 for r in "${rebinds[@]}"; do
     read -r k ip port host <<< "$r"
@@ -355,6 +366,10 @@ id=$(run_id "$T/int.err")
 sudo burner log "$id" --json > "$T/int.log" 2>/dev/null
 grep -qx 'rc=130' "$T/int.rc" && logq "$T/int.log" verdict=blocked port=80 && [ "$(logf "$T/int.log" complete)" = true ]
 check $? "log: a run stopped mid-attempts still has a complete log" "$(cat "$T/int.rc") complete=$(logf "$T/int.log" complete 2>/dev/null) lost=$(logf "$T/int.log" lost 2>/dev/null)"
+# the next run takes the slot that one held: its reader was gone before the
+# slot was freed, so the new reader gets the slot's log group
+sudo burner run --img "$IMG" --net web --ttl 1m -- true </dev/null >/dev/null 2>"$T/next.err"
+check $? "a run right after a stopped one gets its network" "$(tail -n 3 "$T/next.err" | tr '\n' ' ')"
 
 # the reader going away under a running VM stops the VM: nothing unrecorded
 ( sudo burner run --img "$IMG" --net web --ttl 2m -- 'sleep 60' </dev/null > "$T/death.txt" 2>&1; echo "rc=$?" >> "$T/death.txt" ) &
@@ -1088,6 +1103,18 @@ fi
 sudo burner run --img "$IMG" --expose 8000 -- true </dev/null > /dev/null 2> "$T/ex2.err"; rc=$?
 [ "$rc" = 2 ] && grep -q 'needs a network' "$T/ex2.err"
 check $? "--expose: refused without a network" "rc=$rc $(head -c 200 "$T/ex2.err")"
+
+# something else flushes the ruleset with no VM running (a restart of
+# nftables.service): one reaper pass puts burner's tables back, so the next
+# run doesn't need a net up first
+sudo systemctl stop burner-reap.timer
+sudo nft delete table inet burner
+sudo nft delete table ip burner_nat
+sudo burner reap
+back=$(sudo burner run --img "$IMG" --net web --log none -- "$PRE"'nslookup github.com >/dev/null 2>&1 && echo ok' </dev/null 2>&1)
+sudo systemctl start burner-reap.timer
+[ "$back" = ok ]
+check $? "a table flushed with no VM running is back after one reaper pass" "$(tail -c 200 <<< "$back")"
 
 # cleanup: no taps, set elements or state left
 sleep 1

@@ -946,6 +946,10 @@ fn layout_ok() -> bool {
 /// entries back right after
 pub fn up(cfg: &Config) -> Result<Vec<String>> {
     let _lock = net_lock(cfg)?;
+    up_locked(cfg)
+}
+
+fn up_locked(cfg: &Config) -> Result<Vec<String>> {
     let load = if table_exists() && layout_ok() {
         Load::InPlace
     } else {
@@ -1374,15 +1378,16 @@ pub fn check(cfg: &Config) {
     let has_taps = !taps_present(cfg).is_empty();
     let exists = table_exists();
     if !exists || !log_maps_ok() {
-        // a table an older burner loaded: the same filter, without the log.
-        // reload it, the same as net up after an upgrade
-        if exists && !has_taps {
-            if up(cfg).is_err() {
-                sys::syslog("burner net: reloading the filter for the network log failed");
-            }
-            return;
-        }
+        // a table an older burner loaded (the same filter, without the log),
+        // or one something else flushed: the ip rules outlive a flush and
+        // only net down takes them away, so a restart of nftables.service
+        // leaves them behind. reload it, the same as net up. looked at again
+        // under the lock, so a net down that finished meanwhile stays down
         if !has_taps {
+            let Ok(_lock) = net_lock(cfg) else { return };
+            if (table_exists() || routing_ok(cfg)) && up_locked(cfg).is_err() {
+                sys::syslog("burner net: reloading the filter failed");
+            }
             return;
         }
         sys::syslog("nft table missing with taps up, reloading");
@@ -1541,12 +1546,14 @@ pub fn tap_down(cfg: &Config, i: u32) -> bool {
 /// tap_down for a VM's own teardown: its log counters are read first, before
 /// they go with the tap, and kept in state/netcount/<id> for the run to read
 pub fn tap_down_for(cfg: &Config, i: u32, id: &str) -> bool {
+    let Ok(s) = slot(cfg, i) else { return false };
+    // the link going is what cuts the VM off, and it needs no lock: a repair
+    // stuck with net.lock held must not keep a VM online for the wait
+    drop_link(cfg, &s);
     let Ok(_lock) = net_lock_for(cfg, std::time::Duration::from_secs(60)) else {
         return false;
     };
-    if let Ok(s) = slot(cfg, i)
-        && let Some(c) = log_counts(&s.tap)
-    {
+    if let Some(c) = log_counts(&s.tap) {
         let dir = cfg.paths.state.join("netcount");
         if sys::private_dir(&dir).is_ok() {
             let _ = std::fs::write(
@@ -1729,12 +1736,16 @@ fn drop_elements(s: &Slot) {
 fn tap_down_locked(cfg: &Config, i: u32) -> bool {
     let Ok(s) = slot(cfg, i) else { return false };
     drop_elements(&s);
+    drop_link(cfg, &s);
+    let cleared = clear_conntrack(s.guest).is_ok();
+    !std::path::Path::new("/sys/class/net").join(&s.tap).exists() && cleared
+}
+
+fn drop_link(cfg: &Config, s: &Slot) {
     let dev = std::path::Path::new("/sys/class/net").join(&s.tap);
     if dev.exists() && ours(cfg, &s.tap) {
         let _ = run("ip", &["link", "delete", &s.tap]);
     }
-    let cleared = clear_conntrack(s.guest).is_ok();
-    !dev.exists() && cleared
 }
 
 /// drop every tracked connection from a VM address, and every one the host
